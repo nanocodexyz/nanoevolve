@@ -1,0 +1,17 @@
+[package]
+name = "nanoevolve"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Evolutionary search over code where every mutation is a coding-agent session"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/nanocodexyz/nanoevolve"
+keywords = ["agents", "evolution", "optimization", "alphaevolve", "nanocode"]
+categories = ["development-tools", "command-line-utilities"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+debug = 1

@@ -1,0 +1,138 @@
+//! Mutation and review agents are commands, not linked code: nanoevolve runs one per session in the
+//! slot's worktree, with the prompt on stdin, and reads its reply from stdout. The default is
+//! nanocode's headless mode; any agent CLI that takes a prompt on stdin works.
+
+use crate::{
+    Result,
+    config::{Config, ModelChoice},
+    util::tail,
+};
+use std::{
+    fs,
+    io::Write,
+    os::unix::process::CommandExt,
+    path::Path,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+pub struct AgentRun {
+    /// The agent's reply (the end of its stdout).
+    pub reply: String,
+    /// What the session cost, if the agent wrote it to NE_COST_FILE.
+    pub cost_usd: f64,
+    pub timed_out: bool,
+    pub secs: f64,
+}
+
+pub struct Session<'a> {
+    pub model: &'a ModelChoice,
+    pub prompt: &'a str,
+    pub dir: &'a Path,
+    pub slot: usize,
+    pub id: usize,
+    /// Where the prompt, stdout, stderr and cost files go, named <name>.*.
+    pub log_dir: &'a Path,
+    pub name: &'a str,
+    pub timeout: Duration,
+}
+
+/// Fills in the agent command's placeholders. An argument that is exactly one placeholder resolving to
+/// an empty string is dropped, along with the --flag before it, so the agent's own default applies.
+pub fn command_line(template: &[String], vars: &[(&str, String)]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for arg in template {
+        if vars.iter().any(|(k, v)| v.is_empty() && arg == &format!("{{{k}}}")) {
+            if out.last().is_some_and(|f| f.starts_with('-')) {
+                out.pop();
+            }
+            continue;
+        }
+        let mut a = arg.clone();
+        for (k, v) in vars {
+            a = a.replace(&format!("{{{k}}}"), v);
+        }
+        out.push(a);
+    }
+    out
+}
+
+pub fn run(cfg: &Config, s: Session<'_>) -> Result<AgentRun> {
+    fs::create_dir_all(s.log_dir)?;
+    let prompt_file = s.log_dir.join(format!("{}.prompt.md", s.name));
+    let cost_file = s.log_dir.join(format!("{}.cost", s.name));
+    let out_file = s.log_dir.join(format!("{}.out", s.name));
+    fs::write(&prompt_file, s.prompt)?;
+    let _ = fs::remove_file(&cost_file);
+    let vars = [
+        ("model", s.model.model.clone()),
+        ("harness", s.model.harness.clone()),
+        ("thinking", s.model.thinking.clone()),
+        ("dir", s.dir.display().to_string()),
+        ("prompt_file", prompt_file.display().to_string()),
+        ("id", s.id.to_string()),
+        ("slot", s.slot.to_string()),
+        ("web_search", if cfg.web_search { "on".into() } else { "off".into() }),
+    ];
+    let argv = command_line(&cfg.agent, &vars);
+    let t0 = Instant::now();
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(s.dir)
+        .envs(cfg.env_for(s.slot))
+        .env("NE_COST_FILE", &cost_file)
+        .stdin(Stdio::piped())
+        .stdout(fs::File::create(&out_file)?)
+        .stderr(fs::File::create(s.log_dir.join(format!("{}.err", s.name)))?)
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("starting agent {:?}: {e}", argv[0]))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(s.prompt.as_bytes());
+    }
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break Some(st);
+        }
+        if t0.elapsed() >= s.timeout {
+            timed_out = true;
+            kill_group(child.id(), "TERM");
+            std::thread::sleep(Duration::from_secs(5));
+            kill_group(child.id(), "KILL");
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    let stdout = fs::read_to_string(&out_file).unwrap_or_default();
+    let mut reply = tail(stdout.trim(), 8000).trim().to_owned();
+    if timed_out {
+        reply = format!("(timed out before finishing)\n{reply}");
+    } else if reply.is_empty() {
+        reply = format!("(the agent printed nothing; {})", status.map(|s| s.to_string()).unwrap_or_default());
+    }
+    let cost_usd = fs::read_to_string(&cost_file).ok().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+    Ok(AgentRun { reply, cost_usd, timed_out, secs: t0.elapsed().as_secs_f64() })
+}
+
+fn kill_group(pid: u32, signal: &str) {
+    let _ = Command::new("kill").arg(format!("-{signal}")).arg("--").arg(format!("-{pid}")).status();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::command_line;
+
+    #[test]
+    fn empty_placeholders_drop_their_flag() {
+        let t: Vec<String> = ["nanocode", "exec", "--harness", "{harness}", "--model", "{model}", "--thinking", "{thinking}", "-C", "{dir}"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let v = command_line(&t, &[("harness", String::new()), ("model", "m1".into()), ("thinking", "high".into()), ("dir", "/w".into())]);
+        assert_eq!(v, ["nanocode", "exec", "--model", "m1", "--thinking", "high", "-C", "/w"]);
+        let v = command_line(&["sh".into(), "-c".into(), "echo {id}-{slot}".into()], &[("id", "3".into()), ("slot", "1".into())]);
+        assert_eq!(v, ["sh", "-c", "echo 3-1"]);
+    }
+}

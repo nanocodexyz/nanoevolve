@@ -1,0 +1,34 @@
+{
+  "name": "fib",
+  "editable": [
+    "examples/fib/src/"
+  ],
+  "evaluator": [
+    "./evaluate.py"
+  ],
+  "task": "task.md",
+  "models": [
+    {
+      "harness": "claude",
+      "model": "claude-sonnet-5-5",
+      "thinking": "medium",
+      "weight": 2
+    },
+    {
+      "harness": "claude",
+      "model": "claude-haiku-5-5",
+      "thinking": "high",
+      "weight": 1
+    }
+  ],
+  "workers": 3,
+  "islands": 2,
+  "max_programs": 9,
+  "agent_timeout_min": 15,
+  "score_label": "score (geometric mean speedup over the baseline)",
+  "guard": {
+    "audit": "new_best",
+    "audit_harness": "claude",
+    "audit_model": "claude-sonnet-5-5"
+  }
+}
