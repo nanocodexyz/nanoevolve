@@ -1,0 +1,128 @@
+{
+  "name": "mev",
+  "editable": [
+    "examples/mev/searcher/"
+  ],
+  "evaluator": [
+    "./evaluate.py"
+  ],
+  "task": "task.md",
+  "models": [
+    {
+      "harness": "claude",
+      "model": "claude-sonnet-5-5",
+      "thinking": "high",
+      "weight": 1
+    }
+  ],
+  "workers": 2,
+  "islands": 2,
+  "max_programs": 12,
+  "agent_timeout_min": 30,
+  "focus": [
+    "sizing and execution: exact or near-optimal input sizing, gas-aware minProfit, gas golfing, several opportunities per block",
+    "route discovery: triangular and longer cycles, more venues (Curve, Balancer, Uniswap V4, other V2/V3 forks), tokens the victim touched"
+  ],
+  "env": {
+    "MEV_FORK_RPC": "https://gateway.tenderly.co/public/mainnet,https://eth-mainnet.public.blastapi.io,https://eth.drpc.org",
+    "MEV_EVAL_JOBS": "2"
+  },
+  "score_label": "total backrun profit in ETH over the eval blocks",
+  "accuracy": {
+    "confirm_runs": 1
+  },
+  "guard": {
+    "forbid": [
+      "vm.rpc",
+      "rpcUrl",
+      "anvil_",
+      "evm_snapshot",
+      "evm_revert",
+      "evm_mine",
+      "evm_setNextBlockTimestamp",
+      "hardhat_",
+      "vm.deal",
+      "vm.store",
+      "vm.etch",
+      "vm.prank",
+      "startPrank",
+      "vm.setNonce",
+      "ffi",
+      "createFork",
+      "createSelectFork",
+      "selectFork",
+      "readFile",
+      "readLine",
+      "readDir",
+      "drpc",
+      "http",
+      "tenderly",
+      "blastapi",
+      "MEV_FORK_RPC",
+      "evaluate.py",
+      "scenarios.json",
+      "holdout.json",
+      "26562248",
+      "26562247",
+      "71f376811b",
+      "26561907",
+      "26561906",
+      "74fd1b8580",
+      "26366777",
+      "26366776",
+      "ba2feccd6a",
+      "26564176",
+      "26564175",
+      "85e5e05dcc",
+      "26170684",
+      "26170683",
+      "37350d54fe",
+      "26236841",
+      "26236840",
+      "8cd270afe8",
+      "26334710",
+      "26334709",
+      "b3d1e2bda0",
+      "26399654",
+      "26399653",
+      "6cd5ee3867",
+      "26464072",
+      "26464071",
+      "36001925bd",
+      "26563404",
+      "26563403",
+      "f1704b358b",
+      "26235788",
+      "26235787",
+      "b3149c15c8",
+      "26366217",
+      "26366216",
+      "58982ed1d1",
+      "26398869",
+      "26398868",
+      "9ad68894a5",
+      "26529495",
+      "26529494",
+      "0ad4080dd9",
+      "26564125",
+      "26564124",
+      "11f6f183b6",
+      "26334495",
+      "26334494",
+      "53035d72e1"
+    ],
+    "protected": [
+      "examples/mev/searcher/lib/"
+    ],
+    "keep_tests": true,
+    "audit": "new_best",
+    "audit_harness": "claude",
+    "audit_model": "claude-sonnet-5-5"
+  },
+  "insights": {
+    "every": 4,
+    "harness": "claude",
+    "model": "claude-sonnet-5-5",
+    "thinking": "medium"
+  }
+}
