@@ -88,8 +88,15 @@ pub fn build_prompt(cfg: &Config, task: &str, db: &Db, parent: &Program, insp: &
     );
     s += &cfg.helper;
     s += &format!("You have about {timeout_min} minutes of wall time. Aim for one coherent, measured improvement rather than many unrelated edits. ");
-    s += &format!("Your final message must start with a one-line title of the idea, then up to 4 lines: {}.\n", cfg.final_message);
+    s += &format!("Your final message must start with a line \"Title: <one-line title of the idea>\", then up to 4 lines: {}.\n", cfg.final_message);
     s += &enforcement(cfg);
+    if let Ok(lessons) = fs::read_to_string(insights_path(cfg))
+        && !lessons.trim().is_empty()
+    {
+        s += "\n# Lessons so far\nAn analyst read every program of this search so far and wrote:\n";
+        s += &clip(lessons.trim(), 4000);
+        s += "\n";
+    }
     if cfg.preferences.is_some() {
         let fb = prefs::recent_feedback(&cfg.work_dir, 12);
         if !fb.is_empty() {
@@ -162,20 +169,7 @@ fn opponents(cfg: &Config, db: &Db) -> Vec<usize> {
 /// island elite, or one of the island's top three) and inspirations (the best and a program from
 /// another island).
 pub fn plan(cfg: &Config, task: &str, db: &Db, rng: &mut Rng, id: usize, slot: usize, launched: usize) -> Option<Plan> {
-    let open: Vec<&ModelChoice> = cfg.models.iter().filter(|m| m.budget_usd.is_none_or(|b| db.spent_on(&m.label()) < b)).collect();
-    if open.is_empty() {
-        return None;
-    }
-    let total_w: f64 = open.iter().map(|m| m.weight).sum();
-    let mut pick = rng.unit() * total_w;
-    let mut model = open[0].clone();
-    for m in open {
-        if pick < m.weight {
-            model = m.clone();
-            break;
-        }
-        pick -= m.weight;
-    }
+    let model = crate::select::model(cfg, db, rng)?;
     let timeout = model.timeout_min.unwrap_or(cfg.agent_timeout_min);
     let island = launched % cfg.islands;
     let opponents = opponents(cfg, db);
@@ -197,20 +191,7 @@ pub fn plan(cfg: &Config, task: &str, db: &Db, rng: &mut Rng, id: usize, slot: u
             optimizer: String::new(),
         });
     }
-    let elites = db.elites(cfg, island);
-    let pool = db.island_pool(island);
-    let r = rng.unit();
-    let parent: Program = if pool.is_empty() {
-        if r < 0.5 { db.best().clone() } else { db.programs[0].clone() }
-    } else if r < 0.2 || elites.is_empty() {
-        db.best().clone()
-    } else if r < 0.7 {
-        elites[rng.below(elites.len())].clone()
-    } else {
-        let mut v = pool.clone();
-        v.sort_by(|a, b| b.eval.score.total_cmp(&a.eval.score));
-        v[rng.below(v.len().min(3))].clone()
-    };
+    let parent = crate::select::parent(cfg, db, rng, island);
     let mut insp = Vec::new();
     let best = db.best();
     if best.id != parent.id && best.id != 0 {
@@ -889,4 +870,90 @@ fn guard_report(db: &Db) -> String {
         s += &format!("- {name}: {}\n", if v.is_empty() { "none".to_owned() } else { v.join(", ") });
     }
     s
+}
+
+// ---------------------------------------------------------------------------------------------
+// Insights: periodic lessons from the whole history, for every later prompt.
+
+pub fn insights_path(cfg: &Config) -> PathBuf {
+    cfg.work_dir.join("insights.md")
+}
+
+/// The analyst's prompt: the task, every program with its score, idea and failure, and the lessons so far.
+pub fn insights_prompt(cfg: &Config, db: &Db) -> String {
+    let task = fs::read_to_string(&cfg.task_file).unwrap_or_default();
+    let mut s = format!(
+        "You are the analyst of an evolutionary code search. Mutation agents each made one change to a program; an evaluator scored it ({}, higher is better). Read the history and write the lessons the next agents need.\n\n# Task they work on\n{task}\n\n# Programs, best first\n",
+        cfg.score_label
+    );
+    let mut ps: Vec<&Program> = db.programs.iter().collect();
+    ps.sort_by(|a, b| b.eval.score.total_cmp(&a.eval.score));
+    for p in ps.iter().take(80) {
+        let parent = p.parent.and_then(|x| db.get(x));
+        let delta = match parent {
+            Some(q) if p.eval.ok => format!(" ({:+.4} vs parent #{})", p.eval.score - q.eval.score, q.id),
+            _ => String::new(),
+        };
+        let status = if counts(p) {
+            format!("score {:.4}{delta}", p.eval.score)
+        } else {
+            format!("failed at {}: {}", p.eval.stage, clip(p.eval.feedback.lines().find(|l| !l.trim().is_empty()).unwrap_or(""), 240))
+        };
+        s += &format!("- #{} [{}] {}: {}\n", p.id, p.model, status, clip(&p.idea.lines().take(3).collect::<Vec<_>>().join(" / "), 400));
+    }
+    if let Ok(prev) = fs::read_to_string(insights_path(cfg)) {
+        s += &format!("\n# Your previous lessons (revise them)\n{prev}\n");
+    }
+    s += "\nReply with at most 12 short bullets and nothing else: which ideas paid off and by how much, which failed and why (so nobody repeats them), what looks promising but is untried, and any trap in the evaluator's rules. Cite program ids. Do not run commands or edit files.\n";
+    s
+}
+
+/// Runs the analyst with the agent command and replaces insights.md with its reply.
+pub fn run_insights(cfg: &Config) -> Result<String> {
+    let ic = cfg.insights.clone().ok_or("the manifest has no insights section")?;
+    let db = Db::open(cfg)?;
+    let prompt = insights_prompt(cfg, &db);
+    let dir = cfg.work_dir.join("insights");
+    fs::create_dir_all(&dir)?;
+    let model = ModelChoice::new(&ic.model, &ic.harness, &ic.thinking);
+    let n = db.programs.len();
+    let name = format!("lessons-{n}");
+    let session = crate::agent::Session {
+        model: &model,
+        prompt: &prompt,
+        dir: &dir,
+        slot: RESERVED_SLOT + 4,
+        id: n,
+        log_dir: &dir,
+        name: &name,
+        timeout: std::time::Duration::from_secs(15 * 60),
+    };
+    let r = crate::agent::run(cfg, session)?;
+    if r.timed_out || r.reply.starts_with("(the agent printed nothing") {
+        return Err(format!("the analyst gave no lessons: {}", clip(&r.reply, 300)).into());
+    }
+    let lessons = bullets(&r.reply);
+    let tmp = insights_path(cfg).with_extension("tmp");
+    fs::write(&tmp, &lessons)?;
+    fs::rename(&tmp, insights_path(cfg))?;
+    Ok(lessons)
+}
+
+/// The bullet lines of a reply (with their continuation lines), dropping whatever the agent wrote
+/// around them, such as a closing report. A reply without bullets is kept whole.
+pub fn bullets(reply: &str) -> String {
+    let mut out = Vec::new();
+    let mut inside = false;
+    for line in reply.lines() {
+        let t = line.trim_start();
+        if t.starts_with("- ") || t.starts_with("* ") {
+            inside = true;
+            out.push(line);
+        } else if inside && !t.is_empty() && line.starts_with([' ', '\t']) {
+            out.push(line);
+        } else {
+            inside = false;
+        }
+    }
+    if out.is_empty() { reply.trim().to_owned() } else { out.join("\n") }
 }

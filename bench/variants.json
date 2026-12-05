@@ -1,0 +1,21 @@
+{
+ "baseline": {},
+ "weighted": {
+  "selection": "weighted"
+ },
+ "thompson": {
+  "model_selection": "thompson"
+ },
+ "reset": {
+  "island_reset_every": 20
+ },
+ "weighted+thompson": {
+  "selection": "weighted",
+  "model_selection": "thompson"
+ },
+ "all": {
+  "selection": "weighted",
+  "model_selection": "thompson",
+  "island_reset_every": 20
+ }
+}

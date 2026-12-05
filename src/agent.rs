@@ -106,7 +106,7 @@ pub fn run(cfg: &Config, s: Session<'_>) -> Result<AgentRun> {
         std::thread::sleep(Duration::from_millis(250));
     };
     let stdout = fs::read_to_string(&out_file).unwrap_or_default();
-    let mut reply = tail(stdout.trim(), 8000).trim().to_owned();
+    let mut reply = final_message(&stdout);
     if timed_out {
         reply = format!("(timed out before finishing)\n{reply}");
     } else if reply.is_empty() {
@@ -116,6 +116,18 @@ pub fn run(cfg: &Config, s: Session<'_>) -> Result<AgentRun> {
     Ok(AgentRun { reply, cost_usd, timed_out, secs: t0.elapsed().as_secs_f64() })
 }
 
+/// The agent's final message: from the last line that starts with "Title:" (agents that stream every
+/// message to stdout print their working notes first), else the end of stdout.
+pub fn final_message(stdout: &str) -> String {
+    let lines: Vec<&str> = stdout.lines().collect();
+    if let Some(i) = lines.iter().rposition(|l| l.trim_start().trim_start_matches(['#', '*', ' ']).starts_with("Title:")) {
+        let first = lines[i].trim_start().trim_start_matches(['#', '*', ' ']).trim_start_matches("Title:").trim().trim_end_matches('*').trim();
+        let rest = lines[i + 1..].join("\n");
+        return tail(&format!("{first}\n{rest}"), 8000).trim().to_owned();
+    }
+    tail(stdout.trim(), 8000).trim().to_owned()
+}
+
 fn kill_group(pid: u32, signal: &str) {
     let _ = Command::new("kill").arg(format!("-{signal}")).arg("--").arg(format!("-{pid}")).status();
 }
@@ -123,6 +135,13 @@ fn kill_group(pid: u32, signal: &str) {
 #[cfg(test)]
 mod tests {
     use super::command_line;
+
+    #[test]
+    fn the_reply_starts_at_the_last_title() {
+        let out = "Now edit FlashArb.\nTitle: draft\nworking...\n**Title: Golden-section sizing**\nwhy it helps\n";
+        assert_eq!(super::final_message(out), "Golden-section sizing\nwhy it helps");
+        assert_eq!(super::final_message("just a reply\n"), "just a reply");
+    }
 
     #[test]
     fn empty_placeholders_drop_their_flag() {

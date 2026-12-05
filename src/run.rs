@@ -49,7 +49,12 @@ fn job(cfg: &Config, plan: Plan) -> Program {
             p.eval = eval;
             p.eval_secs = t1.elapsed().as_secs_f64();
             if engine::needs_audit(cfg, bar, &p) {
-                let db = Db::load(cfg.programs_path(), cfg.islands).unwrap_or_else(|_| Db { path: cfg.programs_path(), programs: vec![], migrated: vec![] });
+                let db = Db::load(cfg.programs_path(), cfg.islands).unwrap_or_else(|_| Db {
+                    path: cfg.programs_path(),
+                    programs: vec![],
+                    migrated: vec![],
+                    resets: vec![],
+                });
                 let (v, cost) = engine::native_audit(cfg, &db, &p, &dir, plan.slot);
                 p.cost_usd += cost;
                 p.eval.metrics.insert("audit_cost_usd".into(), cost);
@@ -89,6 +94,8 @@ pub fn run(cfg: Arc<Config>) -> Result<String> {
     let (tx, rx) = mpsc::channel::<(usize, Program)>();
     let mut in_flight = 0usize;
     let mut free: Vec<usize> = (0..cfg.workers).rev().collect();
+    let analyst_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut analysts = Vec::new();
     loop {
         while let Some(slot) = free.pop() {
             let over_budget = cfg.budget_usd > 0.0 && db.spent() >= cfg.budget_usd;
@@ -144,8 +151,10 @@ pub fn run(cfg: Arc<Config>) -> Result<String> {
         db.push(p)?;
         // Confirmation may have re-measured the champion on disk: reload so selection sees it.
         let migrated = std::mem::take(&mut db.migrated);
+        let resets = std::mem::take(&mut db.resets);
         db = Db::open(&cfg)?;
         db.migrated = migrated;
+        db.resets = resets;
         let p = db.get(pid).cloned();
         if let Err(e) = engine::after_eval(&cfg, &mut db, p.as_ref()) {
             eprintln!("nanoevolve: preference update failed: {e}");
@@ -154,7 +163,32 @@ pub fn run(cfg: Arc<Config>) -> Result<String> {
         if cfg.migrate_every > 0 && (db.programs.len() - 1).is_multiple_of(cfg.migrate_every) {
             db.migrate(cfg.islands);
         }
+        if cfg.island_reset_every > 0 && (db.programs.len() - 1).is_multiple_of(cfg.island_reset_every) {
+            let reset = db.reset_islands(cfg.islands, &mut rng);
+            if !reset.is_empty() {
+                eprintln!("nanoevolve: reset islands {reset:?} from the best of the others");
+            }
+        }
         engine::write_report(&cfg, &db)?;
+        let finished = db.programs.len() - 1;
+        if let Some(ic) = &cfg.insights
+            && ic.every > 0
+            && finished.is_multiple_of(ic.every)
+            && !analyst_busy.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            // The analyst runs beside the workers; the next plans pick its lessons up when it is done.
+            let (cfg2, busy) = (cfg.clone(), analyst_busy.clone());
+            analysts.push(std::thread::spawn(move || {
+                match engine::run_insights(&cfg2) {
+                    Ok(_) => eprintln!("nanoevolve: lessons refreshed after {finished} programs"),
+                    Err(e) => eprintln!("nanoevolve: lessons failed: {e}"),
+                }
+                busy.store(false, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
+    }
+    for a in analysts {
+        let _ = a.join();
     }
     let report = engine::report(&cfg, &db);
     match stop {

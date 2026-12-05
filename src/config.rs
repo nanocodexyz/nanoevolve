@@ -138,6 +138,57 @@ pub struct Manifest {
     pub accuracy: AccuracyConfig,
     #[serde(default)]
     pub swarm: Option<swarm::SwarmConfig>,
+    /// Parent selection: map_elites or weighted (see select.rs).
+    #[serde(default = "d_selection")]
+    pub selection: String,
+    /// Selection pressure of the weighted mode: the slope of the sigmoid over score z-scores.
+    #[serde(default = "d_lambda")]
+    pub selection_lambda: f64,
+    /// Model selection: weights or thompson (see select.rs).
+    #[serde(default = "d_model_selection")]
+    pub model_selection: String,
+    /// Every this many programs, the worse half of the islands restart from the best of the others
+    /// (FunSearch). 0 = never.
+    #[serde(default)]
+    pub island_reset_every: usize,
+    /// Evaluator modes a candidate must pass, in order, before the full evaluation, such as ["check"]:
+    /// broken candidates fail on the cheap gates.
+    #[serde(default)]
+    pub cascade: Vec<String>,
+    /// Skip candidates whose code is identical to a program already evaluated.
+    #[serde(default = "yes")]
+    pub dedupe: bool,
+    /// Periodic lessons: an agent reads the programs so far and writes what works and what does not,
+    /// which every later mutation prompt includes.
+    #[serde(default)]
+    pub insights: Option<InsightsConfig>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct InsightsConfig {
+    /// Refresh the lessons every this many programs.
+    #[serde(default = "d_insights_every")]
+    pub every: usize,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub harness: String,
+    #[serde(default = "d_thinking")]
+    pub thinking: String,
+}
+
+fn d_insights_every() -> usize {
+    10
+}
+fn d_lambda() -> f64 {
+    2.0
+}
+fn d_selection() -> String {
+    "map_elites".into()
+}
+fn d_model_selection() -> String {
+    "weights".into()
 }
 
 fn d_base() -> String {

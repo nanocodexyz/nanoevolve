@@ -94,6 +94,8 @@ pub struct Db {
     pub path: PathBuf,
     pub programs: Vec<Program>,
     pub migrated: Vec<Vec<usize>>,
+    /// Per island: programs with ids up to this one no longer belong to it (an island reset).
+    pub resets: Vec<usize>,
 }
 
 impl Db {
@@ -103,7 +105,7 @@ impl Db {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { path, programs, migrated: vec![Vec::new(); islands.max(1)] })
+        Ok(Self { path, programs, migrated: vec![Vec::new(); islands.max(1)], resets: vec![0; islands.max(1)] })
     }
 
     /// Loads the database with preference ratings applied in place of evaluator scores.
@@ -146,7 +148,8 @@ impl Db {
     }
 
     pub fn island_pool(&self, island: usize) -> Vec<&Program> {
-        let mut v: Vec<&Program> = self.ok().filter(|p| p.island == island && p.id != 0).collect();
+        let floor = self.resets.get(island).copied().unwrap_or(0);
+        let mut v: Vec<&Program> = self.ok().filter(|p| p.island == island && p.id != 0 && p.id > floor).collect();
         // Migrants by id, not position: ids can have gaps (an external plan never ingested, a resumed run).
         for id in self.migrated.get(island).into_iter().flatten() {
             if let Some(p) = self.programs.iter().find(|p| p.id == *id && counts(p))
@@ -180,6 +183,28 @@ impl Db {
                 }
             }
         }
+    }
+
+    /// FunSearch-style reset: the worse half of the islands (by their best score) forget their
+    /// programs and restart from the best program of a randomly chosen better island.
+    pub fn reset_islands(&mut self, islands: usize, rng: &mut crate::util::Rng) -> Vec<usize> {
+        if islands < 2 {
+            return vec![];
+        }
+        let best_of = |db: &Db, i: usize| db.island_pool(i).into_iter().max_by(|a, b| a.eval.score.total_cmp(&b.eval.score)).map(|p| (p.id, p.eval.score));
+        let mut ranked: Vec<(usize, f64)> = (0..islands).map(|i| (i, best_of(self, i).map_or(f64::NEG_INFINITY, |b| b.1))).collect();
+        ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let (worse, better) = ranked.split_at(islands / 2);
+        let max_id = self.programs.iter().map(|p| p.id).max().unwrap_or(0);
+        let mut reset = Vec::new();
+        for &(i, _) in worse {
+            let donor = better[rng.below(better.len())].0;
+            let Some((seed, _)) = best_of(self, donor) else { continue };
+            self.resets[i] = max_id;
+            self.migrated[i] = vec![seed];
+            reset.push(i);
+        }
+        reset
     }
 
     /// Agent sessions plus evaluation. Evaluators that spend money append {"usd": ...} lines to

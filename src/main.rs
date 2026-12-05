@@ -18,6 +18,8 @@ usage:
   nanoevolve <target> calibrate [n]            A/A test of the evaluator -> work_dir/noise.json
   nanoevolve <target> reeval <id>              evaluate a recorded program again
   nanoevolve <target> refresh-harness          copy the target directory into the work dir again
+  nanoevolve <target> insights                 run the analyst now: lessons from every program -> insights.md
+  nanoevolve <target> insights-plan            write the analyst's prompt (an orchestrator writes insights.md)
   nanoevolve <target> where                    print the work dir
 
 external sessions, for orchestrators that run agents themselves:
@@ -158,6 +160,13 @@ fn cli() -> Result<()> {
             }
             let p = engine::audit_record(&cfg, id, &v)?;
             println!("{}", serde_json::json!({"id": id, "verdict": v.verdict, "ok": p.eval.ok, "counts": counts(&p), "reasons": v.reasons}));
+        }
+        "insights" => println!("{}", engine::run_insights(&cfg)?),
+        "insights-plan" => {
+            let path = cfg.work_dir.join("insights").join("prompt.md");
+            fs::create_dir_all(path.parent().ok_or("no parent")?)?;
+            fs::write(&path, engine::insights_prompt(&cfg, &Db::open(&cfg)?))?;
+            println!("{}", serde_json::json!({"prompt": path, "lessons": engine::insights_path(&cfg)}));
         }
         "refit" => {
             let mut db = Db::open(&cfg)?;

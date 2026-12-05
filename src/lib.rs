@@ -13,6 +13,7 @@ pub mod init;
 pub mod prefs;
 pub mod rotation;
 pub mod run;
+pub mod select;
 pub mod swarm;
 pub mod util;
 pub mod worktree;

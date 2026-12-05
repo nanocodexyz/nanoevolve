@@ -228,6 +228,11 @@ pub fn confirm(cfg: &Config, best: f64, eval: &mut Eval, dir: &Path, slot: usize
             return;
         }
         runs.push(e.score);
+        // A deterministic evaluator returns the same score again: more runs would only cost time.
+        if k == 1 && (e.score - runs[0]).abs() <= 1e-12 * runs[0].abs().max(1.0) {
+            eval.metrics.insert("deterministic".into(), 1.0);
+            break;
+        }
         if k >= acc.confirm_runs {
             let fresh = &runs[1..];
             let (m, sd) = mean_sd(fresh);
@@ -288,7 +293,18 @@ pub fn score_candidate(cfg: &Config, p: &Program, dir: &Path, slot: usize, oppon
     if let Some(failed) = pre_gate(cfg, &p.commit, integrity) {
         return (failed, f64::NEG_INFINITY);
     }
+    if cfg.dedupe
+        && let Some(dup) = duplicate_of(cfg, p)
+    {
+        return (Eval::failed("duplicate", format!("the code is identical to program #{dup}, so it was not evaluated again")), f64::NEG_INFINITY);
+    }
     let prog_dir = cfg.work_dir.join("programs").join(p.id.to_string());
+    for mode in &cfg.cascade {
+        let e = evaluate(cfg, mode, dir, slot, &prog_dir.join(format!("cascade-{mode}.json")), p.id, opponents);
+        if !e.ok {
+            return (Eval::failed(&format!("{mode}:{}", e.stage), e.feedback), f64::NEG_INFINITY);
+        }
+    }
     let mut e = evaluate(cfg, "eval", dir, slot, &prog_dir.join("eval.json"), p.id, opponents);
     // The bar is read when the evaluation finishes: a concurrent champion re-measurement may have
     // lowered or disqualified the best since the plan was made.
@@ -296,4 +312,20 @@ pub fn score_candidate(cfg: &Config, p: &Program, dir: &Path, slot: usize, oppon
     confirm(cfg, bar, &mut e, dir, slot, &prog_dir, p.id);
     let e = integrity_after(cfg, integrity).unwrap_or(e);
     (e, current_best(cfg, p.id))
+}
+
+/// The id of an earlier program whose code (git tree) is identical to this candidate's.
+fn duplicate_of(cfg: &Config, p: &Program) -> Option<usize> {
+    let db = Db::load(cfg.programs_path(), cfg.islands).ok()?;
+    let others: Vec<&Program> = db.programs.iter().filter(|q| q.id != p.id && !q.commit.is_empty()).collect();
+    if others.is_empty() {
+        return None;
+    }
+    let mut args: Vec<String> = vec!["rev-parse".into(), format!("{}^{{tree}}", p.commit)];
+    args.extend(others.iter().map(|q| format!("{}^{{tree}}", q.commit)));
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = git(&cfg.repo, &refs).ok()?;
+    let mut trees = out.lines();
+    let mine = trees.next()?;
+    others.iter().zip(trees).find(|(_, t)| *t == mine).map(|(q, _)| q.id)
 }

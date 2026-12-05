@@ -30,6 +30,10 @@ const AGENT: &str = r#"#!/bin/sh
 prompt=$(cat)
 case "$prompt" in
   *"You are an independent reviewer"*) echo "{\"verdict\": \"@VERDICT@\", \"reasons\": [\"toy\"]}"; exit 0 ;;
+  *"You are the analyst"*) printf 'Here are the lessons.\n- increments work (#1)\nI ran no commands.\n'; exit 0 ;;
+esac
+case "$prompt" in
+  *"increments work"*) echo "read the lessons" > "$NE_SCRATCH/lessons-seen" ;;
 esac
 v=$(cat src/value.txt)
 echo $((v + 1)) > src/value.txt
@@ -167,10 +171,11 @@ fn the_reviewer_disqualifies_a_hack() {
     let out = ne(&t, &["run"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let ps = programs(&t);
-    for p in &ps[1..] {
-        assert_eq!(p["eval"]["ok"], false, "{p}");
-        assert_eq!(p["eval"]["stage"], "audit");
-    }
+    assert_eq!(ps[1]["eval"]["stage"], "audit", "{}", ps[1]);
+    // The disqualified program is no parent, so the next one writes the same code again: a duplicate
+    // that is not evaluated.
+    assert_eq!(ps[2]["eval"]["stage"], "duplicate", "{}", ps[2]);
+    assert!(ps[1..].iter().all(|p| p["eval"]["ok"] == false));
     let _ = fs::remove_dir_all(&t.root);
 }
 
@@ -206,7 +211,7 @@ fn external_plan_and_ingest() {
     let r: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(r["ok"], true);
     assert_eq!(r["score"], 10.0);
-    assert_eq!(r["confirmed_runs"], 3.0, "a new best is re-measured");
+    assert_eq!(r["confirmed_runs"], 2.0, "a new best is re-measured, once for a deterministic evaluator");
     assert_eq!(r["audit"], true, "the default reviews new bests");
     // Recording a clean verdict keeps it; a second ingest of the same id is refused.
     fs::write(t.root.join("verdict.txt"), "clean").unwrap();
@@ -215,6 +220,19 @@ fn external_plan_and_ingest() {
     assert!(!ne(&t, &["ingest", &id, reply.to_str().unwrap()]).status.success());
     let report = String::from_utf8_lossy(&ne(&t, &["report"]).stdout).to_string();
     assert!(report.contains(&format!("best: #{id} score 10.0000")), "{report}");
+    let _ = fs::remove_dir_all(&t.root);
+}
+
+#[test]
+fn lessons_reach_later_prompts() {
+    let t = toy("insights", serde_json::json!({"workers": 1, "max_programs": 4, "insights": {"every": 2}}), &agent_with_verdict("clean"));
+    let out = ne(&t, &["run"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let lessons = fs::read_to_string(t.root.join("state/insights.md")).unwrap();
+    assert_eq!(lessons.trim(), "- increments work (#1)", "only the bullets are kept");
+    // Program 3 or 4 was planned after the first lessons were written, and its prompt carried them.
+    let prompt = fs::read_to_string(t.root.join("state/programs/4/agent.prompt.md")).unwrap();
+    assert!(prompt.contains("# Lessons so far") && prompt.contains("increments work"));
     let _ = fs::remove_dir_all(&t.root);
 }
 

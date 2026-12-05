@@ -39,7 +39,7 @@ nanoevolve evolve/speed report
 nanoevolve evolve/speed branch 7 speed-7   # review the winner as a branch
 ```
 
-[examples/fib](examples/fib) is a complete target in this repository: `nanoevolve examples/fib/target`.
+Two complete targets live in this repository: [examples/fib](examples/fib) (`nanoevolve examples/fib/target`), a minimal demo, and [examples/mev](examples/mev), an Ethereum MEV backrun-arbitrage searcher. The MEV searcher funds each cycle with a Balancer flashloan and is scored by profit on forked mainnet blocks, with a holdout set of other blocks.
 
 ## A target
 
@@ -155,9 +155,55 @@ A plateau switches optimizers instead of stopping. An optimizer is a model, a ha
 
 Each switch starts an epoch seeded from the current best. The rotation stops when every optimizer is stuck at the same best or the budget is spent. The swarm schedule treats the wave size like a learning rate: a wave that gains doubles the next one, and flat waves halve it. Both drive `wave`.
 
+## Search options
+
+Techniques from other evolutionary coding systems, each a manifest key. The defaults are the ones that held up on the internal benchmark (see Benchmarks):
+
+```jsonc
+"selection": "map_elites",   // or "weighted": sigmoid(lambda * score z) / sqrt(1 + children), as in ShinkaEvolve and DGM
+"selection_lambda": 2.0,
+"model_selection": "weights", // or "thompson": a bandit over models, rewarding children that beat their parents
+"island_reset_every": 0,      // FunSearch: every N programs the worse half of the islands restart from the best of the others
+"cascade": ["check"],         // evaluator modes a candidate must pass before the full evaluation (AlphaEvolve's cascade)
+"dedupe": true,               // code identical to an earlier program (same git tree) is not evaluated again
+"insights": {"every": 10, "harness": "claude", "model": "claude-sonnet-5-5"}  // lessons scratchpad
+```
+
+- **Insights** is a meta-scratchpad (ShinkaEvolve, AlphaEvolve's meta-prompting). Every `every` programs an analyst agent reads the whole history (scores, deltas against parents, ideas, failure reasons) and writes at most 12 lessons. Every later mutation prompt includes them under "Lessons so far". It runs alongside the workers. `nanoevolve <target> insights` runs it once, and `insights-plan` writes its prompt for an orchestrator.
+- **Deterministic evaluators.** When the first confirmation run returns exactly the first score, confirmation stops there, so deterministic targets don't pay for re-measurement.
+
 ## Preference targets
 
 When "better" is a matter of taste, the evaluator returns pairwise `comparisons` from an LLM judge against the baseline and the incumbent. nanoevolve fits a Bradley-Terry rating over the judge's verdicts and human labels, weights the judge by how often people agree with it, and writes surveys for the pairs that would change a decision most to `work_dir/surveys/pending/`. Answers go in `surveys/answered/`. nanoevolve never contacts anyone: whatever drives the run delivers the surveys. See `src/prefs.rs` for the `preferences` section.
+
+## Benchmarks
+
+`bench/bench.py` measures the search itself, so engine changes are A/B tested on numbers rather than taste:
+
+- **synthetic**: the real binary on throwaway repositories whose program is a vector, with a mock agent (`bench/synthetic/mock_agent.py`: crossover with an inspiration parsed from the prompt, plus a Gaussian step whose size depends on the model name) on Rastrigin, Rosenbrock, Schwefel and noisy Rastrigin. It costs no model calls, and 80-program runs take seconds each.
+- **packing**: real agents through `nanocode exec` on AlphaEvolve's circle packing (26 circles in the unit square, maximize the sum of radii).
+
+Results (Dec 5, 2026), mean ± standard error of the noise-free score of the program nanoevolve reports as best (higher is better):
+
+| synthetic, 80 programs, 8 seeds | rastrigin | rosenbrock | schwefel | rastrigin, noisy |
+|---|---|---|---|---|
+| map_elites (default) | **-4.507 ± 0.059** | **-6.757 ± 0.186** | **-7.245 ± 0.028** | -4.818 ± 0.073 |
+| weighted (lambda 2) | -4.676 ± 0.049 | -7.460 ± 0.237 | -7.453 ± 0.045 | -4.806 ± 0.048 |
+| thompson | -4.514 ± 0.029 | -7.324 ± 0.292 | -7.319 ± 0.040 | -4.858 ± 0.035 |
+| island resets every 20 | **-4.465 ± 0.051** | **-6.740 ± 0.247** | -7.389 ± 0.024 | **-4.777 ± 0.063** |
+| weighted + thompson + resets | -4.637 ± 0.067 | -7.374 ± 0.297 | -7.499 ± 0.039 | **-4.724 ± 0.074** |
+
+Weighted selection (ShinkaEvolve/DGM-style) loses to MAP-Elites on every noise-free function, and a rerun at lambda 6 and 12 did not change that. It does pick better under noise: the gap between the best program found and the one reported dropped from 0.105 to 0.024. Thompson sampling over models is neutral, and island resets are neutral to slightly positive. So the defaults stay map_elites + weights, and the rest are opt-in.
+
+| packing, Claude Haiku 5.5, 16 programs, 2 seeds | best sum of radii | mean best-so-far |
+|---|---|---|
+| default | 2.6331 ± 0.0029 (best run 2.635969) | 2.589 ± 0.018 |
+| with insights every 4 programs | 2.6338 ± 0.0020 (best run 2.635847) | 2.600 ± 0.000 |
+
+Both reach AlphaEvolve's published 2.635 within 16 agent sessions, so this task is saturated and too easy to separate variants. On it, the analyst caught a real hole in the benchmark's own evaluator: NaN radii passed its comparisons. That is fixed.
+
+    python3 bench/bench.py synthetic --seeds 8 --programs 80          # minutes, free
+    python3 bench/bench.py packing --model claude-haiku-5-5 --seeds 2  # real agents
 
 ## Lessons from real runs
 
