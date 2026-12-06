@@ -126,9 +126,62 @@ Under the builder auction (eval set with the reference scenario):
 | | eval: profit before auction | eval: expected landed | holdout: landed |
 |---|---|---|---|
 | baseline (80% bid) | 13.223337 ETH | 6.524732 ETH | 1.498772 ETH |
+| search best #15 | 11.135298 ETH | 7.555139 ETH (+15.8%) | 1.709708 ETH (+14.1%) |
+| #6 (first to pass 7.46) | 10.968 ETH | 7.464500 ETH | 1.654769 ETH |
 
 The reference scenario (the state right before a searcher's 35-pool arbitrage that netted 104 WETH and
-paid Titan 11 ETH) scores 0 for the baseline, which only looks at two-pool cycles on touched pairs.
+paid Titan 11 ETH) scores 0 for the baseline, which only looks at two-pool cycles on touched pairs, and
+0.0019 ETH before the auction (0 landed) for #15. Nothing in the search found that route class yet.
+
+### Search: 16 programs, claude-sonnet-5-5, 3 workers, 2 islands
+
+Score is expected landed ETH over the 11 eval scenarios. All four re-measured candidates
+(#6, #10, #12, #15) reproduced their first score exactly.
+
+| id | parent | landed (ETH) | idea |
+|---|---|---|---|
+| 0 | | 6.5247 | baseline |
+| 1 | 0 | 5.2807 | pool-graph discovery across 6 venues, spot-margin ranking, golden-section sizing, multi-cycle route, 84% bid |
+| 2 | 0 | 1.3109 | golden-section sizing, bid share tuned to the auction |
+| 3 | 0 | 6.7490 | graph WETH cycle search (2- and 3-pool), rate-ranked candidates |
+| 4 | 2 | 1.3109 | spot-price pre-filter, pool-disjoint multi-call plans |
+| 5 | 0 | 7.4645 | price-filtered candidate graph over 16 tokens, gas-capped probes |
+| 6 | 4 | 7.4645 | gas-cap every probe so the plan fits the 50M plan gas |
+| 7 | 1 | 7.1024 | fix a `_margin` overflow, cap probe gas |
+| 8 | 2 | 7.4645 | gas-cap every probe at 2M |
+| 9 | 7 | 7.2276 | triangular WETH→X→Y→WETH cycles over stable/BTC pairs |
+| 10 | 8 | 7.5395 | lossless spot-price pre-filter, several cycles in one flashloan |
+| 11 | 8 | 7.5256 | several cycles in one transaction |
+| 12 | 6 | 7.5454 | stacked cycles sized on the post-trade state, cheaper probing |
+| 13 | 10 | 7.5394 | wider WETH-pair discovery (fixed liquid-token universe) |
+| 14 | 10 | 7.5415 | Uniswap V4 ETH pools as a venue (highest before-auction profit, 11.61 ETH) |
+| 15 | 5 | **7.5551** | stack several cycles in one flashloan, each sized on the post-trade state |
+| 16 | 4 | 7.5245 | gas-capped probes plus stacked cycles |
+
+The big jump (#2 → #6/#8, 1.31 → 7.46) was not a better strategy: the plan ran out of the 50M plan
+gas on three scenarios, and capping each probe's gas recovered them. After that, gains are small
+(stacking cycles in one flashloan, +0.09 ETH).
+
+### Shadow: live mainnet, blocks 26568783 to 26569323
+
+415 blocks replayed (it fell behind four times and skipped 33 blocks each: 14 s per block with five
+strategies against a 12 s slot), 12,355 swap transactions, a backrun plan after each and a plan at
+the top of each next block. 15 of 415 replays did not match their header's gas used.
+
+Head to head, on blocks where all strategies were loaded:
+
+| blocks | strategy | profit before auction | expected landed | landed backruns |
+|---|---|---|---|---|
+| 26568968+ (225) | baseline | 0.298129 ETH | 0.149931 ETH | 12 |
+| | #6 | 0.393139 ETH | 0.269411 ETH | 15 |
+| 26569095+ (98) | baseline | 0.002399 ETH | 0.001795 ETH | 6 |
+| | #6 | 0.004065 ETH | 0.002705 ETH | 8 |
+| | #10 | 0.004036 ETH | 0.002704 ETH | 8 |
+| | #12 | 0.004031 ETH | 0.002705 ETH | 7 |
+| | #15 | 0.004084 ETH | 0.002703 ETH | 8 |
+
+No strategy found a profitable plan at the top of any block (310 plans). The live blocks are much
+thinner than the eval scenarios, which were picked for large dislocations.
 
 ## Running
 
