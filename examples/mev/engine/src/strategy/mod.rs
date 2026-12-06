@@ -29,7 +29,7 @@ pub const NO_EDGE: u16 = u16::MAX;
 /// Edges with a cost at or above this are dead (zero liquidity / inactive) and never searched.
 pub const DEAD_EDGE_COST: f64 = 1.0e8;
 /// Upper bound for tunable `max_resizes`.
-pub const MAX_RESIZES_CAP: usize = 256;
+pub const MAX_RESIZES_CAP: usize = 2048;
 
 /// Venue math abstraction. [`FastVenueMath`] is the built-in implementation; the exact per-venue
 /// math (tick walking, Curve Newton in U256, ...) plugs in through this trait during integration.

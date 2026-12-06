@@ -110,7 +110,10 @@ fn consider<M: VenueMath>(
     let p2 = U256::from(2_000_000_000_000_000_000u128);
     let g1 = probe_cycle_ro(graph, math, edges, p1).saturating_sub(p1);
     let g2 = if !g1.is_zero() { probe_cycle_ro(graph, math, edges, p2).saturating_sub(p2) } else { U256::ZERO };
-    let best_probe = g1.max(g2);
+    // Deep-liquidity probe: large mispricings only show their size at 50 WETH.
+    let p3 = U256::from(50_000_000_000_000_000_000u128);
+    let g3 = if !g2.is_zero() { probe_cycle_ro(graph, math, edges, p3).saturating_sub(p3) } else { U256::ZERO };
+    let best_probe = g1.max(g2).max(g3);
     let rank_cost = if !best_probe.is_zero() {
         -(super::fast_math::u256_to_f64(best_probe) / 1e18)
     } else {
