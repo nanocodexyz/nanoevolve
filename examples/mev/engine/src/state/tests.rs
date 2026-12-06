@@ -336,7 +336,7 @@ fn snapshot_roundtrip_is_fast_and_exact() {
 
 // ---- live archive-RPC tests ----------------------------------------------------------------------
 
-const DEFAULT_RPC: &str = "http://100.98.161.1:8545,http://100.86.159.3:8545,http://100.82.229.47:8545";
+const DEFAULT_RPC: &str = "http://127.0.0.1:8545,http://127.0.0.1:8545,http://127.0.0.1:8545";
 const BLOCK_26568866: u64 = 26_568_866;
 const HEADER_GAS_26568866: u64 = 51_672_752;
 

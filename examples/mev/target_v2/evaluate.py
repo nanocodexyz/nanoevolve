@@ -4,11 +4,7 @@ import concurrent.futures, json, os, subprocess, sys, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-RPCS = [
-    "http://100.98.161.1:8545",
-    "http://100.86.159.3:8545",
-    "http://100.82.229.47:8545",
-]
+RPCS = [u.strip() for u in os.environ.get("MEV_RPC", "http://127.0.0.1:8545").split(",") if u.strip()]
 ENV = {**os.environ, "NO_PROXY": (os.environ.get("NO_PROXY", "") + ",100.64.0.0/10").lstrip(",")}
 
 def report(out_path, **kw):
