@@ -4,6 +4,7 @@
 //! `plan()` performs ZERO heap allocations: all scratch is in the caller's [`SearchArena`] and every loop
 //! is bounded by a constant from [`crate::limits`].
 
+use super::fast_math::HybridMath;
 use super::sizing::{BASE_GAS, optimal_bid_bps, pool_state, simulate_cycle, size_cycle, step_gas};
 use super::{
     CAND_DEAD, CAND_FRESH, CAND_SIZED, CAND_USED, CandidateCycle, DEAD_EDGE_COST, MAX_BEAM_WIDTH, MAX_RESIZES_CAP,
@@ -192,6 +193,9 @@ pub fn plan<M: VenueMath>(
     arena: &mut SearchArena,
 ) -> PlanOutput {
     let t0 = Instant::now();
+    // Search, ranking and sizing probe through the tick-walking f64 hybrid; accepted cycles are re-quoted and
+    // applied with the exact `math`, so planned amounts and routes stay exact-integer.
+    let hy = HybridMath(math);
     let p = params.clamped();
     assert!(graph.token_count <= MAX_TOKENS && graph.edge_count <= MAX_EDGES && graph.pool_count <= MAX_POOLS);
     assert!(ctx.touched_count <= MAX_TOUCHED_POOLS);
@@ -219,7 +223,7 @@ pub fn plan<M: VenueMath>(
         // Fast idle-block gate on spot rates (~7 us on quiet blocks): skip everything if no negative cycle exists.
         let gate_ok = !(p.spfa_gate && spfa_converged(graph, arena));
         if gate_ok {
-            compute_token_units(graph, math, arena, weth);
+            compute_token_units(graph, &hy, arena, weth);
             // Multi-pass: each pass searches at liquidity-aware scales (deep -> spot) so dust pools
             // cannot poison shortest-path/beam searches, then stacks and reprices dirty pools.
             // Multi-pass schedule: separate scale passes (5 WETH -> 1 WETH -> spot) so whale routes
@@ -229,19 +233,19 @@ pub fn plan<M: VenueMath>(
                 let had_touched = ctx.touched_count > 0 || arena.dirty_count > 0;
                 arena.cands.reset(p.max_candidates as usize);
                 if pass == 0 {
-                    reprice_at_scale(graph, math, arena, 5, 1);
+                    reprice_at_scale(graph, &hy, arena, 5, 1);
                     if !(p.spfa_gate && spfa_converged(graph, arena)) {
                         for i in 0..arena.dirty_count {
                             arena.touched_mark[arena.dirty_pools[i].0 as usize] = true;
                         }
-                        search_candidates(graph, math, &p, arena, weth, had_touched, false);
+                        search_candidates(graph, &hy, &p, arena, weth, had_touched, false);
                     }
                 } else {
                     for e in 0..graph.edge_count {
                         arena.eff[e] = graph.edges[e].neg_log_rate;
                     }
                     if arena.dirty_count > 0 {
-                        reprice_dirty_edges(graph, math, arena);
+                        reprice_dirty_edges(graph, &hy, arena);
                     }
                     if p.spfa_gate && spfa_converged(graph, arena) {
                         break;
@@ -249,7 +253,7 @@ pub fn plan<M: VenueMath>(
                     for i in 0..arena.dirty_count {
                         arena.touched_mark[arena.dirty_pools[i].0 as usize] = true;
                     }
-                    search_candidates(graph, math, &p, arena, weth, had_touched, true);
+                    search_candidates(graph, &hy, &p, arena, weth, had_touched, true);
                 }
                 if arena.dirty_count > 0 {
                     for i in 0..arena.dirty_count {
@@ -266,7 +270,7 @@ pub fn plan<M: VenueMath>(
                     continue;
                 }
                 let before = arena.selected_count;
-                evaluated += stack_cycles(graph, ctx, &p, math, arena, &mut st, pass);
+                evaluated += stack_cycles(graph, ctx, &p, math, &hy, arena, &mut st, pass);
                 if (arena.selected_count == before && is_spot_pass)
                     || st.applied >= st.max_cycles
                     || st.steps_used + 2 > MAX_STEPS_PER_TX
@@ -857,6 +861,7 @@ fn stack_cycles<M: VenueMath>(
     ctx: &PlanContext,
     p: &StrategyParams,
     math: &M,
+    fast: &HybridMath<'_, M>,
     arena: &mut SearchArena,
     st: &mut StackState,
     pass: usize,
@@ -903,7 +908,7 @@ fn stack_cycles<M: VenueMath>(
             gas += step_gas(graph.pool(e.pool_id).kind);
         }
         let edges = arena.cands.items[ci].edges;
-        let sized = size_cycle(graph, &arena.overlay, math, &edges[..len], min_in, max_in, p);
+        let sized = size_cycle(graph, &arena.overlay, fast, &edges[..len], min_in, max_in, p);
         evaluated += 1;
         let c = &mut arena.cands.items[ci];
         c.gas = gas;
@@ -963,7 +968,7 @@ fn stack_cycles<M: VenueMath>(
             }
             resizes_left -= 1;
             evaluated += 1;
-            let sized = size_cycle(graph, &arena.overlay, math, &edges[..len], min_in, max_in, p);
+            let sized = size_cycle(graph, &arena.overlay, fast, &edges[..len], min_in, max_in, p);
             let gas_cost = (arena.cands.items[bi].gas as u128).saturating_mul(gas_price) as f64 * mult;
             let c = &mut arena.cands.items[bi];
             c.sized_epoch = applied as u16;
