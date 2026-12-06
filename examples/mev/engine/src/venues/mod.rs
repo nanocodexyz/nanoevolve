@@ -90,7 +90,7 @@ pub fn quote_pool(pool: &PoolEntry, edge: &Edge, amount_in: U256) -> U256 {
             univ3::swap_exact_in(&v, edge.zero_for_one, amount_in).amount_out
         }
         PoolData::UniV4(s) => {
-            let v = univ3::PoolView { sqrt_price_x96: s.sqrt_price_x96, liquidity: s.liquidity, tick: s.tick, fee_ppm: s.fee_ppm, ticks: view_ticks(&s.ticks, s.tick_count) };
+            let v = univ3::PoolView { sqrt_price_x96: s.sqrt_price_x96, liquidity: s.liquidity, tick: s.tick, fee_ppm: s.effective_fee_ppm(), ticks: view_ticks(&s.ticks, s.tick_count) };
             univ3::swap_exact_in(&v, edge.zero_for_one, amount_in).amount_out
         }
         PoolData::CurveStable(s) => curve::stable_quote(s, i, j, amount_in).amount_out,
@@ -110,7 +110,7 @@ pub fn spot_rate(pool: &PoolEntry, edge: &Edge) -> f64 {
     match &pool.data {
         PoolData::UniV2(s) => univ2::spot_rate(s, edge.zero_for_one),
         PoolData::UniV3(s) => univ3::spot_rate(s.sqrt_price_x96, s.liquidity, s.fee_ppm, edge.zero_for_one),
-        PoolData::UniV4(s) => univ3::spot_rate(s.sqrt_price_x96, s.liquidity, s.fee_ppm, edge.zero_for_one),
+        PoolData::UniV4(s) => univ3::spot_rate(s.sqrt_price_x96, s.liquidity, s.effective_fee_ppm(), edge.zero_for_one),
         PoolData::CurveStable(s) => curve::stable_spot_rate(s, i, j),
         PoolData::CurveCrypto(s) => curve::crypto_spot_rate(s, i, j),
         PoolData::BalancerV2(s) => curve::balancer_spot_rate(s, i, j),
@@ -152,7 +152,7 @@ pub fn apply_swap(pool: &mut PoolEntry, edge: &Edge, amount_in: U256, amount_out
             s.liquidity = r.liquidity;
         }
         PoolData::UniV4(s) => {
-            let v = univ3::PoolView { sqrt_price_x96: s.sqrt_price_x96, liquidity: s.liquidity, tick: s.tick, fee_ppm: s.fee_ppm, ticks: view_ticks(&s.ticks, s.tick_count) };
+            let v = univ3::PoolView { sqrt_price_x96: s.sqrt_price_x96, liquidity: s.liquidity, tick: s.tick, fee_ppm: s.effective_fee_ppm(), ticks: view_ticks(&s.ticks, s.tick_count) };
             let r = univ3::swap_exact_in(&v, edge.zero_for_one, amount_in);
             assert!(amount_out <= r.amount_out, "applied output exceeds the exact quote");
             s.sqrt_price_x96 = r.sqrt_price_x96;

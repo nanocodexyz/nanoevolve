@@ -237,10 +237,16 @@ impl CandidateCycle {
 
 /// Bounded candidate buffer: signature de-duplication plus a max-heap (by cost) over slot indices so the
 /// worst candidate is replaced in O(log N). Slot order is arbitrary until the search phase ends.
+const SEEN_TABLE_SIZE: usize = 4096;
+const SEEN_MASK: usize = SEEN_TABLE_SIZE - 1;
+
 pub struct CandidateSet {
     pub items: [CandidateCycle; MAX_CANDIDATES],
     sigs: [u64; MAX_CANDIDATES],
     heap: [u16; MAX_CANDIDATES],
+    seen_sigs: [u64; SEEN_TABLE_SIZE],
+    seen_gen: [u16; SEEN_TABLE_SIZE],
+    epoch: u16,
     pub len: usize,
     pub limit: usize,
 }
@@ -251,6 +257,9 @@ impl CandidateSet {
             items: [CandidateCycle::EMPTY; MAX_CANDIDATES],
             sigs: [0; MAX_CANDIDATES],
             heap: [0; MAX_CANDIDATES],
+            seen_sigs: [0; SEEN_TABLE_SIZE],
+            seen_gen: [0; SEEN_TABLE_SIZE],
+            epoch: 0,
             len: 0,
             limit: MAX_CANDIDATES,
         }
@@ -260,6 +269,29 @@ impl CandidateSet {
         assert!((1..=MAX_CANDIDATES).contains(&limit));
         self.len = 0;
         self.limit = limit;
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.seen_gen.fill(0);
+            self.epoch = 1;
+        }
+    }
+
+    /// O(1) bounded open-addressed signature dedup (covers both accepted and rejected cycles).
+    #[inline]
+    pub fn check_and_mark_seen(&mut self, sig: u64) -> bool {
+        let mut idx = (sig as usize) & SEEN_MASK;
+        for _ in 0..8 {
+            if self.seen_gen[idx] != self.epoch {
+                self.seen_gen[idx] = self.epoch;
+                self.seen_sigs[idx] = sig;
+                return false;
+            }
+            if self.seen_sigs[idx] == sig {
+                return true;
+            }
+            idx = (idx + 1) & SEEN_MASK;
+        }
+        false
     }
 
     /// Cheap pre-check: could a cycle of this cost still enter the set?
@@ -373,6 +405,9 @@ pub struct SearchArena {
     pub fwd1: [u16; MAX_TOKENS],
     pub back1: [u16; MAX_TOKENS],
     pub back2: [u16; MAX_TOKENS],
+    pub back_top: [[u16; 4]; MAX_TOKENS],
+    pub tok_unit: [U256; MAX_TOKENS],
+    pub tok_deep: [bool; MAX_TOKENS],
     // --- hop-layered Bellman-Ford (exact best <=MAX_HOPS closed walks through WETH) ---
     pub layer_dist: [[f64; MAX_TOKENS]; MAX_HOPS + 1],
     pub layer_edge: [[u16; MAX_TOKENS]; MAX_HOPS + 1],
@@ -386,6 +421,7 @@ pub struct SearchArena {
     pub overlay: Box<[Option<PoolEntry>; MAX_POOLS]>,
     pub dirty_pools: [PoolId; MAX_STEPS_PER_TX],
     pub dirty_count: usize,
+    pub pool_epoch: [u16; MAX_POOLS],
     pub touched_mark: [bool; MAX_POOLS],
     /// Effective per-edge cost for the current search pass (spot rates, re-priced on the overlay).
     pub eff: [f64; MAX_EDGES],
@@ -417,6 +453,9 @@ impl SearchArena {
             fwd1: [NO_EDGE; MAX_TOKENS],
             back1: [NO_EDGE; MAX_TOKENS],
             back2: [NO_EDGE; MAX_TOKENS],
+            back_top: [[NO_EDGE; 4]; MAX_TOKENS],
+            tok_unit: [U256::ZERO; MAX_TOKENS],
+            tok_deep: [false; MAX_TOKENS],
             layer_dist: [[f64::INFINITY; MAX_TOKENS]; MAX_HOPS + 1],
             layer_edge: [[NO_EDGE; MAX_TOKENS]; MAX_HOPS + 1],
             beam_cur: [BeamNode::EMPTY; MAX_BEAM_WIDTH],
@@ -426,6 +465,7 @@ impl SearchArena {
             overlay,
             dirty_pools: [PoolId(0); MAX_STEPS_PER_TX],
             dirty_count: 0,
+            pool_epoch: [0; MAX_POOLS],
             touched_mark: [false; MAX_POOLS],
             eff: [f64::INFINITY; MAX_EDGES],
             selected: [SelectedCycle::EMPTY; MAX_CYCLES_PER_PLAN],
@@ -440,6 +480,7 @@ impl SearchArena {
             let idx = self.dirty_pools[i].0 as usize;
             assert!(idx < MAX_POOLS);
             self.overlay[idx] = None;
+            self.pool_epoch[idx] = 0;
         }
         self.dirty_count = 0;
     }

@@ -73,13 +73,19 @@ mod ev {
 pub const V4_DEPLOY_BLOCK: u64 = 21_688_329;
 /// Sushi V3 factory (Uniswap-V3-compatible ABI and event layout).
 pub const SUSHI_V3_FACTORY: Address = address!("0xbACEB8eC6b9355Dfc0269C18bac9d6E2Bdc29C4F");
+/// Aerodrome Slipstream CLFactory (UniV3 Swap ABI + uniswapV3SwapCallback; 6-word slot0).
+pub const AERODROME_SLIPSTREAM_FACTORY: Address = address!("0xf4fd2e6c5b60c5b365cd1b96dd6245e6d60414c2");
+/// CommunityV3 UniswapV3Factory (exact UniV3 ABI).
+pub const COMMUNITY_V3_FACTORY: Address = address!("0x00a38533c68327abe0cc265436e036066e2d6b38");
+/// Uniswap V4 PositionManager (poolKeys(bytes25) maps 25-byte poolId prefix -> PoolKey).
+pub const UNI_V4_POSITION_MANAGER: Address = address!("0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e");
 /// Curve's pseudo address for native ETH.
 pub const CURVE_ETH: Address = address!("0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE");
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 3;
 const BATCH_SIZE: usize = 100;
 const BATCH_CONCURRENCY: usize = 8;
 const LOG_CHUNK_BLOCKS: u64 = 4;
-const V4_INIT_WINDOW: u64 = 600_000;
+const V4_INIT_WINDOW: u64 = 80_000;
 const V4_INIT_IDS_PER_QUERY: usize = 256;
 
 /// What to discover and how much.
@@ -118,7 +124,7 @@ impl Default for DiscoveryConfig {
             cap_vault: 40,
             tick_words: 4,
             v2_factories: vec![(addrs::UNI_V2_FACTORY, 3000), (addrs::SUSHI_V2_FACTORY, 3000)],
-            v3_factories: vec![addrs::UNI_V3_FACTORY, SUSHI_V3_FACTORY],
+            v3_factories: vec![addrs::UNI_V3_FACTORY, SUSHI_V3_FACTORY, AERODROME_SLIPSTREAM_FACTORY, COMMUNITY_V3_FACTORY],
             allow_v4_hooks: false,
             min_events: 1,
         }
@@ -151,7 +157,7 @@ impl ChainRpc {
             let policy = OrRetryPolicyFn::new(RateLimitRetryPolicy::default(), |e: &alloy_transport::TransportError| matches!(e, alloy_transport::RpcError::Transport(_)));
             let client = RpcClient::builder().layer(RetryBackoffLayer::new_with_policy(10, 300, 10_000, policy)).http(parsed);
             let provider = RootProvider::<Ethereum>::new(client);
-            match rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), provider.get_block_number()).await }) {
+            match rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), provider.get_block_number()).await }) {
                 Ok(Ok(_)) => return Ok(Self { provider, rt }),
                 Ok(Err(e)) => errors.push(e.to_string()),
                 Err(_) => errors.push("timeout".to_string()),
@@ -557,7 +563,9 @@ struct V4Init {
     hooks: Address,
 }
 
-/// Finds the Initialize logs of pool ids by scanning backwards in windows until all are found.
+/// Resolves Uniswap V4 PoolKeys via on-disk cache, PositionManager.poolKeys(bytes25) eth_call
+/// (O(1) batch, cryptographically verified with keccak256(abi.encode(key)) == id), and a single
+/// bounded recent Initialize-log fallback window for direct PoolManager pools.
 fn v4_inits(rpc: &ChainRpc, head: u64, ids: &[B256]) -> HashMap<B256, V4Init> {
     let cache_path = cache_dir().join("v4_inits.json");
     let mut cache: HashMap<B256, V4Init> = std::fs::read_to_string(&cache_path)
@@ -571,25 +579,48 @@ fn v4_inits(rpc: &ChainRpc, head: u64, ids: &[B256]) -> HashMap<B256, V4Init> {
         }
     }
     let initial_cached = found.len();
-    let mut hi = head;
-    let init_topic = ev::v4::Initialize::SIGNATURE_HASH;
-    while hi >= V4_DEPLOY_BLOCK && found.len() < ids.len() {
-        // A group of windows per round, concurrently.
+
+    // Fast path: PositionManager.poolKeys(bytes25) selector 0x86b6be7d.
+    let missing: Vec<B256> = ids.iter().copied().filter(|id| !found.contains_key(id)).collect();
+    if !missing.is_empty() {
+        let mut reqs: Vec<(Address, Bytes)> = Vec::with_capacity(missing.len());
+        for id in &missing {
+            let mut cd = [0u8; 36];
+            cd[0..4].copy_from_slice(&[0x86, 0xb6, 0xbe, 0x7d]);
+            cd[4..29].copy_from_slice(&id.as_slice()[0..25]);
+            reqs.push((UNI_V4_POSITION_MANAGER, Bytes::copy_from_slice(&cd)));
+        }
+        for (id, resp) in missing.iter().zip(rpc.calls(head, &reqs)) {
+            let Some(raw) = resp else { continue };
+            if raw.len() < 160 {
+                continue;
+            }
+            if keccak256(&raw[..160]) != *id {
+                continue;
+            }
+            let (Some(c0), Some(c1), Some(fee), Some(spacing), Some(hooks)) = (
+                addr_word(&raw, 0),
+                addr_word(&raw, 1),
+                u128_word(&raw, 2),
+                i32_word(&raw, 3),
+                addr_word(&raw, 4),
+            ) else {
+                continue;
+            };
+            if spacing > 0 {
+                found.insert(*id, V4Init { c0, c1, fee: fee as u32, spacing, hooks });
+            }
+        }
+    }
+
+    // Bounded fallback: single recent Initialize-log window (never stalls on multi-million-block scans).
+    let still_missing: Vec<&B256> = ids.iter().filter(|i| !found.contains_key(*i)).collect();
+    if !still_missing.is_empty() && head >= V4_DEPLOY_BLOCK {
+        let init_topic = ev::v4::Initialize::SIGNATURE_HASH;
+        let lo = head.saturating_sub(V4_INIT_WINDOW - 1).max(V4_DEPLOY_BLOCK);
         let mut reqs = Vec::new();
-        for _ in 0..16 {
-            if hi < V4_DEPLOY_BLOCK {
-                break;
-            }
-            let lo = hi.saturating_sub(V4_INIT_WINDOW - 1).max(V4_DEPLOY_BLOCK);
-            let todo: Vec<&B256> = ids.iter().filter(|i| !found.contains_key(*i)).collect();
-            for chunk in todo.chunks(V4_INIT_IDS_PER_QUERY) {
-                reqs.push(("eth_getLogs", json!([{"address": addrs::UNI_V4_POOL_MANAGER, "fromBlock": format!("0x{lo:x}"), "toBlock": format!("0x{hi:x}"), "topics": [init_topic, chunk]}])));
-            }
-            if lo == V4_DEPLOY_BLOCK {
-                hi = 0;
-                break;
-            }
-            hi = lo - 1;
+        for chunk in still_missing.chunks(V4_INIT_IDS_PER_QUERY) {
+            reqs.push(("eth_getLogs", json!([{"address": addrs::UNI_V4_POOL_MANAGER, "fromBlock": format!("0x{lo:x}"), "toBlock": format!("0x{head:x}"), "topics": [init_topic, chunk]}])));
         }
         for resp in rpc.batch(reqs).into_iter().flatten() {
             let Some(logs) = resp.as_array() else { continue };
@@ -604,10 +635,14 @@ fn v4_inits(rpc: &ChainRpc, head: u64, ids: &[B256]) -> HashMap<B256, V4Init> {
             }
         }
     }
+
     if found.len() > initial_cached {
         for (k, v) in &found { cache.insert(*k, v.clone()); }
         let _ = std::fs::create_dir_all(cache_dir());
-        if let Ok(t) = serde_json::to_string(&cache) { let _ = std::fs::write(&cache_path, t); }
+        if let Ok(t) = serde_json::to_string(&cache) {
+            let tmp = cache_path.with_extension(format!("tmp.{}", std::process::id()));
+            if std::fs::write(&tmp, t).is_ok() { let _ = std::fs::rename(&tmp, &cache_path); }
+        }
     }
     found
 }
@@ -643,8 +678,11 @@ fn hydrate_v4(rpc: &ChainRpc, block: u64, cfg: &DiscoveryConfig, cands: &[&Candi
         }
         let raw_tick = u32::try_from((s0 >> 160) & U256::from(0xff_ffffu32)).unwrap_or(0);
         let tick = ((raw_tick << 8) as i32) >> 8;
+        let proto_raw = u32::try_from((s0 >> 184) & U256::from(0xff_ffffu32)).unwrap_or(0);
+        let proto_max = (proto_raw & 0xfff).max((proto_raw >> 12) & 0xfff);
         let lp_fee = u32::try_from((s0 >> 208) & U256::from(0xff_ffffu32)).unwrap_or(0);
-        pend.push(P { c, init, base: v4_state_slot(c.id), sqrt, tick, lp_fee, liq, wp: init_wp(tick, init.spacing) });
+        let eff_fee = lp_fee.saturating_add(proto_max).min(999_999);
+        pend.push(P { c, init, base: v4_state_slot(c.id), sqrt, tick, lp_fee: eff_fee, liq, wp: init_wp(tick, init.spacing) });
     }
     let k = cfg.tick_words.clamp(0, 16);
     let mut reqs = Vec::new();
@@ -685,9 +723,8 @@ fn hydrate_v4(rpc: &ChainRpc, block: u64, cfg: &DiscoveryConfig, cands: &[&Candi
         }
         let eth0 = p.init.c0 == Address::ZERO;
         let (a0, a1) = (eth_to_weth(p.init.c0), eth_to_weth(p.init.c1));
-        let mut st = UniV4State { pool_id: p.c.id, hooks: p.init.hooks, sqrt_price_x96: p.sqrt, liquidity: p.liq, tick: p.tick, fee_ppm: p.lp_fee, tick_spacing: p.init.spacing, currency0_is_eth: eth0, ..Default::default() };
+        let mut st = UniV4State { pool_id: p.c.id, hooks: p.init.hooks, sqrt_price_x96: p.sqrt, liquidity: p.liq, tick: p.tick, fee_ppm: p.init.fee, swap_fee_ppm: p.lp_fee, tick_spacing: p.init.spacing, currency0_is_eth: eth0, ..Default::default() };
         fill_ticks(&mut st.ticks, &mut st.tick_count, &entries);
-        let _ = p.init.fee;
         out.push(raw2(blank_entry(VenueKind::UniV4, addrs::UNI_V4_POOL_MANAGER, PoolData::UniV4(st), a0, a1), p.c.events));
     }
     out
@@ -699,31 +736,36 @@ fn init_wp(tick: i32, spacing: i32) -> i32 {
 
 fn hydrate_vault(rpc: &ChainRpc, block: u64, cands: &[&Candidate]) -> Vec<Raw> {
     let mut reqs = Vec::new();
+    let max_dep_call = sel1("maxDeposit(address)", U256::from(0xdEaDu64));
     for c in cands {
         for s in ["asset()", "totalAssets()", "totalSupply()", "decimals()", "cooldownDuration()"] {
             reqs.push((c.addr, sel(s)));
         }
+        reqs.push((c.addr, max_dep_call.clone()));
     }
     let res = rpc.calls(block, &reqs);
     let mut dec: HashMap<Address, u8> = HashMap::new();
     let mut parsed = Vec::new();
     for (k, c) in cands.iter().enumerate() {
-        let r = &res[k * 5..k * 5 + 5];
+        let r = &res[k * 6..k * 6 + 6];
         let (Some(asset), Some(ta), Some(ts), Some(sd)) = (r[0].as_deref().and_then(|o| addr_word(o, 0)), r[1].as_deref().and_then(|o| word(o, 0)), r[2].as_deref().and_then(|o| word(o, 0)), r[3].as_deref().and_then(|o| word(o, 0))) else { continue };
         if ta.is_zero() || ts.is_zero() || asset == Address::ZERO {
             continue;
         }
         let has_cooldown = r[4].as_deref().and_then(|o| word(o, 0)).is_some_and(|v| !v.is_zero());
-        parsed.push((c, asset, ta, ts, u8::try_from(sd).unwrap_or(18), has_cooldown));
+        let no_deposit = r[5].as_deref().and_then(|o| word(o, 0)).is_some_and(|v| v.is_zero());
+        parsed.push((c, asset, ta, ts, u8::try_from(sd).unwrap_or(18), has_cooldown, no_deposit));
     }
     let assets: Vec<Address> = parsed.iter().map(|p| p.1).collect();
     rpc.decimals(block, &assets, &mut dec);
     parsed
         .into_iter()
-        .map(|(c, asset, ta, ts, sd, has_cooldown)| {
+        .map(|(c, asset, ta, ts, sd, has_cooldown, no_deposit)| {
             let ad = dec.get(&asset).copied().unwrap_or(18);
-            // Bit 7 (0x80) flags cooldown-locked vaults whose instant redeem() reverts (e.g. sUSDe).
-            let vo = sd.saturating_sub(ad).min(18) | if has_cooldown { 0x80 } else { 0 };
+            // Bit 7 (0x80): cooldown-locked redeem(). Bit 6 (0x40): permissioned/paused deposit() (maxDeposit == 0).
+            let vo = sd.saturating_sub(ad).min(18)
+                | if has_cooldown { Erc4626State::FLAG_NO_REDEEM } else { 0 }
+                | if no_deposit { Erc4626State::FLAG_NO_DEPOSIT } else { 0 };
             let st = Erc4626State { asset: TokenId(0), share: TokenId(0), asset_addr: asset, share_addr: c.addr, total_assets: ta, total_supply: ts, virtual_offset: vo };
             raw2(blank_entry(VenueKind::Erc4626, c.addr, PoolData::Erc4626(st), asset, c.addr), c.events)
         })

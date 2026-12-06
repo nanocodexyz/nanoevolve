@@ -40,24 +40,28 @@ def main():
     bin_path = engine / "target/release/mevbot"
 
     def run_one(idx, sc):
-        rpc = RPCS[idx % len(RPCS)]
+        rot = idx % len(RPCS)
+        rpc = ",".join(RPCS[rot:] + RPCS[:rot])
         p_out = sc_dir / f"sc_{idx}.json"
-        r = subprocess.run([
-            str(bin_path), "backtest",
-            "--scenarios", str(sc_file),
-            "--rpc", rpc,
-            "--params", str(params),
-            "--executor-json", str(exec_json),
-            "--lookback", "16",
-            "--only", sc["name"],
-            "--out", str(p_out),
-        ], cwd=wt, env=ENV, capture_output=True, text=True, timeout=240)
-        if r.returncode != 0:
-            return {"name": sc["name"], "error": (r.stderr or r.stdout)[-500:], "profit_eth": 0.0, "auction_eth": 0.0, "bid_eth": 0.0, "plan_us": 0, "verify_us": 0, "route_steps": 0, "landed": False, "verified": False}
-        return json.load(open(p_out))["scenarios"][0]
+        last_err = ""
+        for _attempt in range(2):
+            r = subprocess.run([
+                str(bin_path), "backtest",
+                "--scenarios", str(sc_file),
+                "--rpc", rpc,
+                "--params", str(params),
+                "--executor-json", str(exec_json),
+                "--lookback", "64",
+                "--only", sc["name"],
+                "--out", str(p_out),
+            ], cwd=wt, env=ENV, capture_output=True, text=True, timeout=240)
+            if r.returncode == 0 and p_out.is_file():
+                return json.load(open(p_out))["scenarios"][0]
+            last_err = (r.stderr or r.stdout)[-500:].strip()
+        return {"name": sc["name"], "error": last_err, "profit_eth": 0.0, "auction_eth": 0.0, "bid_eth": 0.0, "plan_us": 0, "verify_us": 0, "route_steps": 0, "landed": False, "verified": False}
 
     t_run = time.time()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
         futs = [ex.submit(run_one, i, sc) for i, sc in enumerate(scenarios)]
         rows = [f.result() for f in futs]
 
@@ -76,7 +80,8 @@ def main():
     for r in rows:
         g = float(r["profit_eth"]) + float(r["bid_eth"])
         riv = f"{r['rival_bid_eth']:9.4f}" if r.get("rival_bid_eth") is not None else f"{'-':>9}"
-        lines.append(f"{r['name'][:30]:<30} {g:9.4f} {r['profit_eth']:9.4f} {r['auction_eth']:9.4f} {r['bid_eth']:9.4f} {riv} {r.get('route_steps',0):5d} {r.get('plan_us',0):8d}")
+        err = f"  ERR: {r['error'].splitlines()[-1][:120]}" if r.get("error") else ""
+        lines.append(f"{r['name'][:30]:<30} {g:9.4f} {r['profit_eth']:9.4f} {r['auction_eth']:9.4f} {r['bid_eth']:9.4f} {riv} {r.get('route_steps',0):5d} {r.get('plan_us',0):8d}{err}")
 
     report(out_path, ok=True, stage="done", score=round(score, 9),
            scenarios={r["name"]: round(float(r["auction_eth"]), 9) for r in rows},
