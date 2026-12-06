@@ -59,6 +59,7 @@ Two complete targets live in this repository: [examples/fib](examples/fib) (`nan
   "focus": ["memory layout", "algorithmic changes"],   // one line per island
   "env": {"CARGO_TARGET_DIR": "{scratch}/target"},    // {scratch}, {slot}, {work_dir}
   "setup": [],                           // run in each worktree after checkout
+  "on_best": [],                         // run on every new best, on a checkout of it: {dir} {id} {score} {commit}
   "agent": [],                           // default: nanocode exec --harness {harness} --model {model} --thinking {thinking}
   "guard": {}, "accuracy": {}, "rotation": null, "swarm": null, "preferences": null
 }
