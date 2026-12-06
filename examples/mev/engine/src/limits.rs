@@ -36,5 +36,9 @@ pub mod addrs {
     pub const SUSHI_V2_FACTORY: Address = address!("0xC0AEe478e3658e2610c5F7A4A2E1777cE9e4f2Ac");
     pub const UNI_V3_FACTORY: Address = address!("0x1F98431c8aD98523631AE4a59f267346ea31F984");
     pub const UNI_V4_POOL_MANAGER: Address = address!("0x000000000004444c5dc75cb358380d2e3de08a90");
+    /// Maker LitePSM USDC-A (USDC <-> DAI).
+    pub const LITE_PSM_USDC_A: Address = address!("0xf6e72Db5454dd049d0788e411b06CfAF16853042");
+    /// Ring V2 pair factory (Few-wrapped Uniswap V2 fork).
+    pub const RING_V2_FACTORY: Address = address!("0xeb2A625B704d73e82946d8D026e1F588eEd06416");
     pub const TITAN_BUILDER: Address = address!("0x4838b106fce9647bdf1e7877bf73ce8b0bad5f97");
 }

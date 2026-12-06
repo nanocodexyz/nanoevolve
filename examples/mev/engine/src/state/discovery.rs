@@ -81,7 +81,7 @@ pub const COMMUNITY_V3_FACTORY: Address = address!("0x00a38533c68327abe0cc265436
 pub const UNI_V4_POSITION_MANAGER: Address = address!("0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e");
 /// Curve's pseudo address for native ETH.
 pub const CURVE_ETH: Address = address!("0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE");
-const SNAPSHOT_VERSION: u32 = 3;
+const SNAPSHOT_VERSION: u32 = 4;
 const BATCH_SIZE: usize = 100;
 const BATCH_CONCURRENCY: usize = 8;
 const LOG_CHUNK_BLOCKS: u64 = 4;
@@ -100,6 +100,10 @@ pub struct DiscoveryConfig {
     pub cap_curve: usize,
     pub cap_balancer: usize,
     pub cap_vault: usize,
+    /// Ring V2 pairs hydrated, by activity.
+    pub cap_ring: usize,
+    /// Hydrate the Maker LitePSM (USDC <-> DAI) when it is deployed at the block.
+    pub lite_psm: bool,
     /// Initialized-tick bitmap words read on each side of the current tick (V3/V4).
     pub tick_words: i32,
     /// Accepted V2 factories and their swap fee in ppm.
@@ -122,6 +126,8 @@ impl Default for DiscoveryConfig {
             cap_curve: 60,
             cap_balancer: 40,
             cap_vault: 40,
+            cap_ring: 60,
+            lite_psm: true,
             tick_words: 4,
             v2_factories: vec![(addrs::UNI_V2_FACTORY, 3000), (addrs::SUSHI_V2_FACTORY, 3000)],
             v3_factories: vec![addrs::UNI_V3_FACTORY, SUSHI_V3_FACTORY, AERODROME_SLIPSTREAM_FACTORY, COMMUNITY_V3_FACTORY],
@@ -397,6 +403,118 @@ fn raw2(entry: PoolEntry, score: u32) -> Raw {
 fn eth_to_weth(a: Address) -> Address {
     if a == Address::ZERO || a == CURVE_ETH { addrs::WETH } else { a }
 }
+
+/// Extra V2-style candidates (beyond `cap_v2`) whose factory is read to find Ring V2 pairs.
+const RING_SCAN_EXTRA: usize = 400;
+
+/// Ring V2 pairs: Uniswap V2 pairs over Few Wrapped tokens. The pair trades `fwToken`s that wrap 1:1
+/// into an underlying token, so the pool is registered on the underlying tokens and the executor
+/// wraps and unwraps around the swap. Candidates come from the V2 Swap/Sync events they share.
+fn hydrate_ring(rpc: &ChainRpc, block: u64, cfg: &DiscoveryConfig, cands: &[&Candidate]) -> Vec<Raw> {
+    if cfg.cap_ring == 0 {
+        return Vec::new();
+    }
+    let factories = rpc.calls(block, &cands.iter().map(|c| (c.addr, sel("factory()"))).collect::<Vec<_>>());
+    let ring: Vec<&&Candidate> = cands.iter().zip(&factories).filter(|(_, f)| f.as_deref().and_then(|o| addr_word(o, 0)) == Some(addrs::RING_V2_FACTORY)).map(|(c, _)| c).take(cfg.cap_ring).collect();
+    let mut reqs = Vec::new();
+    for c in &ring {
+        for s in ["token0()", "token1()", "getReserves()"] {
+            reqs.push((c.addr, sel(s)));
+        }
+    }
+    let res = rpc.calls(block, &reqs);
+    // fwToken -> underlying (`token()`), and both decimals so a scaling wrapper is never mistaken for 1:1.
+    let mut pend = Vec::new();
+    for (k, c) in ring.iter().enumerate() {
+        let r = &res[k * 3..k * 3 + 3];
+        let (Some(f0), Some(f1), Some(rs)) = (r[0].as_deref().and_then(|o| addr_word(o, 0)), r[1].as_deref().and_then(|o| addr_word(o, 0)), r[2].as_deref()) else { continue };
+        let (Some(r0), Some(r1)) = (u128_word(rs, 0), u128_word(rs, 1)) else { continue };
+        if r0 == 0 || r1 == 0 {
+            continue;
+        }
+        pend.push((c, f0, f1, r0, r1));
+    }
+    let mut reqs = Vec::new();
+    for (_, f0, f1, _, _) in &pend {
+        for f in [f0, f1] {
+            reqs.push((*f, sel("token()")));
+            reqs.push((*f, sel("decimals()")));
+        }
+    }
+    let info = rpc.calls(block, &reqs);
+    let mut underlying = Vec::new();
+    for k in 0..pend.len() {
+        let i = &info[k * 4..k * 4 + 4];
+        let (Some(u0), Some(d0), Some(u1), Some(d1)) = (i[0].as_deref().and_then(|o| addr_word(o, 0)), i[1].as_deref().and_then(|o| word(o, 0)), i[2].as_deref().and_then(|o| addr_word(o, 0)), i[3].as_deref().and_then(|o| word(o, 0))) else {
+            underlying.push(None);
+            continue;
+        };
+        underlying.push(Some((u0, d0, u1, d1)));
+    }
+    let toks: Vec<Address> = underlying.iter().flatten().flat_map(|(u0, _, u1, _)| [*u0, *u1]).collect();
+    let mut dec: HashMap<Address, u8> = HashMap::new();
+    rpc.decimals(block, &toks, &mut dec);
+    let mut keep = Vec::new();
+    for (p, u) in pend.iter().zip(&underlying) {
+        let Some((u0, d0, u1, d1)) = u else { continue };
+        let same_scale = dec.get(u0).is_some_and(|d| U256::from(*d) == *d0) && dec.get(u1).is_some_and(|d| U256::from(*d) == *d1);
+        if !same_scale || u0 == u1 || *u0 == Address::ZERO || *u1 == Address::ZERO {
+            continue;
+        }
+        keep.push((p, *u0, *u1));
+    }
+    // A fwToken redeems only against the underlying it holds (most of its supply is unbacked): read it.
+    let reqs: Vec<(Address, Bytes)> = keep.iter().flat_map(|((_, f0, f1, _, _), u0, u1)| [balance_of_call(*u0, *f0), balance_of_call(*u1, *f1)]).collect();
+    let backing = rpc.calls(block, &reqs);
+    let mut out = Vec::new();
+    for (k, ((c, f0, f1, r0, r1), u0, u1)) in keep.iter().enumerate() {
+        let (Some(b0), Some(b1)) = (backing[k * 2].as_deref().and_then(|o| u128_word(o, 0)), backing[k * 2 + 1].as_deref().and_then(|o| u128_word(o, 0))) else { continue };
+        let data = PoolData::RingV2(RingV2State { v2: UniV2State { reserve0: *r0, reserve1: *r1, fee_ppm: RING_V2_FEE_PPM }, backing0: b0, backing1: b1, fw0: *f0, fw1: *f1 });
+        out.push(raw2(blank_entry(VenueKind::RingV2, c.addr, data, *u0, *u1), c.events));
+    }
+    out
+}
+
+/// `token.balanceOf(who)` as an eth_call request.
+fn balance_of_call(token: Address, who: Address) -> (Address, Bytes) {
+    let mut v = keccak256(b"balanceOf(address)")[..4].to_vec();
+    v.extend_from_slice(who.into_word().as_slice());
+    (token, Bytes::from(v))
+}
+
+/// Ring V2's swap fee (the pair's K check is the Uniswap V2 one: 0.3%).
+pub const RING_V2_FEE_PPM: u32 = 3000;
+
+/// The Maker LitePSM USDC-A: USDC <-> DAI at 1:1 plus the `tin` / `tout` fees. Read directly (a single
+/// known contract, not a discovered family); skipped when it is not deployed at `block`.
+fn hydrate_lite_psm(rpc: &ChainRpc, block: u64) -> Vec<Raw> {
+    let psm = addrs::LITE_PSM_USDC_A;
+    let bal = balance_of_call;
+    let res = rpc.calls(block, &[(psm, sel("gem()")), (psm, sel("dai()")), (psm, sel("pocket()")), (psm, sel("tin()")), (psm, sel("tout()")), (psm, sel("to18ConversionFactor()")), (psm, sel("live()"))]);
+    let (Some(gem), Some(dai), Some(pocket), Some(tin), Some(tout), Some(to18)) = (
+        res[0].as_deref().and_then(|o| addr_word(o, 0)),
+        res[1].as_deref().and_then(|o| addr_word(o, 0)),
+        res[2].as_deref().and_then(|o| addr_word(o, 0)),
+        res[3].as_deref().and_then(|o| word(o, 0)),
+        res[4].as_deref().and_then(|o| word(o, 0)),
+        res[5].as_deref().and_then(|o| u128_word(o, 0)),
+    ) else { return Vec::new() };
+    if gem != addrs::USDC || dai != addrs::DAI || to18 == 0 || to18 > u64::MAX as u128 {
+        return Vec::new();
+    }
+    let live = res[6].as_deref().and_then(|o| word(o, 0)).is_some_and(|v| !v.is_zero());
+    let bals = rpc.calls(block, &[bal(gem, pocket), bal(dai, psm)]);
+    let (Some(gem_balance), Some(dai_balance)) = (bals[0].as_deref().and_then(|o| u128_word(o, 0)), bals[1].as_deref().and_then(|o| u128_word(o, 0))) else { return Vec::new() };
+    // The PSM stores type(uint256).max to halt a direction; any value above u128 saturates to that sentinel.
+    let sat = |w: U256| u128::try_from(w).unwrap_or(LitePsmState::HALTED);
+    let st = LitePsmState { tin: sat(tin), tout: sat(tout), gem_balance, dai_balance, to18: to18 as u64, pocket };
+    let mut entry = blank_entry(VenueKind::LitePsm, psm, PoolData::LitePsm(st), gem, dai);
+    entry.active = live;
+    vec![raw2(entry, LITE_PSM_SCORE)]
+}
+
+/// Ranking score of the LitePSM: always ahead of event-ranked pools when the graph is full.
+const LITE_PSM_SCORE: u32 = 1_000_000;
 
 fn hydrate_v2(rpc: &ChainRpc, block: u64, cfg: &DiscoveryConfig, cands: &[&Candidate]) -> Vec<Raw> {
     let mut reqs = Vec::new();
@@ -975,7 +1093,7 @@ fn hydrate_balancer(rpc: &ChainRpc, block: u64, cands: &[&Candidate]) -> Vec<Raw
 
 fn edges_of(entry: &PoolEntry) -> usize {
     match &entry.data {
-        PoolData::UniV2(_) | PoolData::UniV3(_) | PoolData::UniV4(_) | PoolData::Erc4626(_) => 2,
+        PoolData::UniV2(_) | PoolData::UniV3(_) | PoolData::UniV4(_) | PoolData::Erc4626(_) | PoolData::LitePsm(_) | PoolData::RingV2(_) => 2,
         PoolData::CurveStable(c) => (c.n_coins as usize) * (c.n_coins as usize - 1),
         PoolData::CurveCrypto(c) => (c.n_coins as usize) * (c.n_coins as usize - 1),
         PoolData::BalancerV2(b) => (b.n_tokens as usize) * (b.n_tokens as usize - 1),
@@ -1030,6 +1148,10 @@ pub fn discover(rpc: &ChainRpc, block: Option<u64>, cfg: &DiscoveryConfig) -> Re
     let cands = scan(rpc, head, cfg);
     let mut raws: Vec<Raw> = Vec::new();
     raws.extend(hydrate_v2(rpc, head, cfg, &top(&cands, &[Family::V2], cfg.cap_v2)));
+    raws.extend(hydrate_ring(rpc, head, cfg, &top(&cands, &[Family::V2], cfg.cap_v2 + RING_SCAN_EXTRA)));
+    if cfg.lite_psm {
+        raws.extend(hydrate_lite_psm(rpc, head));
+    }
     raws.extend(hydrate_v3(rpc, head, cfg, &top(&cands, &[Family::V3], cfg.cap_v3)));
     raws.extend(hydrate_v4(rpc, head, cfg, &top(&cands, &[Family::V4], cfg.cap_v4)));
     raws.extend(hydrate_curve(rpc, head, &top(&cands, &[Family::CurveStable, Family::CurveCrypto, Family::CurveTri], cfg.cap_curve)));

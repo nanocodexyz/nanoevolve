@@ -1035,6 +1035,7 @@ fn build_step(graph: &PoolGraph, e: &Edge, amount_override: U256) -> SwapStep {
     s.amount_override = amount_override;
     match &pool.data {
         PoolData::UniV2(v) => s.fee = v.fee_ppm,
+        PoolData::RingV2(v) => s.fee = v.v2.fee_ppm,
         PoolData::UniV3(v) => {
             s.fee = v.fee_ppm;
             s.tick_spacing = v.tick_spacing;
@@ -1049,7 +1050,7 @@ fn build_step(graph: &PoolGraph, e: &Edge, amount_override: U256) -> SwapStep {
         PoolData::CurveStable(v) => s.flags = v.flags,
         PoolData::CurveCrypto(v) => s.flags = v.flags,
         PoolData::BalancerV2(v) => s.pool_id = v.pool_id,
-        PoolData::Erc4626(_) => {}
+        PoolData::Erc4626(_) | PoolData::LitePsm(_) => {}
     }
     s
 }

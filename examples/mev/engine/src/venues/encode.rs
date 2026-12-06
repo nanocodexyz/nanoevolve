@@ -97,6 +97,8 @@ pub fn from_abi_step(s: &Step) -> SwapStep {
         4 => VenueKind::CurveCrypto,
         5 => VenueKind::BalancerV2,
         6 => VenueKind::Erc4626,
+        7 => VenueKind::LitePsm,
+        8 => VenueKind::RingV2,
         k => panic!("unknown venue kind {k}"),
     };
     SwapStep {
@@ -181,6 +183,9 @@ pub fn make_step(graph: &PoolGraph, edge: &Edge) -> SwapStep {
     };
     match &pool.data {
         PoolData::UniV2(s) => step.fee = s.fee_ppm,
+        PoolData::RingV2(s) => step.fee = s.v2.fee_ppm,
+        // sellGem (zero_for_one) / buyGem: the executor reads tout and to18 from the PSM itself.
+        PoolData::LitePsm(_) => {}
         PoolData::UniV3(s) => {
             step.fee = s.fee_ppm;
             step.tick_spacing = s.tick_spacing;
@@ -389,5 +394,38 @@ mod tests {
         assert_eq!((s.kind, s.curve_i, s.curve_j, s.flags), (VenueKind::CurveStable, 0, 1, FLAG_NATIVE));
         let s = make_step(&g, &find(&g, bal, weth));
         assert_eq!((s.kind, s.pool_id, s.token_in, s.token_out), (VenueKind::BalancerV2, B256::repeat_byte(0xb1), addrs::WETH, addrs::USDC));
+
+        // LitePSM: token0 = gem (USDC), token1 = DAI; zero_for_one is sellGem.
+        let dai = g.register_token(addrs::DAI, 18);
+        let psm = g.add_pool(PoolEntry {
+            id: Default::default(),
+            kind: VenueKind::LitePsm,
+            address: addrs::LITE_PSM_USDC_A,
+            token0: usdc,
+            token1: dai,
+            token0_addr: addrs::USDC,
+            token1_addr: addrs::DAI,
+            active: true,
+            data: PoolData::LitePsm(crate::types::LitePsmState { to18: 1_000_000_000_000, ..Default::default() }),
+        });
+        let s = make_step(&g, &find(&g, psm, usdc));
+        assert_eq!((s.kind, s.pool, s.token_in, s.token_out, s.zero_for_one), (VenueKind::LitePsm, addrs::LITE_PSM_USDC_A, addrs::USDC, addrs::DAI, true));
+        let s = make_step(&g, &find(&g, psm, dai));
+        assert_eq!((s.kind, s.token_in, s.token_out, s.zero_for_one), (VenueKind::LitePsm, addrs::DAI, addrs::USDC, false));
+        // Ring V2: the entry holds the underlying tokens, the executor wraps and unwraps itself.
+        let wbtc = g.register_token(addrs::WBTC, 8);
+        let ring = g.add_pool(PoolEntry {
+            id: Default::default(),
+            kind: VenueKind::RingV2,
+            address: Address::repeat_byte(0xe7),
+            token0: wbtc,
+            token1: weth,
+            token0_addr: addrs::WBTC,
+            token1_addr: addrs::WETH,
+            active: true,
+            data: PoolData::RingV2(crate::types::RingV2State { v2: UniV2State { reserve0: 1, reserve1: 1, fee_ppm: 3000 }, ..Default::default() }),
+        });
+        let s = make_step(&g, &find(&g, ring, weth));
+        assert_eq!((s.kind, s.pool, s.token_in, s.token_out, s.zero_for_one, s.fee), (VenueKind::RingV2, Address::repeat_byte(0xe7), addrs::WETH, addrs::WBTC, false, 3000));
     }
 }

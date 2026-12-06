@@ -50,6 +50,14 @@ mod vault_ev {
         event Withdraw(address indexed sender, address indexed receiver, address indexed owner, uint256 assets, uint256 shares);
     }
 }
+mod erc20_ev {
+    use super::sol;
+    sol! { event Transfer(address indexed from, address indexed to, uint256 value); }
+}
+mod psm_ev {
+    use super::sol;
+    sol! { event File(bytes32 indexed what, uint256 data); }
+}
 mod balancer_ev {
     use super::sol;
     sol! { event Swap(bytes32 indexed poolId, address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut); }
@@ -145,6 +153,8 @@ struct Topics {
     vault_deposit: B256,
     vault_withdraw: B256,
     balancer_swap: B256,
+    erc20_transfer: B256,
+    psm_file: B256,
 }
 
 impl Topics {
@@ -162,6 +172,8 @@ impl Topics {
             vault_deposit: vault_ev::Deposit::SIGNATURE_HASH,
             vault_withdraw: vault_ev::Withdraw::SIGNATURE_HASH,
             balancer_swap: balancer_ev::Swap::SIGNATURE_HASH,
+            erc20_transfer: erc20_ev::Transfer::SIGNATURE_HASH,
+            psm_file: psm_ev::File::SIGNATURE_HASH,
         }
     }
 }
@@ -174,8 +186,18 @@ pub struct GraphUpdater {
     edge_start: [u32; MAX_POOLS],
     edge_len: [u16; MAX_POOLS],
     marks: [u64; MARK_WORDS],
+    /// Pool indexes of the LitePSM pools: their balances move through token Transfers, not PSM events.
+    psm_pools: [u16; MAX_LITE_PSMS],
+    /// Pool indexes of the Ring V2 pairs: the backing of their fwTokens moves through underlying Transfers.
+    ring_pools: [u16; MAX_RING_PAIRS],
     topics: Topics,
 }
+
+/// Ring V2 pairs tracked for fwToken backing (discovery caps the pairs it registers below this).
+pub const MAX_RING_PAIRS: usize = 128;
+
+/// LitePSM pools tracked through token Transfers (one per gem: USDC-A is the only deployment today).
+const MAX_LITE_PSMS: usize = 4;
 
 #[inline]
 fn addr_key(a: &Address) -> u64 {
@@ -212,6 +234,8 @@ impl GraphUpdater {
             edge_start: [0; MAX_POOLS],
             edge_len: [0; MAX_POOLS],
             marks: [0; MARK_WORDS],
+            psm_pools: [EMPTY; MAX_LITE_PSMS],
+            ring_pools: [EMPTY; MAX_RING_PAIRS],
             topics: Topics::new(),
         })
     }
@@ -223,8 +247,21 @@ impl GraphUpdater {
         self.id_slots.fill(Slot { key: 0, pool: EMPTY });
         self.edge_len.fill(0);
         self.marks.fill(0);
+        self.psm_pools.fill(EMPTY);
+        self.ring_pools.fill(EMPTY);
+        let mut psms = 0;
+        let mut rings = 0;
         for i in 0..graph.pool_count {
             let Some(p) = graph.pools[i].as_ref() else { continue };
+            if matches!(p.data, PoolData::LitePsm(_)) && psms < MAX_LITE_PSMS {
+                self.psm_pools[psms] = i as u16;
+                psms += 1;
+            }
+            if matches!(p.data, PoolData::RingV2(_)) {
+                assert!(rings < MAX_RING_PAIRS, "more Ring V2 pairs than the updater tracks");
+                self.ring_pools[rings] = i as u16;
+                rings += 1;
+            }
             match &p.data {
                 PoolData::UniV4(v) => slots_insert(&mut self.id_slots, id_key(&v.pool_id), i as u16),
                 PoolData::BalancerV2(b) => slots_insert(&mut self.id_slots, id_key(&b.pool_id), i as u16),
@@ -339,6 +376,10 @@ impl GraphUpdater {
                 PoolData::UniV2(s) => {
                     s.reserve0 = r0;
                     s.reserve1 = r1;
+                }
+                PoolData::RingV2(s) => {
+                    s.v2.reserve0 = r0;
+                    s.v2.reserve1 = r1;
                 }
                 _ => return None,
             }
@@ -487,11 +528,104 @@ impl GraphUpdater {
                 PoolData::UniV4(s) => apply_liquidity_delta(&mut s.liquidity, s.tick, &mut s.tick_count, &mut s.ticks, lower, upper, delta),
                 _ => return None,
             }
+        } else if t0 == t.psm_file {
+            // File(bytes32 indexed what, uint256 data) on the PSM: tin / tout changed.
+            if data.len() < 32 || topics.len() != 2 {
+                return None;
+            }
+            pidx = self.find_addr(graph, &log.address)?;
+            let value = U256::from_be_slice(word(data, 0)).saturating_to::<u128>();
+            match &mut graph.pool_mut(PoolId(pidx as u16)).data {
+                PoolData::LitePsm(s) => {
+                    if topics[1] == psm_what(b"tin") {
+                        s.tin = value;
+                    } else if topics[1] == psm_what(b"tout") {
+                        s.tout = value;
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        } else if t0 == t.erc20_transfer {
+            // Gem moving in/out of the pocket and DAI moving in/out of the PSM are the PSM's liquidity.
+            if data.len() < 32 || topics.len() != 3 {
+                return None;
+            }
+            let value = U256::from_be_slice(word(data, 0)).saturating_to::<u128>();
+            let psm = self.apply_psm_transfer(graph, log, topics[1], topics[2], value);
+            let ring = self.apply_ring_transfer(graph, log, topics[1], topics[2], value);
+            pidx = psm.or(ring)?;
         } else {
             return None;
         }
         self.refresh_edges(graph, pidx);
         Some(pidx)
+    }
+
+    /// Applies one token Transfer to the LitePSM balances it moves; returns the pool index it changed.
+    #[inline]
+    fn apply_psm_transfer(&self, graph: &mut PoolGraph, log: &Log, from: B256, to: B256, value: u128) -> Option<usize> {
+        let (from, to) = (Address::from_word(from), Address::from_word(to));
+        for k in 0..MAX_LITE_PSMS {
+            let pidx = self.psm_pools[k] as usize;
+            if pidx == EMPTY as usize {
+                return None;
+            }
+            let Some(p) = graph.pools[pidx].as_ref() else { continue };
+            let PoolData::LitePsm(s) = &p.data else { continue };
+            let (psm, pocket) = (p.address, s.pocket);
+            let gem_move = log.address == p.token0_addr && (from == pocket || to == pocket);
+            let dai_move = log.address == p.token1_addr && (from == psm || to == psm);
+            if !gem_move && !dai_move {
+                continue;
+            }
+            let PoolData::LitePsm(s) = &mut graph.pool_mut(PoolId(pidx as u16)).data else { unreachable!() };
+            // Gem and DAI are different tokens, so a log moves at most one of the two balances.
+            let (bal, holder) = if gem_move { (&mut s.gem_balance, pocket) } else { (&mut s.dai_balance, psm) };
+            if to == holder {
+                *bal = bal.saturating_add(value);
+            }
+            if from == holder {
+                *bal = bal.saturating_sub(value);
+            }
+            return Some(pidx);
+        }
+        None
+    }
+
+    /// Applies one underlying-token Transfer to the fwToken backing it moves (a wrap pays the fwToken, an unwrap
+    /// is paid by it). A fwToken is shared by many pairs: every pair holding it is updated and refreshed; the
+    /// last one is returned as the touched pool.
+    #[inline]
+    fn apply_ring_transfer(&self, graph: &mut PoolGraph, log: &Log, from: B256, to: B256, value: u128) -> Option<usize> {
+        let (from, to) = (Address::from_word(from), Address::from_word(to));
+        let mut last = None;
+        for k in 0..MAX_RING_PAIRS {
+            let pidx = self.ring_pools[k] as usize;
+            if pidx == EMPTY as usize {
+                break;
+            }
+            let Some(p) = graph.pools[pidx].as_ref() else { continue };
+            let PoolData::RingV2(s) = &p.data else { continue };
+            let side0 = log.address == p.token0_addr && (from == s.fw0 || to == s.fw0);
+            let side1 = log.address == p.token1_addr && (from == s.fw1 || to == s.fw1);
+            if !side0 && !side1 {
+                continue;
+            }
+            let PoolData::RingV2(s) = &mut graph.pool_mut(PoolId(pidx as u16)).data else { unreachable!() };
+            // The two underlyings are distinct tokens, so a log moves at most one backing.
+            let (bal, holder) = if side0 { (&mut s.backing0, s.fw0) } else { (&mut s.backing1, s.fw1) };
+            if to == holder {
+                *bal = bal.saturating_add(value);
+            }
+            if from == holder {
+                *bal = bal.saturating_sub(value);
+            }
+            self.refresh_edges(graph, pidx);
+            last = Some(pidx);
+        }
+        last
     }
 
     #[inline]
@@ -565,8 +699,20 @@ fn ln_sqrt_price(sqrt: U256, zero_for_one: bool, fee_ppm: u32) -> Option<f64> {
 pub fn edge_ln_rate(p: &PoolEntry, e: &Edge) -> Option<f64> {
     let (i, j) = (e.coin_i as usize, e.coin_j as usize);
     match &p.data {
+        PoolData::LitePsm(s) => {
+            let r = crate::venues::psm::spot_rate(s, e.zero_for_one);
+            (r > 0.0 && r.is_finite()).then(|| r.ln())
+        }
         PoolData::UniV2(s) => {
             if s.reserve0 == 0 || s.reserve1 == 0 {
+                return None;
+            }
+            let (rin, rout) = if e.zero_for_one { (s.reserve0, s.reserve1) } else { (s.reserve1, s.reserve0) };
+            Some((rout as f64).ln() - (rin as f64).ln() + ln_ppm_fee(s.fee_ppm))
+        }
+        PoolData::RingV2(r) => {
+            let s = &r.v2;
+            if s.reserve0 == 0 || s.reserve1 == 0 || !crate::venues::ring::tradable(r, e.zero_for_one) {
                 return None;
             }
             let (rin, rout) = if e.zero_for_one { (s.reserve0, s.reserve1) } else { (s.reserve1, s.reserve0) };
@@ -676,6 +822,15 @@ fn patch_tick(current_tick: i32, tick_count: &mut u16, ticks: &mut [TickEntry; M
             }
         }
     }
+}
+
+/// The bytes32 `what` argument of a PSM `file` call: the ASCII name, right padded with zeros.
+#[inline]
+fn psm_what(name: &[u8]) -> B256 {
+    assert!(name.len() <= 32);
+    let mut w = [0u8; 32];
+    w[..name.len()].copy_from_slice(name);
+    B256::new(w)
 }
 
 #[inline]

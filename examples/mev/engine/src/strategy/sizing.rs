@@ -26,6 +26,9 @@ pub fn step_gas(kind: VenueKind) -> u32 {
         VenueKind::CurveCrypto => 200_000,
         VenueKind::BalancerV2 => 130_000,
         VenueKind::Erc4626 => 90_000,
+        VenueKind::LitePsm => 90_000,
+        // wrap + V2 swap + unwrap
+        VenueKind::RingV2 => 220_000,
     }
 }
 

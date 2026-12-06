@@ -264,7 +264,13 @@ pub fn quote_f64(pool: &PoolEntry, edge: &Edge, x: f64) -> f64 {
             }
         }
         PoolData::UniV2(s) => v2_out_f64(s, edge.zero_for_one, x),
+        PoolData::RingV2(s) => {
+            let out = v2_out_f64(&s.v2, edge.zero_for_one, x);
+            let backing = if edge.zero_for_one { s.backing1 } else { s.backing0 };
+            if out > backing as f64 { 0.0 } else { out }
+        }
         PoolData::Erc4626(s) => erc4626_out_f64(s, edge.zero_for_one, x),
+        PoolData::LitePsm(s) => u256_to_f64(crate::venues::psm::quote(s, edge.zero_for_one, f64_to_u256(x))),
     }
 }
 
@@ -275,7 +281,9 @@ impl VenueMath for FastVenueMath {
         }
         match &pool.data {
             PoolData::UniV2(s) => v2_out(s, edge.zero_for_one, amount_in),
+            PoolData::RingV2(s) => crate::venues::ring::quote(s, edge.zero_for_one, amount_in),
             PoolData::Erc4626(s) => erc4626_out(s, edge.zero_for_one, amount_in),
+            PoolData::LitePsm(s) => crate::venues::psm::quote(s, edge.zero_for_one, amount_in),
             _ => f64_to_u256(quote_f64(pool, edge, u256_to_f64(amount_in))),
         }
     }
@@ -291,6 +299,21 @@ impl VenueMath for FastVenueMath {
                 } else {
                     s.reserve1 = s.reserve1.saturating_add(din);
                     s.reserve0 = s.reserve0.saturating_sub(dout);
+                }
+            }
+            PoolData::RingV2(s) => {
+                // Reserves and backing move the same way (wrap in, unwrap out).
+                let (din, dout) = (u128_sat(amount_in), u128_sat(amount_out));
+                if edge.zero_for_one {
+                    s.v2.reserve0 = s.v2.reserve0.saturating_add(din);
+                    s.v2.reserve1 = s.v2.reserve1.saturating_sub(dout);
+                    s.backing0 = s.backing0.saturating_add(din);
+                    s.backing1 = s.backing1.saturating_sub(dout);
+                } else {
+                    s.v2.reserve1 = s.v2.reserve1.saturating_add(din);
+                    s.v2.reserve0 = s.v2.reserve0.saturating_sub(dout);
+                    s.backing1 = s.backing1.saturating_add(din);
+                    s.backing0 = s.backing0.saturating_sub(dout);
                 }
             }
             PoolData::UniV3(s) => {
@@ -316,6 +339,16 @@ impl VenueMath for FastVenueMath {
                 b.balances[i] = b.balances[i].saturating_add(amount_in);
                 b.balances[j] = b.balances[j].saturating_sub(amount_out);
             }
+            PoolData::LitePsm(s) => {
+                // Same balance moves as venues::psm::apply, saturating instead of asserting.
+                if edge.zero_for_one {
+                    s.dai_balance = s.dai_balance.saturating_sub(u128_sat(amount_out));
+                    s.gem_balance = s.gem_balance.saturating_add(u128_sat(amount_in));
+                } else {
+                    s.gem_balance = s.gem_balance.saturating_sub(u128_sat(amount_out));
+                    s.dai_balance = s.dai_balance.saturating_add(u128_sat(crate::venues::psm::buy_gem_dai_cost(s, amount_out)));
+                }
+            }
             PoolData::Erc4626(s) => {
                 if edge.zero_for_one {
                     s.total_assets = s.total_assets.saturating_add(amount_in);
@@ -333,9 +366,18 @@ impl VenueMath for FastVenueMath {
             return DEAD;
         }
         let rate = match &pool.data {
+            PoolData::LitePsm(s) => crate::venues::psm::spot_rate(s, edge.zero_for_one),
             PoolData::UniV2(s) => {
                 let (rin, rout) = if edge.zero_for_one { (s.reserve0, s.reserve1) } else { (s.reserve1, s.reserve0) };
                 if rin == 0 || rout == 0 {
+                    return DEAD;
+                }
+                (rout as f64 / rin as f64) * (1.0 - s.fee_ppm as f64 / PPM as f64)
+            }
+            PoolData::RingV2(r) => {
+                let s = &r.v2;
+                let (rin, rout) = if edge.zero_for_one { (s.reserve0, s.reserve1) } else { (s.reserve1, s.reserve0) };
+                if rin == 0 || rout == 0 || !crate::venues::ring::tradable(r, edge.zero_for_one) {
                     return DEAD;
                 }
                 (rout as f64 / rin as f64) * (1.0 - s.fee_ppm as f64 / PPM as f64)
