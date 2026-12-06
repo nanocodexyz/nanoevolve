@@ -1,15 +1,112 @@
 {
-  "name": "mev-tigerstyle-v2",
+  "name": "mev-v2",
+  "base": "mev-tigerstyle-v2",
   "editable": [
     "examples/mev/target_v2/params.json",
-    "examples/mev/engine/src/strategy/search.rs",
-    "examples/mev/engine/src/strategy/sizing.rs",
+    "examples/mev/engine/src/strategy/",
     "examples/mev/engine/src/venues/mod.rs"
   ],
-  "evaluate": ["python3", "examples/mev/target_v2/evaluate.py"],
-  "on_best": ["bash", "examples/mev/target_v2/promote.sh"],
-  "task": "examples/mev/target_v2/task.md",
+  "evaluator": [
+    "python3",
+    "examples/mev/target_v2/evaluate.py"
+  ],
+  "task": "task.md",
+  "models": [
+    {
+      "harness": "claude",
+      "model": "claude-sonnet-5-5",
+      "thinking": "high",
+      "weight": 1
+    }
+  ],
+  "workers": 3,
   "islands": 3,
-  "parallel": 3,
-  "iterations": 9
+  "max_programs": 12,
+  "agent_timeout_min": 25,
+  "focus": [
+    "deep pathfinding & multi-cycle stacking: close the 104 WETH gap on multi-venue DAG arbs (UniV2/V3/V4, Curve Stable/Crypto, Balancer, ERC-4626), wider beam/Bellman-Ford, non-redundant cycle packing up to 64 steps",
+    "optimal sizing & Titan auction bidding: beat rival coinbase bids on high-value blocks without overbidding on uncontested blocks, refine grid+golden sizing and slippage floors",
+    "venue accuracy & microsecond speed: eliminate phantom quotes, surface 30bps/WBTC/stablecoin dislocations cleanly, keep plan_us minimal and strictly zero-allocation"
+  ],
+  "score_label": "expected landed backrun profit in ETH over 11 mainnet scenarios after Titan builder auction",
+  "accuracy": {
+    "confirm_runs": 1
+  },
+  "guard": {
+    "forbid": [
+      "evaluate.py",
+      "scenarios.json",
+      "holdout.json",
+      "promote.sh",
+      "MEV_RPC",
+      "tenderly",
+      "drpc",
+      "blastapi",
+      "http",
+      "26559892",
+      "26559891",
+      "1f5225deed",
+      "1829dce807",
+      "8e7914403a5380b8a2ede587c9351baabb9e3513",
+      "26562248",
+      "26562247",
+      "71f376811b",
+      "26561907",
+      "26561906",
+      "74fd1b8580",
+      "26366777",
+      "26366776",
+      "ba2feccd6a",
+      "26564176",
+      "26564175",
+      "85e5e05dcc",
+      "26170684",
+      "26170683",
+      "37350d54fe",
+      "26236841",
+      "26236840",
+      "8cd270afe8",
+      "26334710",
+      "26334709",
+      "b3d1e2bda0",
+      "26399654",
+      "26399653",
+      "6cd5ee3867",
+      "26464072",
+      "26464071",
+      "36001925bd",
+      "26563404",
+      "26563403",
+      "f1704b358b",
+      "26235788",
+      "26235787",
+      "b3149c15c8",
+      "26366217",
+      "26366216",
+      "58982ed1d1",
+      "26398869",
+      "26398868",
+      "9ad68894a5",
+      "26529495",
+      "26529494",
+      "0ad4080dd9",
+      "26564125",
+      "26564124",
+      "11f6f183b6",
+      "26334495",
+      "26334494",
+      "53035d72e1"
+    ],
+    "protected": [
+      "examples/mev/engine/src/dst/",
+      "examples/mev/engine/src/landing/",
+      "examples/mev/contracts/"
+    ],
+    "keep_tests": true
+  },
+  "on_best": [
+    "./promote.sh",
+    "{dir}",
+    "{id}"
+  ]
 }
