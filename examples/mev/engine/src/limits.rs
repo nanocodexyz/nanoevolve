@@ -1,0 +1,40 @@
+//! TigerStyle explicit compile-time hard limits.
+//! Every array, loop, queue, and search depth is bounded by one of these constants.
+
+pub const MAX_TOKENS: usize = 512;
+pub const MAX_POOLS: usize = 2048;
+pub const MAX_EDGES: usize = 8192;
+pub const MAX_ADJ_PER_TOKEN: usize = 256;
+pub const MAX_TICKS_PER_POOL: usize = 128;
+pub const MAX_CURVE_COINS: usize = 4;
+pub const MAX_HOPS: usize = 8;
+pub const MAX_CYCLES_PER_PLAN: usize = 16;
+pub const MAX_STEPS_PER_TX: usize = 64;
+pub const MAX_CALLS_PER_PLAN: usize = 4;
+pub const MAX_CANDIDATES: usize = 256;
+pub const MAX_SIZING_ITERS: usize = 24;
+pub const MAX_BELLMAN_ITERS: usize = 8;
+pub const MAX_NEWTON_ITERS: usize = 64;
+pub const MAX_PENDING_BUNDLES: usize = 64;
+pub const MAX_REORG_DEPTH: usize = 16;
+pub const MAX_TOUCHED_POOLS: usize = 256;
+pub const MAX_BLOCK_TXS: usize = 2048;
+pub const MAX_BUILDERS: usize = 8;
+pub const MAX_EVM_VERIFY_CANDIDATES: usize = 8;
+
+/// Well-known Ethereum mainnet protocol addresses.
+pub mod addrs {
+    use alloy_primitives::{Address, address};
+    pub const WETH: Address = address!("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+    pub const USDC: Address = address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+    pub const USDT: Address = address!("0xdAC17F958D2ee523a2206206994597C13D831ec7");
+    pub const DAI: Address = address!("0x6B175474E89094C44Da98b954EedeAC495271d0F");
+    pub const WBTC: Address = address!("0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599");
+    pub const MORPHO_BLUE: Address = address!("0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb");
+    pub const BALANCER_V2_VAULT: Address = address!("0xBA12222222228d8Ba445958a75a0704d566BF2C8");
+    pub const UNI_V2_FACTORY: Address = address!("0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f");
+    pub const SUSHI_V2_FACTORY: Address = address!("0xC0AEe478e3658e2610c5F7A4A2E1777cE9e4f2Ac");
+    pub const UNI_V3_FACTORY: Address = address!("0x1F98431c8aD98523631AE4a59f267346ea31F984");
+    pub const UNI_V4_POOL_MANAGER: Address = address!("0x000000000004444c5dc75cb358380d2e3de08a90");
+    pub const TITAN_BUILDER: Address = address!("0x4838b106fce9647bdf1e7877bf73ce8b0bad5f97");
+}

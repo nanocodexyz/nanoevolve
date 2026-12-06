@@ -1,0 +1,264 @@
+//! Empirical builder auction model.
+//!
+//! P(land) = market_share x P(beat rivals) x P(clear inclusion floor)
+//!
+//! * `market_share`: probability that the block is built by a builder we submitted to. Calibrated
+//!   from 60 real mainnet blocks (see [calibration]) and then adapted online from observed
+//!   landing/miss outcomes (Beta posterior with exponential forgetting).
+//! * P(beat rivals): logistic in `ln(bid / rival)`. `rival` is the observed rival coinbase payment
+//!   when known, otherwise `rival_frac x gross_profit`, where `rival_frac` is tuned online by
+//!   gradient ascent on the log-likelihood of contested outcomes.
+//! * P(clear floor): logistic in `ln(bid / floor_ref)`; `floor_ref` is the 10th percentile of the
+//!   largest single-transaction priority payout in recent blocks: bids below it are not worth a
+//!   builder's block space.
+//!
+//! Everything here is `Copy` and allocation-free; the bid search is a fixed-size grid.
+
+use super::titan::BuilderKind;
+use serde::{Deserialize, Serialize};
+
+/// Calibration from 60 real mainnet blocks (26570294..=26570353, two consecutive 30-block windows),
+/// measured on an archive reth node by `landing/calibrate.py` (raw output in `landing/calibration.json`).
+/// The first 30-block window alone had Titan at 70%, the second at 47%: pooled shares are used.
+pub mod calibration {
+    pub const BLOCKS_SAMPLED: u32 = 60;
+    pub const FIRST_BLOCK: u64 = 26_570_294;
+    pub const LAST_BLOCK: u64 = 26_570_353;
+    /// Share of blocks by fee-recipient / extraData builder identity, in bps.
+    /// Titan 35/60, Quasar 12/60, BuilderNet (incl. Flashbots) 8/60, others 5/60; Beaverbuild 0/60.
+    pub const SHARE_TITAN_BPS: u16 = 5833;
+    pub const SHARE_QUASAR_BPS: u16 = 2000;
+    pub const SHARE_BUILDERNET_BPS: u16 = 1333;
+    pub const SHARE_BEAVERBUILD_BPS: u16 = 0;
+    /// Winning bid = builder's final payment tx to the proposer (43 of 60 blocks have such a tx).
+    pub const PROPOSER_PAYMENT_P10_WEI: u128 = 5_592_475_460_588_418;
+    pub const PROPOSER_PAYMENT_P50_WEI: u128 = 9_079_162_140_810_327;
+    pub const PROPOSER_PAYMENT_P90_WEI: u128 = 35_834_570_636_551_623;
+    /// Total priority fees paid to the fee recipient per block.
+    pub const BLOCK_PRIORITY_P10_WEI: u128 = 4_007_214_728_882_632;
+    pub const BLOCK_PRIORITY_P50_WEI: u128 = 8_862_618_759_547_054;
+    pub const BLOCK_PRIORITY_P90_WEI: u128 = 14_791_416_626_540_660;
+    /// Largest single-tx priority payout per block (the price of a top-of-block slot).
+    pub const TOP_TX_PAYOUT_P10_WEI: u128 = 272_127_800_000_000;
+    pub const TOP_TX_PAYOUT_P50_WEI: u128 = 729_532_125_000_000;
+    pub const TOP_TX_PAYOUT_P90_WEI: u128 = 3_582_697_284_037_638;
+}
+
+pub const BID_BPS_MIN: u16 = 5_000;
+pub const BID_BPS_MAX: u16 = 9_900;
+pub const BID_BPS_STEP: u16 = 10;
+/// Number of grid points searched by [AuctionModel::optimal_bid_bps] (compile-time bound).
+pub const BID_GRID_POINTS: usize = ((BID_BPS_MAX - BID_BPS_MIN) / BID_BPS_STEP) as usize + 1;
+/// Returned by [AuctionModel::optimal_bid_bps] when no bid in the grid leaves net profit > 0.
+pub const NO_PROFITABLE_BID_BPS: u16 = 0;
+
+const PRIOR_STRENGTH: f64 = 20.0;
+const SHARE_DECAY: f64 = 0.995;
+const RIVAL_FRAC_MIN: f64 = 0.05;
+const RIVAL_FRAC_MAX: f64 = 0.995;
+const Z_CLAMP: f64 = 40.0;
+
+/// Share (0..1) of blocks built by this builder in the calibration sample.
+pub fn calibrated_share(kind: BuilderKind) -> f64 {
+    let bps = match kind {
+        BuilderKind::Titan => calibration::SHARE_TITAN_BPS,
+        BuilderKind::Quasar => calibration::SHARE_QUASAR_BPS,
+        BuilderKind::BuilderNet => calibration::SHARE_BUILDERNET_BPS,
+        BuilderKind::Beaverbuild => calibration::SHARE_BEAVERBUILD_BPS,
+        // Flashbots' relay forwards into BuilderNet: counted there, not twice.
+        BuilderKind::Flashbots | BuilderKind::Custom => 0,
+    };
+    bps as f64 / 10_000.0
+}
+
+/// Outcome of one submitted bundle, fed to [AuctionModel::observe].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BidOutcome {
+    pub bid_wei: u128,
+    pub gross_profit_wei: u128,
+    /// Rival coinbase payment seen for the same opportunity; 0 if none observed.
+    pub observed_rival_wei: u128,
+    /// The block was built by a builder we submitted to.
+    pub built_by_our_builders: bool,
+    pub landed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AuctionModel {
+    /// Beta posterior over P(block built by one of our builders).
+    share_alpha: f64,
+    share_beta: f64,
+    /// Rival bid as a fraction of gross profit when no rival is observed.
+    rival_frac: f64,
+    /// Logistic steepness in ln(bid/rival) units.
+    steepness: f64,
+    /// Inclusion floor (wei) and its steepness.
+    floor_ref_wei: f64,
+    floor_steepness: f64,
+    /// Online learning rate for `rival_frac`.
+    learning_rate: f64,
+    observations: u64,
+}
+
+impl Default for AuctionModel {
+    fn default() -> Self {
+        Self::with_share(calibrated_share(BuilderKind::Titan))
+    }
+}
+
+#[inline]
+fn sigmoid(z: f64) -> f64 {
+    let z = z.clamp(-Z_CLAMP, Z_CLAMP);
+    1.0 / (1.0 + (-z).exp())
+}
+
+impl AuctionModel {
+    /// Prior share `s` with the calibration's prior strength.
+    pub fn with_share(s: f64) -> Self {
+        assert!((0.0..=1.0).contains(&s), "share must be a probability");
+        let s = s.clamp(0.01, 0.99);
+        Self {
+            share_alpha: s * PRIOR_STRENGTH,
+            share_beta: (1.0 - s) * PRIOR_STRENGTH,
+            rival_frac: 0.65,
+            steepness: 8.0,
+            floor_ref_wei: calibration::TOP_TX_PAYOUT_P10_WEI as f64,
+            floor_steepness: 1.5,
+            learning_rate: 0.05,
+            observations: 0,
+        }
+    }
+
+    /// Calibrated model for a fanout set: the union of distinct builders' calibrated shares.
+    pub fn for_builders(kinds: &[BuilderKind]) -> Self {
+        assert!(kinds.len() <= crate::limits::MAX_BUILDERS, "too many builders");
+        let mut sum = 0.0;
+        let mut seen = [false; 6];
+        for k in kinds {
+            let idx = *k as usize;
+            if !seen[idx] {
+                seen[idx] = true;
+                sum += calibrated_share(*k);
+            }
+        }
+        Self::with_share(sum.min(0.99))
+    }
+
+    /// Empirical probability that a block is built by one of our builders.
+    pub fn market_share(&self) -> f64 {
+        let total = self.share_alpha + self.share_beta;
+        assert!(total > 0.0, "share mass is positive");
+        self.share_alpha / total
+    }
+
+    pub fn rival_frac(&self) -> f64 {
+        self.rival_frac
+    }
+
+    pub fn observations(&self) -> u64 {
+        self.observations
+    }
+
+    fn rival_wei(&self, gross_profit_wei: u128, observed_rival_wei: u128) -> f64 {
+        let r = if observed_rival_wei > 0 { observed_rival_wei as f64 } else { self.rival_frac * gross_profit_wei as f64 };
+        r.max(1.0)
+    }
+
+    fn p_beat(&self, bid_wei: u128, rival: f64) -> f64 {
+        sigmoid(self.steepness * (bid_wei as f64 / rival).ln())
+    }
+
+    fn p_floor(&self, bid_wei: u128) -> f64 {
+        sigmoid(self.floor_steepness * (bid_wei as f64 / self.floor_ref_wei).ln())
+    }
+
+    /// P(our bundle lands in the target block). 0 for a zero bid or zero profit.
+    pub fn landing_probability(&self, bid_wei: u128, gross_profit_wei: u128, observed_rival_wei: u128) -> f64 {
+        if bid_wei == 0 || gross_profit_wei == 0 {
+            return 0.0;
+        }
+        let rival = self.rival_wei(gross_profit_wei, observed_rival_wei);
+        let p = self.market_share() * self.p_beat(bid_wei, rival) * self.p_floor(bid_wei);
+        assert!((0.0..=1.0).contains(&p), "landing probability out of range");
+        p
+    }
+
+    /// E[profit] = P(land) x (gross - bid - gas). Gas is only paid when the bundle lands.
+    /// Negative when the landed profit would be negative.
+    pub fn expected_landed_profit(
+        &self,
+        bid_wei: u128,
+        gross_profit_wei: u128,
+        gas_cost_wei: u128,
+        observed_rival_wei: u128,
+    ) -> f64 {
+        let net = gross_profit_wei as f64 - bid_wei as f64 - gas_cost_wei as f64;
+        self.landing_probability(bid_wei, gross_profit_wei, observed_rival_wei) * net
+    }
+
+    /// Bid in wei for a given bps of gross profit (saturating, exact for realistic values).
+    pub fn bid_wei_for_bps(gross_profit_wei: u128, bps: u16) -> u128 {
+        assert!(bps <= 10_000, "bps out of range");
+        match gross_profit_wei.checked_mul(bps as u128) {
+            Some(v) => v / 10_000,
+            None => gross_profit_wei / 10_000 * bps as u128,
+        }
+    }
+
+    /// Argmax over the bid grid [BID_BPS_MIN]..=[BID_BPS_MAX] of expected landed profit,
+    /// considering ONLY bids that leave strictly positive net profit after gas.
+    /// Returns [NO_PROFITABLE_BID_BPS] (0) if none does.
+    pub fn optimal_bid_bps(&self, gross_profit_wei: u128, gas_cost_wei: u128, observed_rival_wei: u128) -> u16 {
+        if gross_profit_wei == 0 || gross_profit_wei <= gas_cost_wei {
+            return NO_PROFITABLE_BID_BPS;
+        }
+        let mut best_bps = NO_PROFITABLE_BID_BPS;
+        let mut best_e = f64::NEG_INFINITY;
+        let mut bps = BID_BPS_MIN;
+        let mut iters = 0usize;
+        while bps <= BID_BPS_MAX {
+            iters += 1;
+            assert!(iters <= BID_GRID_POINTS, "bid grid bound");
+            let bid = Self::bid_wei_for_bps(gross_profit_wei, bps);
+            let spent = bid.saturating_add(gas_cost_wei);
+            if spent < gross_profit_wei {
+                let e = self.expected_landed_profit(bid, gross_profit_wei, gas_cost_wei, observed_rival_wei);
+                if e > best_e {
+                    best_e = e;
+                    best_bps = bps;
+                }
+            }
+            bps += BID_BPS_STEP;
+        }
+        if best_bps != NO_PROFITABLE_BID_BPS {
+            let bid = Self::bid_wei_for_bps(gross_profit_wei, best_bps);
+            assert!(bid.saturating_add(gas_cost_wei) < gross_profit_wei, "optimum must keep net profit > 0");
+            assert!((BID_BPS_MIN..=BID_BPS_MAX).contains(&best_bps), "optimum inside grid");
+        }
+        best_bps
+    }
+
+    /// Online update from one bundle outcome: `market_share` from every outcome, `rival_frac` only
+    /// from contested outcomes (our builder built the block, no rival bid observed).
+    pub fn observe(&mut self, o: &BidOutcome) {
+        assert!(!o.landed || o.built_by_our_builders, "cannot land in a block our builders did not build");
+        self.share_alpha *= SHARE_DECAY;
+        self.share_beta *= SHARE_DECAY;
+        if o.built_by_our_builders {
+            self.share_alpha += 1.0;
+        } else {
+            self.share_beta += 1.0;
+        }
+        self.share_alpha = self.share_alpha.max(0.05);
+        self.share_beta = self.share_beta.max(0.05);
+        if o.built_by_our_builders && o.observed_rival_wei == 0 && o.bid_wei > 0 && o.gross_profit_wei > 0 {
+            let rival = self.rival_wei(o.gross_profit_wei, 0);
+            let p = self.p_beat(o.bid_wei, rival);
+            let y = if o.landed { 1.0 } else { 0.0 };
+            let ln_r = self.rival_frac.ln() + self.learning_rate * self.steepness * (p - y);
+            self.rival_frac = ln_r.exp().clamp(RIVAL_FRAC_MIN, RIVAL_FRAC_MAX);
+        }
+        self.observations += 1;
+        assert!(self.rival_frac.is_finite() && self.market_share().is_finite(), "model stays finite");
+    }
+}

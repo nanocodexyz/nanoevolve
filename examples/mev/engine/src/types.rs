@@ -1,0 +1,320 @@
+//! Fixed-capacity, Copy/flat-array core types for zero-allocation hot-path planning.
+
+use crate::limits::*;
+use alloy_primitives::{Address, B256, U256};
+use serde::{Deserialize, Serialize};
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VenueKind {
+    UniV2 = 0,
+    UniV3 = 1,
+    UniV4 = 2,
+    CurveStable = 3,
+    CurveCrypto = 4,
+    BalancerV2 = 5,
+    Erc4626 = 6,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FlashSource {
+    MorphoBlue = 0,
+    BalancerV2 = 1,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TokenId(pub u16);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PoolId(pub u16);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TickEntry {
+    pub tick: i32,
+    pub liquidity_net: i128,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct UniV2State {
+    pub reserve0: u128,
+    pub reserve1: u128,
+    pub fee_ppm: u32,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct UniV3State {
+    pub sqrt_price_x96: U256,
+    pub liquidity: u128,
+    pub tick: i32,
+    pub fee_ppm: u32,
+    pub tick_spacing: i32,
+    pub tick_count: u16,
+    #[serde(with = "ticks_serde")]
+    pub ticks: [TickEntry; MAX_TICKS_PER_POOL],
+}
+
+impl Default for UniV3State {
+    fn default() -> Self {
+        Self {
+            sqrt_price_x96: U256::ZERO,
+            liquidity: 0,
+            tick: 0,
+            fee_ppm: 3000,
+            tick_spacing: 60,
+            tick_count: 0,
+            ticks: [TickEntry::default(); MAX_TICKS_PER_POOL],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct UniV4State {
+    pub pool_id: B256,
+    pub hooks: Address,
+    pub sqrt_price_x96: U256,
+    pub liquidity: u128,
+    pub tick: i32,
+    pub fee_ppm: u32,
+    pub tick_spacing: i32,
+    pub currency0_is_eth: bool,
+    pub tick_count: u16,
+    #[serde(with = "ticks_serde")]
+    pub ticks: [TickEntry; MAX_TICKS_PER_POOL],
+}
+
+impl Default for UniV4State {
+    fn default() -> Self {
+        Self {
+            pool_id: B256::ZERO,
+            hooks: Address::ZERO,
+            sqrt_price_x96: U256::ZERO,
+            liquidity: 0,
+            tick: 0,
+            fee_ppm: 3000,
+            tick_spacing: 60,
+            currency0_is_eth: false,
+            tick_count: 0,
+            ticks: [TickEntry::default(); MAX_TICKS_PER_POOL],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct CurveStableState {
+    pub n_coins: u8,
+    pub coins: [TokenId; MAX_CURVE_COINS],
+    pub coin_addrs: [Address; MAX_CURVE_COINS],
+    pub balances: [U256; MAX_CURVE_COINS],
+    /// Precision + stored rate multipliers scaled to 1e18 (10^(36-dec) for plain coins).
+    pub rates: [U256; MAX_CURVE_COINS],
+    /// Amplification coefficient A (already multiplied by A_PRECISION=100 if `amp_precise`, else plain A).
+    pub amp: U256,
+    pub amp_precision: u64,
+    /// Fee in 1e10 units (e.g. 4_000_000 = 4 bps).
+    pub fee_1e10: u64,
+    /// Bitflags: bit0 = use_underlying, bit1 = uint256 indices (instead of int128), bit2 = eth_coin.
+    pub flags: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct CurveCryptoState {
+    pub n_coins: u8,
+    pub coins: [TokenId; MAX_CURVE_COINS],
+    pub coin_addrs: [Address; MAX_CURVE_COINS],
+    pub balances: [U256; MAX_CURVE_COINS],
+    pub price_scales: [U256; MAX_CURVE_COINS],
+    pub precisions: [U256; MAX_CURVE_COINS],
+    pub amp: U256,
+    pub gamma: U256,
+    pub fee_1e10: u64,
+    pub d: U256,
+    pub flags: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct BalancerV2State {
+    pub pool_id: B256,
+    pub n_tokens: u8,
+    pub tokens: [TokenId; MAX_CURVE_COINS],
+    pub token_addrs: [Address; MAX_CURVE_COINS],
+    pub balances: [U256; MAX_CURVE_COINS],
+    /// Normalized weights scaled by 1e18 (sum = 1e18) for weighted pools.
+    pub weights: [U256; MAX_CURVE_COINS],
+    /// Scaling factors (10^(18-decimals)) for stable pools.
+    pub scaling_factors: [U256; MAX_CURVE_COINS],
+    pub swap_fee: U256,
+    pub is_stable: bool,
+    pub amp: U256,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct Erc4626State {
+    pub asset: TokenId,
+    pub share: TokenId,
+    pub asset_addr: Address,
+    pub share_addr: Address,
+    pub total_assets: U256,
+    pub total_supply: U256,
+    pub virtual_offset: u8,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum PoolData {
+    UniV2(UniV2State),
+    UniV3(UniV3State),
+    UniV4(UniV4State),
+    CurveStable(CurveStableState),
+    CurveCrypto(CurveCryptoState),
+    BalancerV2(BalancerV2State),
+    Erc4626(Erc4626State),
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct PoolEntry {
+    pub id: PoolId,
+    pub kind: VenueKind,
+    pub address: Address,
+    pub token0: TokenId,
+    pub token1: TokenId,
+    pub token0_addr: Address,
+    pub token1_addr: Address,
+    pub active: bool,
+    pub data: PoolData,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct TokenEntry {
+    pub id: TokenId,
+    pub address: Address,
+    pub decimals: u8,
+}
+
+/// One concrete swap leg encoded for FlashArb.sol.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct SwapStep {
+    pub kind: VenueKind,
+    pub pool: Address,
+    pub pool_id: B256,
+    pub token_in: Address,
+    pub token_out: Address,
+    pub zero_for_one: bool,
+    pub fee: u32,
+    pub tick_spacing: i32,
+    pub hooks: Address,
+    pub curve_i: u8,
+    pub curve_j: u8,
+    pub flags: u8,
+    /// Non-zero starts a new sub-cycle from the executor held balance (same semantics as FlashArb).
+    pub amount_override: U256,
+}
+
+impl Default for SwapStep {
+    fn default() -> Self {
+        Self {
+            kind: VenueKind::UniV2,
+            pool: Address::ZERO,
+            pool_id: B256::ZERO,
+            token_in: Address::ZERO,
+            token_out: Address::ZERO,
+            zero_for_one: true,
+            fee: 3000,
+            tick_spacing: 60,
+            hooks: Address::ZERO,
+            curve_i: 0,
+            curve_j: 1,
+            flags: 0,
+            amount_override: U256::ZERO,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PlannedRoute {
+    pub step_count: usize,
+    pub steps: [SwapStep; MAX_STEPS_PER_TX],
+    pub flash_source: FlashSource,
+    pub flash_token: Address,
+    pub amount_in: U256,
+    pub expected_out: U256,
+    pub expected_gross_profit: U256,
+    pub bid_bps: u16,
+    pub min_profit: U256,
+    pub estimated_gas: u64,
+}
+
+impl Default for PlannedRoute {
+    fn default() -> Self {
+        Self {
+            step_count: 0,
+            steps: [SwapStep::default(); MAX_STEPS_PER_TX],
+            flash_source: FlashSource::MorphoBlue,
+            flash_token: addrs::WETH,
+            amount_in: U256::ZERO,
+            expected_out: U256::ZERO,
+            expected_gross_profit: U256::ZERO,
+            bid_bps: 8500,
+            min_profit: U256::ZERO,
+            estimated_gas: 350_000,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PlanContext {
+    pub block_number: u64,
+    pub base_fee_wei: u128,
+    pub priority_fee_wei: u128,
+    pub max_flash_weth: U256,
+    pub touched_count: usize,
+    pub touched_pools: [PoolId; MAX_TOUCHED_POOLS],
+}
+
+impl Default for PlanContext {
+    fn default() -> Self {
+        Self {
+            block_number: 0,
+            base_fee_wei: 0,
+            priority_fee_wei: 1_000_000_000,
+            max_flash_weth: U256::ZERO,
+            touched_count: 0,
+            touched_pools: [PoolId(0); MAX_TOUCHED_POOLS],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PlanOutput {
+    pub route_count: usize,
+    pub routes: [PlannedRoute; MAX_CALLS_PER_PLAN],
+    pub plan_us: u64,
+    pub pools_scanned: u32,
+    pub cycles_evaluated: u32,
+}
+
+impl Default for PlanOutput {
+    fn default() -> Self {
+        Self {
+            route_count: 0,
+            routes: [PlannedRoute::default(); MAX_CALLS_PER_PLAN],
+            plan_us: 0,
+            pools_scanned: 0,
+            cycles_evaluated: 0,
+        }
+    }
+}
+
+mod ticks_serde {
+    use super::{MAX_TICKS_PER_POOL, TickEntry};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(arr: &[TickEntry; MAX_TICKS_PER_POOL], s: S) -> Result<S::Ok, S::Error> {
+        arr.as_slice().serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[TickEntry; MAX_TICKS_PER_POOL], D::Error> {
+        let v = Vec::<TickEntry>::deserialize(d)?;
+        let mut out = [TickEntry::default(); MAX_TICKS_PER_POOL];
+        let n = v.len().min(MAX_TICKS_PER_POOL);
+        out[..n].copy_from_slice(&v[..n]);
+        Ok(out)
+    }
+}
