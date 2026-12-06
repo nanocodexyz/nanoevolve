@@ -110,8 +110,8 @@ async fn trace_prestate<N: Network>(
             accounts.entry(address).or_insert_with(|| {
                 let balance = account.get("balance").and_then(parse_u256).unwrap_or_default();
                 let nonce = account.get("nonce").and_then(parse_u64).unwrap_or_default();
-                let code = account.get("code").and_then(Value::as_str).and_then(|code| code.parse::<Bytes>().ok()).unwrap_or_default();
-                account_from_parts(balance, nonce, code)
+                // Keep balance=0/nonce=0 accounts as Some so disableCode contracts still get eth_getCode below.
+                Some(AccountInfo { balance, nonce, ..Default::default() })
             });
             let Some(storage) = account.get("storage").and_then(Value::as_object) else { continue };
             for (slot, value) in storage {
@@ -124,9 +124,10 @@ async fn trace_prestate<N: Network>(
             }
         }
     }
-    // Code for accounts the cache does not hold yet (cached ones are kept as they are).
-    let missing: Vec<Address> =
-        accounts.iter().filter(|(address, info)| info.is_some() && db.account(address).is_none()).map(|(address, _)| *address).collect();
+    // Drop accounts already cached in db (preserve their cached code) and fetch code for all uncached ones,
+    // including balance=0/nonce=0 contracts whose code was omitted by disableCode.
+    accounts.retain(|address, _| db.account(address).is_none());
+    let missing: Vec<Address> = accounts.keys().copied().collect();
     let state = block_param(state_block);
     let codes: Vec<(Address, Option<Bytes>)> = stream::iter(missing)
         .map(|address| {

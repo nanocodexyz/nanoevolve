@@ -37,18 +37,25 @@ pub struct PoolGraph {
 
 impl PoolGraph {
     pub fn new_boxed() -> Box<Self> {
-        // Build directly via Vec->Box or Box::new; allocated ONCE at startup.
-        Box::new(Self {
-            token_count: 0,
-            tokens: [TokenEntry::default(); MAX_TOKENS],
-            pool_count: 0,
-            pools: [None; MAX_POOLS],
-            edge_count: 0,
-            edges: [Edge::default(); MAX_EDGES],
-            adj_len: [0u16; MAX_TOKENS],
-            adj: [[0u16; MAX_ADJ_PER_TOKEN]; MAX_TOKENS],
-            state_version: 0,
-        })
+        // Allocate directly on the heap via Box::new_uninit (zero 10 MB stack frame!).
+        let mut uninit = Box::<Self>::new_uninit();
+        let ptr = uninit.as_mut_ptr();
+        unsafe {
+            std::ptr::addr_of_mut!((*ptr).token_count).write(0);
+            let tok_ptr = std::ptr::addr_of_mut!((*ptr).tokens) as *mut TokenEntry;
+            for i in 0..MAX_TOKENS { tok_ptr.add(i).write(TokenEntry::default()); }
+            std::ptr::addr_of_mut!((*ptr).pool_count).write(0);
+            let pool_ptr = std::ptr::addr_of_mut!((*ptr).pools) as *mut Option<PoolEntry>;
+            for i in 0..MAX_POOLS { pool_ptr.add(i).write(None); }
+            std::ptr::addr_of_mut!((*ptr).edge_count).write(0);
+            let edge_ptr = std::ptr::addr_of_mut!((*ptr).edges) as *mut Edge;
+            for i in 0..MAX_EDGES { edge_ptr.add(i).write(Edge::default()); }
+            std::ptr::addr_of_mut!((*ptr).adj_len).write([0u16; MAX_TOKENS]);
+            let adj_ptr = std::ptr::addr_of_mut!((*ptr).adj) as *mut [u16; MAX_ADJ_PER_TOKEN];
+            for i in 0..MAX_TOKENS { adj_ptr.add(i).write([0u16; MAX_ADJ_PER_TOKEN]); }
+            std::ptr::addr_of_mut!((*ptr).state_version).write(0);
+            uninit.assume_init()
+        }
     }
 
     pub fn clear(&mut self) {

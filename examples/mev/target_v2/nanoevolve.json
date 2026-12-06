@@ -1,0 +1,15 @@
+{
+  "name": "mev-tigerstyle-v2",
+  "editable": [
+    "examples/mev/target_v2/params.json",
+    "examples/mev/engine/src/strategy/search.rs",
+    "examples/mev/engine/src/strategy/sizing.rs",
+    "examples/mev/engine/src/venues/mod.rs"
+  ],
+  "evaluate": ["python3", "examples/mev/target_v2/evaluate.py"],
+  "on_best": ["bash", "examples/mev/target_v2/promote.sh"],
+  "task": "examples/mev/target_v2/task.md",
+  "islands": 3,
+  "parallel": 3,
+  "iterations": 9
+}
