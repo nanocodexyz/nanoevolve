@@ -91,6 +91,12 @@ impl Rpc {
         self.backend_with(data, self.cache_dir.as_ref().map(|d| d.join(format!("{}.json", data.number() - 1))))
     }
 
+    /// A backend reading the state after data's own block (for planning on top of it).
+    pub fn backend_at(&self, data: &BlockData) -> SharedBackend {
+        let meta = BlockchainDbMeta::new(1, data.number()).with_block_hash(data.block.header.hash).with_url(&self.url);
+        SharedBackend::spawn_backend_thread(self.provider.clone(), BlockchainDb::new(meta, None), Some(BlockId::hash(data.block.header.hash)))
+    }
+
     /// A backend with a fresh in-memory cache (for following the chain, where it rolls forward).
     pub fn backend_with(&self, data: &BlockData, path: Option<std::path::PathBuf>) -> SharedBackend {
         let parent = data.block.header.parent_hash;

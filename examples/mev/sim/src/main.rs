@@ -7,6 +7,7 @@
 mod chain;
 mod follow;
 mod fork;
+mod live;
 mod sim;
 mod strategy;
 
@@ -32,6 +33,10 @@ usage:
   mevsim follow --strategies <dir> --data <dir> [--from N] [--to N] [--jobs N]
       shadow every new block (or the range): replay it, run every strategy after every swap,
       record everything to <dir>/blocks.jsonl; strategies are reloaded between blocks
+  mevsim live --strategy <dir> [--data DIR] [--executor ADDR] [--builders URLS] [send]
+      on every new head, plan on its state for the top of the next block and sign the plan as a
+      bundle from MEV_KEY; with send, eth_sendBundle it to the builders (default Titan), else
+      only record it (dry run). The strategy is re-read every block
   mevsim replay <block>
       replay a block and check its gas against the header
   mevsim stats --data <dir> [--last N]
@@ -126,6 +131,21 @@ fn real_main(args: Vec<String>) -> Result<(), String> {
             a.num("from")?,
             a.num("to")?,
             a.num("jobs")?.unwrap_or(4) as usize,
+        ),
+        "live" => live::live(
+            &{
+                let mut r = a.rpc()?;
+                r.cache_dir = None;
+                r
+            },
+            &a.limits()?,
+            live::LiveArgs {
+                strategy: PathBuf::from(a.get("strategy").ok_or("--strategy")?),
+                data: PathBuf::from(a.get("data").unwrap_or("mev-live")),
+                executor: a.get("executor").map(|e| e.parse()).transpose().map_err(|e| format!("--executor: {e}"))?,
+                send: a.pos.iter().any(|p| p == "send"),
+                builders: a.get("builders").unwrap_or("https://rpc.titanbuilder.xyz").split(',').map(str::to_string).collect(),
+            },
         ),
         "stats" => follow::stats(&PathBuf::from(a.get("data").ok_or("--data")?), a.num("last")?),
         "replay" => {

@@ -37,12 +37,18 @@ database. For each scenario (a historical block and a trigger transaction in it)
    A sent call that reverts pays its gas;
 5. profit = change of the searcher's ETH + WETH over step 4 (gas and the bid included);
 6. replays the rest of the block to find the *competitor*: the first later transaction that swapped on a
-   pool your plan swapped on. Builders (Titan and the others) include the bundle that pays them most, so
-   your plan *lands* only if it paid the block's fee recipient (priority fees plus coinbase transfers)
-   more than the competitor did. A plan that does not land scores 0 (bundles are all-or-nothing).
+   pool your plan swapped on.
 
-Score = the sum over scenarios of the landed profit (higher is better). Paying the builder more lands
-more often but keeps less; the right bid is part of the problem. The feedback shows, per scenario, your
+Then the builder auction (Titan and the other builders include the bundle that pays them most). Your
+bid is what the plan paid the block's fee recipient: priority fees plus coinbase transfers. A plan
+lands only if its bid beat the competitor's. Searchers who did not make it on chain are priced in as a
+market: with s = bid / (bid + what you kept), the plan lands with probability
+1 / (1 + exp(-(s - 0.80) / 0.05)), and the scenario scores the expected profit, p * what you kept. A plan
+that does not land costs nothing (bundles are all-or-nothing).
+
+Score = the sum over scenarios of the expected landed profit (higher is better). Bidding more lands
+more often but keeps less; the right bid is part of the problem, and a bigger gross profit is what
+really moves the score. The feedback shows, per scenario, your
 profit, what landed, your bid and the competitor's bid.
 
 A build or forge test failure fails the candidate. Evaluation is deterministic: blocks are replayed
@@ -66,7 +72,7 @@ exactly and the plan's budget is gas, not time.
 
 The baseline is deliberately simple: two-pool cycles WETH -> X -> WETH on the same pair across Uniswap
 V2, SushiSwap and Uniswap V3 for four tokens, only on touched pairs, sized by doubling, one tx, bidding
-50% of the profit. Room: better sizing (golden-section, closed form for V2), triangular and longer cycles,
+80% of the profit. Room: better sizing (golden-section, closed form for V2), triangular and longer cycles,
 a graph of pools with a negative-cycle search (Bellman-Ford on -log rates), more venues (Uniswap V4
 through the PoolManager, Curve, Balancer pools, ERC-4626 vaults, other V2/V3 forks), routes through tokens
 the trigger touched, several cycles per transaction, gas golfing, a bid that depends on the profit and

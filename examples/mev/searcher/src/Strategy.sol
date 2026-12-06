@@ -31,7 +31,7 @@ interface IERC20View {
 /// Baseline (deliberately simple): two-pool cycles WETH -> X -> WETH between pools of the same pair
 /// on Uniswap V2, SushiSwap and Uniswap V3 (all fee tiers), for X in {USDC, USDT, DAI, WBTC}, only
 /// for pairs where a pool was touched by the trigger. Sizing is a coarse doubling grid. At most one
-/// transaction (the single best cycle) is sent, bidding half its profit to the builder.
+/// transaction (the single best cycle) is sent, bidding 80% of its profit to the builder.
 contract Strategy is IStrategy {
     struct Pool {
         uint8 kind; // 0 = V2 pair, 1 = V3 pool
@@ -56,7 +56,7 @@ contract Strategy is IStrategy {
 
     /// Share of the profit bid to the block builder (basis points). Builders such as Titan include
     /// the bundle that pays them most; a backrun that bids less than a competitor does not land.
-    uint256 internal constant BID_BPS = 5_000;
+    uint256 internal constant BID_BPS = 8_000;
 
     struct Best {
         uint256 profit;

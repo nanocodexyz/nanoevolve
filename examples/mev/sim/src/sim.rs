@@ -112,6 +112,8 @@ pub struct Outcome {
     pub plan: Vec<String>,
     /// Pools the plan's transactions swapped on.
     pub swaps: Vec<Address>,
+    /// Gas each sent call used, in order; with the call's target and data, what a live sender signs.
+    pub calls: Vec<(Address, Bytes, u64)>,
 }
 
 /// The transaction that competed for the same opportunity: the first one after the trigger
@@ -140,15 +142,38 @@ pub fn competitor<'a>(out: &Outcome, later: impl IntoIterator<Item = &'a TxInfo>
     })
 }
 
-/// The builder auction (Titan ranks bundles by what they pay it): a plan lands when it pays the
-/// fee recipient more than its competitor did. A plan that does not land costs nothing (bundles
-/// are all-or-nothing). Returns the profit counted under this model, in wei.
+/// Share of the gross profit (what the plan kept plus what it paid the builder) that competitive
+/// backruns pay builders, where the chance of landing is one half; and how fast that chance rises
+/// around it. Atomic arbitrage on Ethereum mainnet typically pays builders most of its profit.
+pub const MARKET_SHARE: f64 = 0.80;
+pub const MARKET_SPREAD: f64 = 0.05;
+
+/// The builder auction (Titan ranks bundles by what they pay it). Two parts:
+/// - an observed competitor (the first later transaction on the same pools) sets a hard bar: the
+///   plan lands only if it paid the fee recipient more;
+/// - competitors that did not make it on chain are priced in as a market: the plan lands with
+///   probability 1 / (1 + exp(-(s - MARKET_SHARE) / MARKET_SPREAD)), s being the share of its gross
+///   profit it paid. The score is the expected profit, so bidding too little loses as surely as
+///   bidding too much.
+///
+/// A plan that does not land costs nothing (bundles are all-or-nothing). Returns whether it lands
+/// with probability at least one half, and its expected profit in wei.
 pub fn auction_profit(out: &Outcome, competitor: Option<&Competitor>) -> (bool, i128) {
     if out.error.is_some() || out.txs_sent == 0 {
         return (false, 0);
     }
-    let landed = competitor.is_none_or(|c| out.coinbase_wei > c.coinbase_wei);
-    (landed, if landed { out.profit_wei } else { 0 })
+    if competitor.is_some_and(|c| out.coinbase_wei <= c.coinbase_wei) {
+        return (false, 0);
+    }
+    if out.profit_wei <= 0 {
+        // Landing a loss: count it (the market would happily include it).
+        return (true, out.profit_wei);
+    }
+    let paid = f64::from(out.coinbase_wei);
+    let kept = out.profit_wei as f64;
+    let share = paid / (paid + kept);
+    let p = 1.0 / (1.0 + (-(share - MARKET_SHARE) / MARKET_SPREAD).exp());
+    (p >= 0.5, (kept * p) as i128)
 }
 
 fn as_string_u<S: serde::Serializer>(v: &U256, s: S) -> Result<S::Ok, S::Error> {
@@ -179,6 +204,10 @@ const SWAP_TOPICS: [B256; 5] = [
     b256!("0x8b3e96f2b889fa771c53c981b40daf005f63f637f1869f707052d15a3dd97140"),
 ];
 
+pub fn is_swap_topic(topic: &str) -> bool {
+    topic.parse::<B256>().is_ok_and(|t| SWAP_TOPICS.contains(&t))
+}
+
 pub fn swap_pools(logs: &[Log]) -> Vec<Address> {
     let mut out = Vec::new();
     for log in logs {
@@ -204,6 +233,8 @@ pub struct BlockData {
     pub block: Block,
     pub env: ForkEnv,
     pub txs: Vec<Recovered<alloy_consensus::EthereumTxEnvelope<alloy_consensus::TxEip4844>>>,
+    /// The block whose state the backend reads (the parent, unless planning on top of this block).
+    pub state_hash: B256,
 }
 
 impl BlockData {
@@ -218,7 +249,8 @@ impl BlockData {
                 Recovered::new_unchecked(envelope.map_eip4844(alloy_consensus::TxEip4844::from), signer)
             })
             .collect();
-        Self { block, env, txs }
+        let state_hash = block.header.parent_hash;
+        Self { block, env, txs, state_hash }
     }
 
     pub fn number(&self) -> u64 {
@@ -482,10 +514,11 @@ fn run_strategy_inner(
             }
             gas = (r.total_gas_spent * 13 / 10).min(limits.max_tx_gas);
         }
-        let tx = legacy_tx(nonce, TxKind::Call(executor), call.data, gas, gas_price);
+        let tx = legacy_tx(nonce, TxKind::Call(executor), call.data.clone(), gas, gas_price);
         let r = evm.transact(&tx).map_err(|e| format!("send: {e}"))?.commit();
         out.txs_sent += 1;
         out.gas_used += r.total_gas_spent.saturating_sub(r.refunded);
+        out.calls.push((executor, call.data, r.total_gas_spent.saturating_sub(r.refunded)));
         for p in swap_pools(&r.logs) {
             if !out.swaps.contains(&p) {
                 out.swaps.push(p);
@@ -532,7 +565,7 @@ fn remote_prefetch(backend: &SharedBackend, data: &BlockData, deployed: &Cache, 
     }
     overrides.insert(format!("{SEARCHER}"), json!({"balance": format!("{:#x}", U256::from(SEARCHER_BALANCE))}));
     let call = json!({"from": SEARCHER, "to": to, "data": input, "gas": format!("{gas:#x}")});
-    let parent = data.block.header.parent_hash;
+    let parent = data.state_hash;
     let opts = json!({"tracer": "prestateTracer", "stateOverrides": overrides});
     let provider = provider.clone();
     let fut = async move {
