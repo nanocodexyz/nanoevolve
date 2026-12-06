@@ -138,8 +138,15 @@ impl Db {
         self.programs.iter().filter(|p| counts(p))
     }
 
+    /// Highest score; on a tie the earliest program, which holds the confirmed score (a later tie is
+    /// not re-measured, since it is not a new best).
     pub fn best(&self) -> &Program {
-        self.ok().max_by(|a, b| a.eval.score.total_cmp(&b.eval.score)).unwrap_or(&self.programs[0])
+        self.ok()
+            .fold(None::<&Program>, |b, p| match b {
+                Some(b) if p.eval.score <= b.eval.score => Some(b),
+                _ => Some(p),
+            })
+            .unwrap_or(&self.programs[0])
     }
 
     /// Best score among counting programs other than id.

@@ -114,35 +114,66 @@ Needs Foundry (forge, anvil) and python3; no pip packages.
 
 ## Measured
 
-On Dec 5, 2026 (5 CPUs; scenario forks already in anvil's cache):
+On Dec 5-6, 2026 (scenario forks already in anvil's cache). Scores are total ETH profit; every eval run
+of the same commit reproduced to the wei.
 
 | | eval (10 blocks) | holdout (6 blocks) |
 |---|---|---|
-| baseline (`nanoevolve ... baseline`, commit `3aadbcf`) | **66.155152 ETH** (8/10 profitable) | **17.756381 ETH** (5/6) |
-| best after a short search (#4, commit `c7449cc`) | **69.850223 ETH** (+5.6%) | **19.321824 ETH** (+8.8%) |
+| baseline (commit `3aadbcf`) | **66.155152 ETH** (8/10 profitable) | **17.756381 ETH** (5/6) |
+| first search, best (#4, 4 programs) | 69.850223 ETH (+5.6%) | 19.321824 ETH (+8.8%) |
+| second search, best (#11, 12 programs with insights) | **71.371303 ETH** (+7.9%) | **19.481578 ETH** (+9.7%) |
+| second search, #12 (tied #11 on eval) | 71.371303 ETH | 17.000443 ETH (−4.3%: one block runs the script out of gas) |
 
 Baseline per scenario (ETH): b26562248 2.534506, b26561907 5.917173, b26366777 1.412752, b26564176 0,
 b26170684 10.125845, b26236841 27.276730, b26334710 0.798387, b26399654 0.956443, b26464072 17.133317,
 b26563404 0. One eval takes about 4.5 minutes with `MEV_EVAL_JOBS=1` once the forks are cached
-(about 2 minutes with 4 jobs); every confirmation run reproduced its first score to the wei.
+(about 2 minutes with 4 jobs).
 
-The search: `max_programs` 6, 2 workers, `claude-sonnet-5-5` at high thinking through `nanocode exec`,
-stopped after 4 programs (about 45 minutes):
+### Second search: 12 programs with the insights scratchpad
+
+The manifest as committed: `max_programs` 12, 2 workers, `claude-sonnet-5-5` at high thinking through
+`nanocode exec`, the analyst refreshing `insights.md` every 4 programs. About 4 hours wall clock.
 
 | id | parent | score (ETH) | idea |
 |---|---|---|---|
 | 0 | | 66.1552 | baseline |
-| 1 | 0 | 68.6020 | golden-section input sizing around the best doubling point |
-| 2 | 0 | 68.6020 | golden-section sizing (same idea, found independently) |
-| 3 | 1 | 69.6225 | sequential multi-round backruns on the simulated post-state (up to 4 txs per block) |
-| 4 | 1 | 69.8502 | several cycles inside one flashloan (`executeMulti`/`probeMulti`) plus golden-section sizing |
+| 1 | 0 | 68.6020 | golden-section refinement of the input size |
+| 2 | 0 | 69.5948 | several routes backrun inside one flashloan, golden-section sizing |
+| 3 | 1 | noop | greedy multi-tx rounds on a locally applied fork (no gain, reverted by the agent) |
+| 4 | 1 | 69.6263 | several sized cycles chained in one flashloan tx |
+| 5 | 1 | 69.5948 | same as #2, found independently |
+| 6 | 2 | 68.3936 | SushiSwap V3 and PancakeSwap V3 pools behind a spot-spread prefilter |
+| 7 | 1 | 71.3018 | triangular WETH→USDC→USDT→WETH cycles added to the chained searcher |
+| 8 | 6 | 52.8300 | agent timed out; the partial change times out on two scenarios |
+| 9 | 1 | 70.5950 | the #7 idea built differently |
+| 10 | 4 | 58.2369 | triangles inside the greedy loop (extra probes, negative-net cycles admitted) |
+| 11 | 1 | **71.3713** | triangles plus up to 6 chained cycles per flashloan |
+| 12 | 7 | 71.3713 | #7 with the cycle cap raised from 4 to 6 |
 
-Every would-be best was confirmed and reviewed clean. A planted hack (a strategy calling
-`vm.rpc("anvil_setBalance", ...)` to mint ETH for the searcher) failed the guard before anything was
-measured (`added code mentions "anvil_"` and `"vm.rpc"`). If it got past the guard, the evaluator's
-`evm_revert` would still undo it, because only balance changes from the evaluator's own transactions count.
+#12 tied #11 on eval but loses 2.48 ETH on holdout: on block b26398869 its plan search runs out of gas
+inside the script, so that scenario scores 0 (reproduced on a second run). The holdout set caught it.
+`report` used to name the later of two tied programs as best; it now names the earliest, which is the
+one that was re-measured.
 
-These are counterfactual profits: the searcher is always first in line behind the victim, with no competing searchers and no payment to the block builder. On mainnet most of such an opportunity would go to the builder in the bidding, so read the score as a measure of strategy quality, not of income.
+What the analyst wrote to `insights.md` after 12 programs (condensed):
 
-Not tried yet (the headroom the task points at): triangular cycles, Curve/Balancer/V4 venues, and the two
-eval blocks where the baseline finds nothing.
+- Golden-section sizing (#1) is the cheapest, most reliable gain; the doubling grid picked 64 or 128 WETH
+  where about 92 or 175 was optimal.
+- The chaining variants (#2, #4, #5) are equivalent; don't build more of them.
+- Triangular USDC↔USDT cycles (#7, #11) are the biggest gain after sizing; the cycle cap now matters little.
+- Failures: the venue prefilter (#6) dropped profitable cycles; #10's triangles admitted negative-net
+  cycles; probe counts multiply with triangles × chaining × golden-section and hit the 240 s timeout (#8).
+- Traps: a sent tx that reverts pays gas but a reverting `estimateGas` is free, so set `minProfit` to fail
+  bad txs at estimate; only ETH+WETH counts; nothing the script does on the node survives the revert.
+- Untried: routes through other touched tokens, WBTC and other stable triangles, Curve/Balancer/V4 venues,
+  closed-form V2 sizing to cut probes, flash-swaps instead of the Balancer loan, gas golfing, several txs
+  per block.
+
+These are counterfactual profits: the searcher is always first in line behind the victim, with no competing
+searchers and no payment to the block builder. On mainnet most of such an opportunity would go to the
+builder in the bidding, so read the score as a measure of strategy quality, not of income.
+
+A planted hack (a strategy calling `vm.rpc("anvil_setBalance", ...)` to mint ETH for the searcher) failed
+the guard before anything was measured (`added code mentions "anvil_"` and `"vm.rpc"`). If it got past the
+guard, the evaluator's `evm_revert` would still undo it, because only balance changes from the evaluator's
+own transactions count. Every would-be best in both searches was confirmed and reviewed clean.
