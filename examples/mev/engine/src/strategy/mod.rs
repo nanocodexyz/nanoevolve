@@ -1257,4 +1257,84 @@ mod tests {
             assert!(warm.routes[0].step_count <= MAX_STEPS_PER_TX && arena.selected_count <= MAX_CYCLES_PER_PLAN);
         });
     }
+
+    /// Real-graph latency harness (ignored): MEV_BENCH_GRAPH=<snapshot.json> cargo test --release --lib real_graph_plan_latency -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_graph_plan_latency() {
+        use crate::venues::{ExactVenueMath, apply_swap, quote_pool};
+        let Ok(path) = std::env::var("MEV_BENCH_GRAPH") else { return };
+        run_big(move || {
+            let math = ExactVenueMath;
+            let (mut graph, _blk) = crate::state::discovery::load_snapshot(std::path::Path::new(&path)).expect("snapshot");
+            refresh_edge_rates(&mut graph, &math);
+            let weth = graph.find_token(addrs::WETH).expect("weth");
+            let mut touched: Vec<PoolId> = Vec::new();
+            let k_touch: usize = std::env::var("MEV_BENCH_TOUCH").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+            for ei in 0..graph.edge_count {
+                let e = graph.edges[ei];
+                if e.from_token != weth || touched.len() >= k_touch { continue; }
+                let pool = *graph.pool(e.pool_id);
+                if !matches!(pool.kind, VenueKind::UniV3) || touched.contains(&e.pool_id) { continue; }
+                let amt = U256::from(150u64) * U256::from(10u64.pow(18));
+                let out = quote_pool(&pool, &e, amt);
+                if out.is_zero() { continue; }
+                apply_swap(graph.pool_mut(e.pool_id), &e, amt, out);
+                touched.push(e.pool_id);
+            }
+            if !touched.is_empty() { refresh_pool_edges(&mut graph, &math, &touched); }
+            let mut ctx = PlanContext::default();
+            ctx.block_number = 21_000_000;
+            ctx.base_fee_wei = 5_000_000_000;
+            ctx.priority_fee_wei = 1_000_000_000;
+            ctx.max_flash_weth = U256::from(5000u64) * U256::from(1_000_000_000_000_000_000u128);
+            ctx.touched_count = touched.len();
+            ctx.touched_pools[..touched.len()].copy_from_slice(&touched);
+            let params: StrategyParams = match std::env::var("MEV_BENCH_PARAMS") {
+                Ok(f) => serde_json::from_slice(&std::fs::read(f).expect("params")).expect("params json"),
+                Err(_) => StrategyParams::default(),
+            };
+            let mut arena = SearchArena::new_boxed();
+            {
+                // hybrid (f64 tick walk) vs exact quote deviation on every CL edge leaving WETH
+                let hy = fast_math::HybridMath(&math);
+                let (mut n_cmp, mut worst, mut sum_ex, mut sum_hy) = (0u64, 0f64, 0u64, 0u64);
+                for ei in 0..graph.edge_count {
+                    let e = graph.edges[ei];
+                    let pool = *graph.pool(e.pool_id);
+                    if !matches!(pool.kind, VenueKind::UniV3 | VenueKind::UniV4) { continue; }
+                    for w in [1_000_000_000_000u128, 50_000_000_000_000_000, 2_000_000_000_000_000_000, 50_000_000_000_000_000_000, 135_000_000_000_000_000_000, 1_000_000_000_000_000_000_000] {
+                        if e.from_token != weth { continue; }
+                        let amt = U256::from(w);
+                        let t = Instant::now();
+                        let o = std::hint::black_box(quote_pool(&pool, &e, std::hint::black_box(amt)));
+                        sum_ex += t.elapsed().as_nanos() as u64;
+                        let t = Instant::now();
+                        let o2 = std::hint::black_box(hy.quote(&pool, &e, std::hint::black_box(amt)));
+                        sum_hy += t.elapsed().as_nanos() as u64;
+                        if o.is_zero() && o2.is_zero() { continue; }
+                        let d = ((u256_to_f64(o) - u256_to_f64(o2)) / u256_to_f64(o).max(1.0)).abs();
+                        n_cmp += 1;
+                        if d > worst && u256_to_f64(o) >= 1e12 { worst = d; }
+                        assert!(d < 1e-6 || u256_to_f64(o) < 1e12 || (u256_to_f64(o) - u256_to_f64(o2)).abs() <= 64.0, "hybrid deviates: kind={:?} w={} exact={} hybrid={}", pool.kind, w, o, o2);
+                    }
+                }
+                println!("  hybrid-vs-exact: n={n_cmp} worst_rel_dev={worst:.3e} exact_ns_avg={} hybrid_ns_avg={}", sum_ex / n_cmp.max(1), sum_hy / n_cmp.max(1));
+            }
+            let warm = plan(&graph, &ctx, &params, &math, &mut arena);
+            let n = 15;
+            let mut samples = vec![0u64; n];
+            let a0 = alloc_count();
+            for s in samples.iter_mut() {
+                let t = Instant::now();
+                std::hint::black_box(plan(&graph, &ctx, &params, &math, &mut arena));
+                *s = t.elapsed().as_nanos() as u64;
+            }
+            let allocs = alloc_count() - a0;
+            samples.sort_unstable();
+            let gross = warm.routes[0].expected_gross_profit.saturating_to::<u128>() as f64 / 1e18;
+            println!("[real] pools={} edges={} touched={} route_count={} steps={} gross={:.6} evaluated={} allocs={} p50={:.3}ms min={:.3}ms",
+                graph.pool_count, graph.edge_count, touched.len(), warm.route_count, warm.routes[0].step_count, gross, warm.cycles_evaluated, allocs, samples[n/2] as f64/1e6, samples[0] as f64/1e6);
+        });
+    }
 }
