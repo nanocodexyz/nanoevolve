@@ -22,11 +22,20 @@ const SPFA_EPS: f64 = 1.0e-9;
 /// Candidates that touch a pool changed this block are ranked ahead of equal-cost ones.
 const TOUCHED_BONUS: f64 = 1.0e-3;
 /// Hard bound on stacking-loop iterations (>= candidates + resizes + accepts).
+/// Upper bound on search+stack passes inside one `plan()`.
+const MAX_PASSES: usize = 4;
+/// Stacking progress carried across passes.
+struct StackState {
+    applied: usize,
+    steps_used: usize,
+    resizes_left: usize,
+    max_cycles: usize,
+}
 const STACK_ITER_CAP: usize = MAX_CANDIDATES + MAX_RESIZES_CAP + MAX_CYCLES_PER_PLAN;
 
 #[inline(always)]
-fn usable(e: &Edge) -> bool {
-    e.active && e.neg_log_rate < DEAD_EDGE_COST
+fn usable(e: &Edge, cost: f64) -> bool {
+    e.active && cost < DEAD_EDGE_COST
 }
 
 #[inline]
@@ -37,11 +46,17 @@ fn fnv(sig: u64, v: u16) -> u64 {
 /// Single funnel every search strategy feeds: validates the chain is a simple WETH-anchored cycle
 /// over distinct pools, recomputes its cost from edge rates, and inserts it into the candidate set.
 #[inline]
-fn probe_cycle_ro<M: VenueMath>(graph: &PoolGraph, math: &M, edges: &[u16], amount_in: U256) -> U256 {
+fn probe_cycle_ro<M: VenueMath>(
+    graph: &PoolGraph,
+    overlay: &[Option<PoolEntry>; MAX_POOLS],
+    math: &M,
+    edges: &[u16],
+    amount_in: U256,
+) -> U256 {
     let mut amt = amount_in;
     for &ei in edges {
         let e = &graph.edges[ei as usize];
-        amt = math.quote(graph.pool(e.pool_id), e, amt);
+        amt = math.quote(pool_state(graph, overlay, e.pool_id), e, amt);
         if amt.is_zero() { return U256::ZERO; }
     }
     amt
@@ -52,6 +67,8 @@ fn consider<M: VenueMath>(
     math: &M,
     arena_cands: &mut super::CandidateSet,
     touched_mark: &[bool; MAX_POOLS],
+    overlay: &[Option<PoolEntry>; MAX_POOLS],
+    eff: &[f64; MAX_EDGES],
     weth: TokenId,
     edges: &[u16],
     thr: f64,
@@ -71,7 +88,7 @@ fn consider<M: VenueMath>(
             return false;
         }
         let e = &graph.edges[ei as usize];
-        if !usable(e) || e.from_token != cur {
+        if !usable(e, eff[ei as usize]) || e.from_token != cur {
             return false;
         }
         for q in 0..k {
@@ -97,7 +114,7 @@ fn consider<M: VenueMath>(
         toks[k] = e.to_token.0;
         pools[k] = e.pool_id.0;
         touched |= touched_mark[e.pool_id.0 as usize];
-        cost += e.neg_log_rate;
+        cost += eff[ei as usize];
         sig = fnv(sig, ei);
         cur = e.to_token;
     }
@@ -108,18 +125,18 @@ fn consider<M: VenueMath>(
     // and rank candidates by actual realizable ETH profit instead of infinitesimal spot spread!
     let p1 = U256::from(50_000_000_000_000_000u128);
     let p2 = U256::from(2_000_000_000_000_000_000u128);
-    let g1 = probe_cycle_ro(graph, math, edges, p1).saturating_sub(p1);
-    let g2 = if !g1.is_zero() { probe_cycle_ro(graph, math, edges, p2).saturating_sub(p2) } else { U256::ZERO };
+    let g1 = probe_cycle_ro(graph, overlay, math, edges, p1).saturating_sub(p1);
+    let g2 = if !g1.is_zero() { probe_cycle_ro(graph, overlay, math, edges, p2).saturating_sub(p2) } else { U256::ZERO };
     // Deep-liquidity probe: large mispricings only show their size at 50 WETH.
     let p3 = U256::from(50_000_000_000_000_000_000u128);
-    let g3 = if !g2.is_zero() { probe_cycle_ro(graph, math, edges, p3).saturating_sub(p3) } else { U256::ZERO };
+    let g3 = if !g2.is_zero() { probe_cycle_ro(graph, overlay, math, edges, p3).saturating_sub(p3) } else { U256::ZERO };
     let best_probe = g1.max(g2).max(g3);
     let rank_cost = if !best_probe.is_zero() {
         -(super::fast_math::u256_to_f64(best_probe) / 1e18)
     } else {
         // Tiny sub-0.02 ETH cycle: probe 0.001 WETH so small synthetic/low-cap tests still pass.
         let p0 = U256::from(1_000_000_000_000_000u128);
-        let g0 = probe_cycle_ro(graph, math, edges, p0).saturating_sub(p0);
+        let g0 = probe_cycle_ro(graph, overlay, math, edges, p0).saturating_sub(p0);
         if g0.is_zero() { return false; }
         -(super::fast_math::u256_to_f64(g0) / 1e18)
     };
@@ -158,13 +175,52 @@ pub fn plan<M: VenueMath>(
     }
 
     if let Some(weth) = graph.find_token(crate::limits::addrs::WETH) {
-        search_candidates(graph, math, &p, arena, weth, ctx.touched_count > 0);
-        if arena.cands.len > 0 {
-            let evaluated = stack_cycles(graph, ctx, &p, math, arena);
-            out.cycles_evaluated = evaluated;
-            if arena.selected_count > 0 {
-                assemble_route(graph, ctx, &p, arena, &mut out);
+        let mut st = StackState {
+            applied: 0,
+            steps_used: 0,
+            resizes_left: p.max_resizes as usize,
+            max_cycles: p.max_cycles_per_tx as usize,
+        };
+        let mut evaluated = 0u32;
+        for e in 0..graph.edge_count {
+            arena.eff[e] = graph.edges[e].neg_log_rate;
+        }
+        // Multi-pass: after each stacking pass the touched pools are re-priced on the overlay and the
+        // whole search runs again, so cycles that only exist (or only remain) post-trade are packed too.
+        for pass in 0..MAX_PASSES {
+            let had_touched = ctx.touched_count > 0;
+            arena.cands.reset(p.max_candidates as usize);
+            if pass > 0 {
+                reprice_dirty_edges(graph, math, arena);
+                for i in 0..arena.dirty_count {
+                    arena.touched_mark[arena.dirty_pools[i].0 as usize] = true;
+                }
             }
+            search_candidates(graph, math, &p, arena, weth, had_touched || pass > 0);
+            if pass > 0 {
+                for i in 0..arena.dirty_count {
+                    arena.touched_mark[arena.dirty_pools[i].0 as usize] = false;
+                }
+                for i in 0..ctx.touched_count {
+                    arena.touched_mark[ctx.touched_pools[i].0 as usize] = true;
+                }
+            }
+            if arena.cands.len == 0 {
+                break;
+            }
+            let before = arena.selected_count;
+            evaluated += stack_cycles(graph, ctx, &p, math, arena, &mut st);
+            if arena.selected_count == before
+                || st.applied >= st.max_cycles
+                || st.steps_used + 2 > MAX_STEPS_PER_TX
+                || st.resizes_left == 0
+            {
+                break;
+            }
+        }
+        out.cycles_evaluated = evaluated;
+        if arena.selected_count > 0 {
+            assemble_route(graph, ctx, &p, arena, &mut out);
         }
     }
 
@@ -175,6 +231,16 @@ pub fn plan<M: VenueMath>(
     arena.reset_overlay();
     out.plan_us = t0.elapsed().as_micros() as u64;
     out
+}
+
+/// Re-price every edge of an overlay-dirty pool from its post-trade state into `arena.eff`.
+fn reprice_dirty_edges<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchArena) {
+    for i in 0..graph.edge_count {
+        let e = &graph.edges[i];
+        if let Some(pool) = &arena.overlay[e.pool_id.0 as usize] {
+            arena.eff[i] = if pool.active && e.active { math.spot_neg_log_rate(pool, e) } else { 1.0e9 };
+        }
+    }
 }
 
 /// Fill `arena.cands` using all enabled strategies. Returns nothing: candidates live in the arena.
@@ -218,25 +284,26 @@ fn prepare_weth_maps(graph: &PoolGraph, arena: &mut SearchArena, weth: TokenId) 
     }
     for i in 0..graph.edge_count {
         let e = &graph.edges[i];
-        if !usable(e) {
+        let ec = arena.eff[i];
+        if !usable(e, ec) {
             continue;
         }
         if e.from_token == weth && e.to_token != weth {
             let cur = arena.fwd1[e.to_token.0 as usize];
-            if cur == NO_EDGE || e.neg_log_rate < graph.edges[cur as usize].neg_log_rate {
+            if cur == NO_EDGE || ec < arena.eff[cur as usize] {
                 arena.fwd1[e.to_token.0 as usize] = i as u16;
             }
         } else if e.to_token == weth && e.from_token != weth {
             let t = e.from_token.0 as usize;
             let b1 = arena.back1[t];
-            if b1 == NO_EDGE || e.neg_log_rate < graph.edges[b1 as usize].neg_log_rate {
+            if b1 == NO_EDGE || ec < arena.eff[b1 as usize] {
                 if b1 != NO_EDGE && graph.edges[b1 as usize].pool_id != e.pool_id {
                     arena.back2[t] = b1;
                 }
                 arena.back1[t] = i as u16;
             } else if graph.edges[b1 as usize].pool_id != e.pool_id {
                 let b2 = arena.back2[t];
-                if b2 == NO_EDGE || e.neg_log_rate < graph.edges[b2 as usize].neg_log_rate {
+                if b2 == NO_EDGE || ec < arena.eff[b2 as usize] {
                     arena.back2[t] = i as u16;
                 }
             }
@@ -273,11 +340,12 @@ fn spfa_converged(graph: &PoolGraph, arena: &mut SearchArena) -> bool {
         work += adj.len() + 1;
         for &ei in adj {
             let e = &graph.edges[ei as usize];
-            if !usable(e) {
+            let ec = arena.eff[ei as usize];
+            if !usable(e, ec) {
                 continue;
             }
             let v = e.to_token.0 as usize;
-            let nd = du + e.neg_log_rate;
+            let nd = du + ec;
             if nd < arena.dist[v] - SPFA_EPS {
                 arena.dist[v] = nd;
                 arena.parent_edge[v] = ei;
@@ -304,20 +372,20 @@ fn direct_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchAren
     let adj_w = graph.outgoing_edges(weth);
     for &e1i in adj_w {
         let e1 = &graph.edges[e1i as usize];
-        if !usable(e1) || e1.to_token == weth {
+        if !usable(e1, arena.eff[e1i as usize]) || e1.to_token == weth {
             continue;
         }
         let a = e1.to_token;
-        let c1 = e1.neg_log_rate;
+        let c1 = arena.eff[e1i as usize];
         for &e2i in graph.outgoing_edges(a) {
             let e2 = &graph.edges[e2i as usize];
-            if !usable(e2) || e2.pool_id == e1.pool_id {
+            if !usable(e2, arena.eff[e2i as usize]) || e2.pool_id == e1.pool_id {
                 continue;
             }
-            let c2 = c1 + e2.neg_log_rate;
+            let c2 = c1 + arena.eff[e2i as usize];
             if e2.to_token == weth {
                 if c2 < -thr {
-                    consider(graph, math, &mut arena.cands, &arena.touched_mark, weth, &[e1i, e2i], thr);
+                    consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &[e1i, e2i], thr);
                 }
                 continue;
             }
@@ -333,8 +401,8 @@ fn direct_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchAren
                 if e3.pool_id == e1.pool_id || e3.pool_id == e2.pool_id {
                     continue;
                 }
-                if c2 + e3.neg_log_rate < -thr {
-                    consider(graph, math, &mut arena.cands, &arena.touched_mark, weth, &[e1i, e2i, be], thr);
+                if c2 + arena.eff[be as usize] < -thr {
+                    consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &[e1i, e2i, be], thr);
                 }
             }
         }
@@ -354,7 +422,8 @@ fn backward_potentials(graph: &PoolGraph, arena: &mut SearchArena, weth: TokenId
         let mut changed = false;
         for i in 0..graph.edge_count {
             let e = &graph.edges[i];
-            if !usable(e) || e.from_token == weth {
+            let ec = arena.eff[i];
+            if !usable(e, ec) || e.from_token == weth {
                 continue;
             }
             let to = e.to_token.0 as usize;
@@ -366,7 +435,7 @@ fn backward_potentials(graph: &PoolGraph, arena: &mut SearchArena, weth: TokenId
             if hops > maxh - 1 {
                 continue;
             }
-            let nd = e.neg_log_rate + dt;
+            let nd = ec + dt;
             let f = e.from_token.0 as usize;
             if nd < arena.bk_dist[f] - 1.0e-12 {
                 arena.bk_dist[f] = nd;
@@ -387,7 +456,7 @@ fn touched_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchAre
     let mut tmp = [0u16; MAX_HOPS];
     for i in 0..graph.edge_count {
         let e = &graph.edges[i];
-        if !usable(e) || !arena.touched_mark[e.pool_id.0 as usize] {
+        if !usable(e, arena.eff[i]) || !arena.touched_mark[e.pool_id.0 as usize] {
             continue;
         }
         let mut n = 0usize;
@@ -417,7 +486,7 @@ fn touched_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchAre
             t = graph.edges[be as usize].to_token;
         }
         if ok && t == weth {
-            consider(graph, math, &mut arena.cands, &arena.touched_mark, weth, &tmp[..n], thr);
+            consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &tmp[..n], thr);
         }
     }
 }
@@ -450,10 +519,11 @@ fn layered_bellman_ford<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut S
             }
             for &ei in graph.outgoing_edges(TokenId(u as u16)) {
                 let e = &graph.edges[ei as usize];
-                if !usable(e) {
+                let ec = arena.eff[ei as usize];
+                if !usable(e, ec) {
                     continue;
                 }
-                let nd = d + e.neg_log_rate;
+                let nd = d + ec;
                 let v = e.to_token.0 as usize;
                 if v == w {
                     if k >= 2 && nd < -thr && arena.cands.accepts(nd) {
@@ -471,7 +541,7 @@ fn layered_bellman_ford<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut S
                         }
                         if ok && t == w {
                             tmp[k - 1] = ei;
-                            consider(graph, math, &mut arena.cands, &arena.touched_mark, weth, &tmp[..k], thr);
+                            consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &tmp[..k], thr);
                         }
                     }
                     continue;
@@ -504,16 +574,17 @@ fn beam_search<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchAren
             let nlen = node.len as usize;
             for &ei in graph.outgoing_edges(TokenId(node.tok)) {
                 let e = &graph.edges[ei as usize];
-                if !usable(e) {
+                let ec = arena.eff[ei as usize];
+                if !usable(e, ec) {
                     continue;
                 }
-                let nc = node.cost + e.neg_log_rate;
+                let nc = node.cost + ec;
                 let v = e.to_token;
                 if v == weth {
                     if nlen >= 1 && nc < -thr && arena.cands.accepts(nc) {
                         tmp[..nlen].copy_from_slice(&node.edges[..nlen]);
                         tmp[nlen] = ei;
-                        consider(graph, math, &mut arena.cands, &arena.touched_mark, weth, &tmp[..nlen + 1], thr);
+                        consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &tmp[..nlen + 1], thr);
                     }
                     continue;
                 }
@@ -575,6 +646,7 @@ fn stack_cycles<M: VenueMath>(
     p: &StrategyParams,
     math: &M,
     arena: &mut SearchArena,
+    st: &mut StackState,
 ) -> u32 {
     let n = arena.cands.len;
     assert!(n >= 1 && n <= MAX_CANDIDATES);
@@ -629,17 +701,16 @@ fn stack_cycles<M: VenueMath>(
                 c.amount_out = s.amount_out;
                 c.net = net;
                 c.state = CAND_SIZED;
-                c.sized_epoch = 0;
+                c.sized_epoch = st.applied as u16;
             }
         }
     }
 
     // Lazy-greedy stacking.
-    let max_cycles = p.max_cycles_per_tx as usize;
-    let mut resizes_left = p.max_resizes as usize;
-    let mut steps_used = 0usize;
-    let mut total_gas = BASE_GAS;
-    let mut applied = 0usize;
+    let max_cycles = st.max_cycles;
+    let mut resizes_left = st.resizes_left;
+    let mut steps_used = st.steps_used;
+    let mut applied = st.applied;
     for _iter in 0..STACK_ITER_CAP {
         if applied >= max_cycles {
             break;
@@ -725,9 +796,11 @@ fn stack_cycles<M: VenueMath>(
         arena.cands.items[bi].state = CAND_USED;
         applied += 1;
         steps_used += len;
-        total_gas += arena.cands.items[bi].gas as u64;
     }
-    let _ = (simulate_cycle::<M>, total_gas);
+    st.applied = applied;
+    st.steps_used = steps_used;
+    st.resizes_left = resizes_left;
+    let _ = (simulate_cycle::<M>, BASE_GAS);
     evaluated
 }
 

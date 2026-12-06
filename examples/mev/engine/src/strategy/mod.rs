@@ -387,6 +387,8 @@ pub struct SearchArena {
     pub dirty_pools: [PoolId; MAX_STEPS_PER_TX],
     pub dirty_count: usize,
     pub touched_mark: [bool; MAX_POOLS],
+    /// Effective per-edge cost for the current search pass (spot rates, re-priced on the overlay).
+    pub eff: [f64; MAX_EDGES],
     // --- stacking output ---
     pub selected: [SelectedCycle; MAX_CYCLES_PER_PLAN],
     pub selected_count: usize,
@@ -425,6 +427,7 @@ impl SearchArena {
             dirty_pools: [PoolId(0); MAX_STEPS_PER_TX],
             dirty_count: 0,
             touched_mark: [false; MAX_POOLS],
+            eff: [f64::INFINITY; MAX_EDGES],
             selected: [SelectedCycle::EMPTY; MAX_CYCLES_PER_PLAN],
             selected_count: 0,
         })
