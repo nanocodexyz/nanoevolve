@@ -198,7 +198,7 @@ fn updater_v4_swap() {
         let res = f.upd.apply_logs(&mut f.graph, &[v4_swap(sqrt, 6_500_000, -17, 2500)]);
         assert_eq!(res.touched_pools(), &[f.v4]);
         let PoolData::UniV4(s) = f.graph.pool(f.v4).data else { panic!() };
-        assert_eq!((s.sqrt_price_x96, s.liquidity, s.tick, s.fee_ppm), (sqrt, 6_500_000, -17, 2500));
+        assert_eq!((s.sqrt_price_x96, s.liquidity, s.tick, s.fee_ppm, s.swap_fee_ppm, s.effective_fee_ppm()), (sqrt, 6_500_000, -17, 3000, 2500, 2500));
     });
 }
 
@@ -548,4 +548,67 @@ fn check_clmm(sqrt: U256, tick: i32, liquidity: u128, ticks: &[TickEntry]) {
     let t = (price.ln() / 1.0001f64.ln()).floor() as i32;
     assert!((t - tick).abs() <= 1, "tick {tick} vs price-derived {t}");
     assert!(ticks.windows(2).all(|p| p[0].tick < p[1].tick), "ticks sorted");
+}
+
+#[test]
+fn jit_mint_on_full_tick_table_evicts_farthest_boundary() {
+    big(|| {
+        let mut graph = PoolGraph::new_boxed();
+        let t0 = graph.register_token(addrs::WETH, 18);
+        let t1 = graph.register_token(addrs::USDT, 6);
+        let pool_addr = Address::repeat_byte(0x42);
+        let mut st = UniV3State {
+            sqrt_price_x96: U256::from(1u128 << 96),
+            liquidity: 100_000,
+            tick: -204_372,
+            fee_ppm: 500,
+            tick_spacing: 10,
+            tick_count: MAX_TICKS_PER_POOL as u16,
+            ticks: [TickEntry::default(); MAX_TICKS_PER_POOL],
+        };
+        let mut i = 0usize;
+        let mut t = -205_000;
+        while i < MAX_TICKS_PER_POOL {
+            if t != -204_380 && t != -204_370 {
+                st.ticks[i] = TickEntry { tick: t, liquidity_net: 10 };
+                i += 1;
+            }
+            t += 10;
+        }
+        let entry = pool_entry(
+            VenueKind::UniV3,
+            pool_addr,
+            t0,
+            t1,
+            addrs::WETH,
+            addrs::USDT,
+            PoolData::UniV3(st),
+        );
+        let pid = graph.add_pool(entry);
+        let mut updater = GraphUpdater::new_boxed();
+        updater.rebuild(&graph);
+        let mint = log(
+            pool_addr,
+            vec![
+                topics::v3_mint(),
+                topic_addr(Address::ZERO),
+                topic_i(-204_380),
+                topic_i(-204_370),
+            ],
+            cat(&[
+                w(U256::ZERO),
+                w(U256::from(10_000_000u64)),
+                w(U256::ZERO),
+                w(U256::ZERO),
+            ]),
+        );
+        updater.apply_logs(&mut graph, &[mint]);
+        let PoolData::UniV3(after) = graph.pool(pid).data else { panic!() };
+        assert_eq!(after.liquidity, 10_100_000);
+        let slice = &after.ticks[..after.tick_count as usize];
+        assert_eq!(slice.len(), MAX_TICKS_PER_POOL);
+        assert!(slice.windows(2).all(|pair| pair[0].tick < pair[1].tick), "ticks must remain strictly sorted");
+        assert_eq!(slice.iter().find(|e| e.tick == -204_380).map(|e| e.liquidity_net), Some(10_000_000));
+        assert_eq!(slice.iter().find(|e| e.tick == -204_370).map(|e| e.liquidity_net), Some(-10_000_000));
+    });
 }

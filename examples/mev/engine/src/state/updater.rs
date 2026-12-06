@@ -372,7 +372,8 @@ impl GraphUpdater {
                     s.sqrt_price_x96 = sqrt;
                     s.liquidity = liq;
                     s.tick = tick;
-                    s.fee_ppm = fee;
+                    // Preserve immutable PoolKey.fee in s.fee_ppm; Swap.fee is the effective (lp + protocol) fee.
+                    s.swap_fee_ppm = fee;
                 }
                 _ => return None,
             }
@@ -581,13 +582,16 @@ pub fn edge_ln_rate(p: &PoolEntry, e: &Edge) -> Option<f64> {
             if s.liquidity == 0 {
                 return None;
             }
-            ln_sqrt_price(s.sqrt_price_x96, e.zero_for_one, s.fee_ppm)
+            ln_sqrt_price(s.sqrt_price_x96, e.zero_for_one, s.effective_fee_ppm())
         }
         PoolData::Erc4626(v) => {
             if v.total_supply.is_zero() || v.total_assets.is_zero() {
                 return None;
             }
-            let off = 10f64.powi(i32::from(v.virtual_offset));
+            if (e.zero_for_one && !v.can_deposit()) || (!e.zero_for_one && !v.can_redeem()) {
+                return None;
+            }
+            let off = 10f64.powi(i32::from(v.decimals_offset()));
             // shares per asset = (supply + 10^off) / (assets + 1)
             let ln_spa = (f64::from(v.total_supply) + off).ln() - (f64::from(v.total_assets) + 1.0).ln();
             Some(if e.zero_for_one { ln_spa } else { -ln_spa })
@@ -636,11 +640,11 @@ fn apply_liquidity_delta(liquidity: &mut u128, current_tick: i32, tick_count: &m
     if lower <= current_tick && current_tick < upper {
         *liquidity = if delta >= 0 { liquidity.saturating_add(delta as u128) } else { liquidity.saturating_sub(delta.unsigned_abs()) };
     }
-    patch_tick(tick_count, ticks, lower, delta);
-    patch_tick(tick_count, ticks, upper, -delta);
+    patch_tick(current_tick, tick_count, ticks, lower, delta);
+    patch_tick(current_tick, tick_count, ticks, upper, -delta);
 }
 
-fn patch_tick(tick_count: &mut u16, ticks: &mut [TickEntry; MAX_TICKS_PER_POOL], tick: i32, delta_net: i128) {
+fn patch_tick(current_tick: i32, tick_count: &mut u16, ticks: &mut [TickEntry; MAX_TICKS_PER_POOL], tick: i32, delta_net: i128) {
     let n = (*tick_count as usize).min(MAX_TICKS_PER_POOL);
     if n == 0 {
         return;
@@ -650,12 +654,26 @@ fn patch_tick(tick_count: &mut u16, ticks: &mut [TickEntry; MAX_TICKS_PER_POOL],
         Ok(k) => ticks[k].liquidity_net = ticks[k].liquidity_net.saturating_add(delta_net),
         Err(k) => {
             // A new initialized tick inside the tracked window; outside it the table is silent.
-            if k == 0 || k == n || n >= MAX_TICKS_PER_POOL {
+            if k == 0 || k == n {
                 return;
             }
-            ticks.copy_within(k..n, k + 1);
-            ticks[k] = TickEntry { tick, liquidity_net: delta_net };
-            *tick_count = (n + 1) as u16;
+            if n < MAX_TICKS_PER_POOL {
+                ticks.copy_within(k..n, k + 1);
+                ticks[k] = TickEntry { tick, liquidity_net: delta_net };
+                *tick_count = (n + 1) as u16;
+            } else {
+                // Table is full: evict the boundary tick farthest from current_tick so near-spot
+                // JIT liquidity Mints/Burns never get silently dropped.
+                let d_lo = (ticks[0].tick - current_tick).unsigned_abs();
+                let d_hi = (ticks[n - 1].tick - current_tick).unsigned_abs();
+                if d_lo >= d_hi {
+                    ticks.copy_within(1..k, 0);
+                    ticks[k - 1] = TickEntry { tick, liquidity_net: delta_net };
+                } else {
+                    ticks.copy_within(k..(n - 1), k + 1);
+                    ticks[k] = TickEntry { tick, liquidity_net: delta_net };
+                }
+            }
         }
     }
 }

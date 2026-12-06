@@ -392,19 +392,20 @@ pub fn balancer_spot_rate(s: &BalancerV2State, i: usize, j: usize) -> f64 {
 
 #[inline]
 fn offset_pow(s: &Erc4626State) -> U256 {
-    let off = s.virtual_offset & 0x7f;
+    let off = s.decimals_offset();
     assert!(off <= 30, "virtual offset too large");
     U256::from(10u64).pow(U256::from(off))
 }
 
 /// convertToShares (floor): assets * (totalSupply + 10^offset) / (totalAssets + 1).
 pub fn erc4626_convert_to_shares(s: &Erc4626State, assets: U256) -> U256 {
+    if !s.can_deposit() { return U256::ZERO; }
     mul_div(assets, s.total_supply + offset_pow(s), s.total_assets + u(1)).unwrap_or(U256::ZERO)
 }
 
 /// convertToAssets (floor): shares * (totalAssets + 1) / (totalSupply + 10^offset).
 pub fn erc4626_convert_to_assets(s: &Erc4626State, shares: U256) -> U256 {
-    if (s.virtual_offset & 0x80) != 0 { return U256::ZERO; }
+    if !s.can_redeem() { return U256::ZERO; }
     mul_div(shares, s.total_assets + u(1), s.total_supply + offset_pow(s)).unwrap_or(U256::ZERO)
 }
 
@@ -424,7 +425,7 @@ pub fn erc4626_apply(s: &mut Erc4626State, zero_for_one: bool, amount_in: U256, 
 }
 
 pub fn erc4626_spot_rate(s: &Erc4626State, zero_for_one: bool) -> f64 {
-    if !zero_for_one && (s.virtual_offset & 0x80) != 0 { return 0.0; }
+    if (zero_for_one && !s.can_deposit()) || (!zero_for_one && !s.can_redeem()) { return 0.0; }
     let ta = f64::from(s.total_assets + u(1));
     let ts = f64::from(s.total_supply + offset_pow(s));
     if zero_for_one { ts / ta } else { ta / ts }

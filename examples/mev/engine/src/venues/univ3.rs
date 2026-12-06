@@ -225,11 +225,12 @@ pub struct SwapResult {
 }
 
 #[inline]
-fn add_liquidity(liquidity: u128, delta: i128) -> u128 {
-    let l = liquidity as i128;
-    let n = l.checked_add(delta).expect("liquidity overflow");
-    assert!(n >= 0, "negative liquidity");
-    n as u128
+fn try_add_liquidity(liquidity: u128, delta: i128) -> Option<u128> {
+    if delta < 0 {
+        liquidity.checked_sub(delta.unsigned_abs())
+    } else {
+        liquidity.checked_add(delta as u128)
+    }
 }
 
 /// Simulates an exact-input swap across as many initialized ticks as needed (bounded by the tick
@@ -275,7 +276,28 @@ pub fn swap_exact_in(v: &PoolView<'_>, zero_for_one: bool, amount_in: U256) -> S
         if sqrt_price == sqrt_next {
             if initialized {
                 let net = ticks[cursor as usize].liquidity_net;
-                liquidity = add_liquidity(liquidity, if zero_for_one { -net } else { net });
+                let signed = if zero_for_one {
+                    match net.checked_neg() {
+                        Some(d) => d,
+                        None => {
+                            liquidity = 0;
+                            tick = tick_next - 1;
+                            break;
+                        }
+                    }
+                } else {
+                    net
+                };
+                match try_add_liquidity(liquidity, signed) {
+                    Some(next_liq) => liquidity = next_liq,
+                    None => {
+                        // A bounded local tick window can drift out of sync at the far boundary;
+                        // stop conservatively instead of panicking on a live pool.
+                        liquidity = 0;
+                        tick = if zero_for_one { tick_next - 1 } else { tick_next };
+                        break;
+                    }
+                }
                 cursor += if zero_for_one { -1 } else { 1 };
             }
             tick = if zero_for_one { tick_next - 1 } else { tick_next };
@@ -537,5 +559,34 @@ mod tests {
         // All token0 in the range was bought: bounded by the position's token0.
         let max0 = get_amount0_delta(Q96, get_sqrt_ratio_at_tick(60), 1_000_000_000_000_000, false);
         assert!(r.amount_out <= max0 + U256::from(1u8));
+    }
+
+    #[test]
+    fn truncated_tick_window_underflow_stops_conservatively_without_panic() {
+        // Simulate a stale/truncated tick window where crossing tick 60 subtracts more liquidity
+        // than active liquidity, and crossing -60 downward also underflows.
+        let ticks = [
+            TickEntry { tick: -60, liquidity_net: 5_000_000_000_000_000 },
+            TickEntry { tick: 60, liquidity_net: -5_000_000_000_000_000 },
+        ];
+        let v = PoolView {
+            sqrt_price_x96: Q96,
+            liquidity: 1_000_000_000_000_000,
+            tick: 0,
+            fee_ppm: 500,
+            ticks: &ticks,
+        };
+        let huge = U256::from(10u8).pow(U256::from(24u8));
+        let up = swap_exact_in(&v, false, huge);
+        assert_eq!(up.liquidity, 0);
+        assert_eq!(up.tick, 60);
+        assert!(up.amount_out > U256::ZERO);
+        assert!(up.amount_in_used < huge);
+
+        let down = swap_exact_in(&v, true, huge);
+        assert_eq!(down.liquidity, 0);
+        assert_eq!(down.tick, -61);
+        assert!(down.amount_out > U256::ZERO);
+        assert!(down.amount_in_used < huge);
     }
 }

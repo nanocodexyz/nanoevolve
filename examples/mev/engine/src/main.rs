@@ -112,10 +112,10 @@ fn load_params(path: Option<&str>) -> Result<StrategyParams, String> {
 fn default_discovery_cfg(lookback: u64) -> DiscoveryConfig {
     DiscoveryConfig {
         lookback_blocks: lookback,
-        cap_v2: 180,
-        cap_v3: 180,
-        cap_v4: 64,
-        cap_curve: 40,
+        cap_v2: 220,
+        cap_v3: 220,
+        cap_v4: 96,
+        cap_curve: 50,
         cap_balancer: 24,
         cap_vault: 24,
         tick_words: 3,
@@ -290,55 +290,49 @@ fn verify_plan_on_evm2(
             }
             if bounds.len() > 1 {
                 bounds.push(route.step_count);
+                // Greedy sequential prefix stacking: preserve post-trade state dependencies between
+                // stacked sub-cycles, keeping each sub-cycle iff appending it increases verified profit.
                 let mut good_subs: Vec<(usize, usize, U256)> = Vec::new();
+                let mut prefix_profit: i128 = 0;
                 for c_idx in 0..bounds.len() - 1 {
                     let lo = bounds[c_idx];
                     let hi = bounds[c_idx + 1];
-                    let mut sub = PlannedRoute::default();
                     let sub_amt = if !route.steps[lo].amount_override.is_zero() { route.steps[lo].amount_override } else { route.amount_in };
-                    sub.step_count = hi - lo;
-                    for k in 0..sub.step_count {
-                        sub.steps[k] = route.steps[lo + k];
-                        if k == 0 { sub.steps[k].amount_override = U256::ZERO; }
-                    }
-                    sub.flash_source = route.flash_source;
-                    sub.flash_token = route.flash_token;
-                    sub.amount_in = sub_amt;
-                    sub.bid_bps = route.bid_bps;
-                    sub.min_profit = gas_floor / U256::from(2u64);
-                    sub.estimated_gas = 350_000;
-                    let sr = verifier.verify(&[CandidateTx { calldata: encode_execute_and_bid(&sub), gas_limit: 0 }]);
-                    if sr.status && sr.profit_wei > 0 {
-                        good_subs.push((lo, hi, sub_amt));
-                        let pools = route_pools(&sub);
-                        let take = best.as_ref().map_or(true, |(_, b, _)| sr.profit_wei > b.profit_wei);
-                        if take { best = Some((i, sr, pools)); }
-                    }
-                }
-                if good_subs.len() > 1 {
-                    let mut restacked = PlannedRoute::default();
+                    let mut cand = PlannedRoute::default();
                     let mut pos = 0usize;
                     let mut max_in = U256::ZERO;
                     for (lo, hi, sub_amt) in &good_subs {
                         max_in = max_in.max(*sub_amt);
                         for k in *lo..*hi {
-                            restacked.steps[pos] = route.steps[k];
-                            restacked.steps[pos].amount_override = if k == *lo { *sub_amt } else { U256::ZERO };
+                            cand.steps[pos] = route.steps[k];
+                            cand.steps[pos].amount_override = if k == *lo { *sub_amt } else { U256::ZERO };
                             pos += 1;
                         }
                     }
-                    restacked.step_count = pos;
-                    restacked.flash_source = route.flash_source;
-                    restacked.flash_token = route.flash_token;
-                    restacked.amount_in = max_in;
-                    restacked.bid_bps = route.bid_bps;
-                    restacked.min_profit = gas_floor;
-                    restacked.estimated_gas = route.estimated_gas;
-                    let rr = verifier.verify(&[CandidateTx { calldata: encode_execute_and_bid(&restacked), gas_limit: 0 }]);
-                    if rr.status && rr.profit_wei > 0 {
-                        let pools = route_pools(&restacked);
-                        let take = best.as_ref().map_or(true, |(_, b, _)| rr.profit_wei > b.profit_wei);
-                        if take { best = Some((i, rr, pools)); }
+                    if pos + (hi - lo) > mevbot::limits::MAX_STEPS_PER_TX { continue; }
+                    max_in = max_in.max(sub_amt);
+                    for k in lo..hi {
+                        cand.steps[pos] = route.steps[k];
+                        cand.steps[pos].amount_override = if k == lo { sub_amt } else { U256::ZERO };
+                        pos += 1;
+                    }
+                    cand.step_count = pos;
+                    if good_subs.is_empty() {
+                        cand.steps[0].amount_override = U256::ZERO;
+                    }
+                    cand.flash_source = route.flash_source;
+                    cand.flash_token = route.flash_token;
+                    cand.amount_in = max_in;
+                    cand.bid_bps = route.bid_bps;
+                    cand.min_profit = gas_floor / U256::from(2u64);
+                    cand.estimated_gas = route.estimated_gas;
+                    let sr = verifier.verify(&[CandidateTx { calldata: encode_execute_and_bid(&cand), gas_limit: 0 }]);
+                    if sr.status && sr.profit_wei > prefix_profit {
+                        good_subs.push((lo, hi, sub_amt));
+                        prefix_profit = sr.profit_wei;
+                        let pools = route_pools(&cand);
+                        let take = best.as_ref().map_or(true, |(_, b, _)| sr.profit_wei > b.profit_wei);
+                        if take { best = Some((i, sr, pools)); }
                     }
                 }
             }
@@ -383,7 +377,7 @@ fn cmd_backtest(a: &Args) -> Result<(), String> {
     }
     let initcode = load_executor_initcode(a.get("executor-json"))?;
     let params = load_params(a.get("params"))?;
-    let lookback = a.num("lookback")?.unwrap_or(16);
+    let lookback = a.num("lookback")?.unwrap_or(64);
     let rpc = ChainRpc::connect(&a.rpc_urls()?)?;
     let cache_dir = discovery::cache_dir();
     let _ = std::fs::create_dir_all(&cache_dir);
@@ -396,8 +390,8 @@ fn cmd_backtest(a: &Args) -> Result<(), String> {
     for sc in &set.scenarios {
         let t_sc = Instant::now();
         let snap_path = discovery::snapshot_path(&cache_dir, sc.block - 1);
-        let mut graph = if snap_path.is_file() {
-            discovery::load_snapshot(&snap_path)?.0
+        let mut graph = if let Ok((g, _)) = discovery::load_snapshot(&snap_path) {
+            g
         } else {
             let cfg = default_discovery_cfg(lookback);
             let (g, _) = discovery::discover(&rpc, Some(sc.block - 1), &cfg)?;
@@ -541,7 +535,7 @@ fn cmd_shadow(a: &Args) -> Result<(), String> {
     let head = rpc.head()?;
     let start_block = a.num("from")?.unwrap_or(head);
     let max_blocks = a.num("blocks")?.unwrap_or(u64::MAX);
-    let lookback = a.num("lookback")?.unwrap_or(16);
+    let lookback = a.num("lookback")?.unwrap_or(64);
 
     let cache_dir = discovery::cache_dir();
     let cfg = default_discovery_cfg(lookback);
@@ -664,6 +658,10 @@ fn cmd_shadow(a: &Args) -> Result<(), String> {
             "shadow blk {n}: {} txs, gas {}, {total_ms}ms (replay {}ms), {plans_run} plans (avg {avg_plan_us}us), {verified_profitable} prof ({block_profit_eth:.6} ETH, top {top_profit_eth:.6} ETH)",
             rep.txs, if rep.matches_header { "ok" } else { "MISMATCH" }, rep.replay_ms
         );
+        if !rep.matches_header {
+            // Re-anchor replayer on the next canonical block after a replay gas mismatch.
+            replayer = Replayer::new(&rpc, n + 1);
+        }
         n += 1;
         processed += 1;
     }
@@ -698,7 +696,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     let initcode = load_executor_initcode(a.get("executor-json"))?;
     let params = load_params(a.get("params"))?;
     let cache_dir = discovery::cache_dir();
-    let hydrated = discovery::load_or_discover(&rpc, &cache_dir, &default_discovery_cfg(16), 128)?;
+    let hydrated = discovery::load_or_discover(&rpc, &cache_dir, &default_discovery_cfg(64), 128)?;
     let mut graph = hydrated.graph;
     let math = ExactVenueMath;
     strategy::refresh_edge_rates(&mut graph, &math);

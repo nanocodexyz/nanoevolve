@@ -46,22 +46,65 @@ fn u128_sat(x: U256) -> u128 {
 }
 
 #[inline]
-fn v2_out(s: &UniV2State, zfo: bool, amount_in: U256) -> U256 {
+fn v2_out_f64(s: &UniV2State, zfo: bool, x: f64) -> f64 {
     let (rin, rout) = if zfo { (s.reserve0, s.reserve1) } else { (s.reserve1, s.reserve0) };
-    if rin == 0 || rout == 0 || s.fee_ppm as u64 >= PPM {
-        return U256::ZERO;
+    if rin == 0 || rout == 0 || s.fee_ppm as u64 >= PPM || !(x > 0.0) {
+        return 0.0;
     }
-    let in_fee = amount_in * U256::from(PPM - s.fee_ppm as u64);
-    let den = U256::from(rin) * U256::from(PPM) + in_fee;
-    in_fee * U256::from(rout) / den
+    let in_fee = x * ((PPM - s.fee_ppm as u64) as f64);
+    let den = (rin as f64) * (PPM as f64) + in_fee;
+    in_fee * (rout as f64) / den
+}
+
+#[inline]
+fn v2_out(s: &UniV2State, zfo: bool, amount_in: U256) -> U256 {
+    f64_to_u256(v2_out_f64(s, zfo, u256_to_f64(amount_in)))
+}
+
+const POW10_U128: [u128; 25] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+    100_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000,
+];
+
+#[inline]
+fn erc4626_out_f64(s: &Erc4626State, zfo: bool, x: f64) -> f64 {
+    if !(x > 0.0) || (zfo && !s.can_deposit()) || (!zfo && !s.can_redeem()) {
+        return 0.0;
+    }
+    let d = s.decimals_offset();
+    let idx = d as usize;
+    let off = if idx < POW10_U128.len() { POW10_U128[idx] as f64 } else { 10f64.powi(d as i32) };
+    let supply = u256_to_f64(s.total_supply) + off;
+    let assets = u256_to_f64(s.total_assets) + 1.0;
+    if zfo { x * supply / assets } else { x * assets / supply }
 }
 
 #[inline]
 fn erc4626_out(s: &Erc4626State, zfo: bool, amount_in: U256) -> U256 {
-    let off = U256::from(10u64).pow(U256::from(s.virtual_offset as u64));
-    let supply = s.total_supply + off;
-    let assets = s.total_assets + U256::from(1u64);
-    if zfo { amount_in * supply / assets } else { amount_in * assets / supply }
+    f64_to_u256(erc4626_out_f64(s, zfo, u256_to_f64(amount_in)))
 }
 
 /// Concentrated-liquidity single-range quote (numerically stable closed form).
@@ -106,7 +149,7 @@ fn stable_d(xp: &[f64; MAX_CURVE_COINS], n: usize, ann: f64) -> f64 {
         }
         let prev = d;
         d = (ann * s + dp * nf) * d / ((ann - 1.0) * d + (nf + 1.0) * dp);
-        if (d - prev).abs() <= 1.0e-13 * d {
+        if (d - prev).abs() <= 1.0e-10 * d {
             break;
         }
     }
@@ -132,7 +175,7 @@ fn stable_y(xp: &[f64; MAX_CURVE_COINS], n: usize, ann: f64, d: f64, i: usize, j
     for _ in 0..MAX_NEWTON_ITERS {
         let prev = y;
         y = (y * y + c) / (2.0 * y + b - d);
-        if (y - prev).abs() <= 1.0e-13 * y {
+        if (y - prev).abs() <= 1.0e-10 * y {
             break;
         }
     }
@@ -180,7 +223,7 @@ pub fn quote_f64(pool: &PoolEntry, edge: &Edge, x: f64) -> f64 {
     let (i, j) = (edge.coin_i as usize, edge.coin_j as usize);
     match &pool.data {
         PoolData::UniV3(s) => cl_out(s.sqrt_price_x96, s.liquidity, s.fee_ppm, edge.zero_for_one, x),
-        PoolData::UniV4(s) => cl_out(s.sqrt_price_x96, s.liquidity, s.fee_ppm, edge.zero_for_one, x),
+        PoolData::UniV4(s) => cl_out(s.sqrt_price_x96, s.liquidity, s.effective_fee_ppm(), edge.zero_for_one, x),
         PoolData::CurveStable(c) => {
             let a = u256_to_f64(c.amp) / (c.amp_precision.max(1) as f64);
             stable_out(&c.balances, &c.rates, c.n_coins as usize, a, c.fee_1e10 as f64 / 1.0e10, i, j, x)
@@ -220,8 +263,8 @@ pub fn quote_f64(pool: &PoolEntry, edge: &Edge, x: f64) -> f64 {
                 -bo * ((wi / wo) * (-y).ln_1p()).exp_m1()
             }
         }
-        PoolData::UniV2(s) => u256_to_f64(v2_out(s, edge.zero_for_one, f64_to_u256(x))),
-        PoolData::Erc4626(s) => u256_to_f64(erc4626_out(s, edge.zero_for_one, f64_to_u256(x))),
+        PoolData::UniV2(s) => v2_out_f64(s, edge.zero_for_one, x),
+        PoolData::Erc4626(s) => erc4626_out_f64(s, edge.zero_for_one, x),
     }
 }
 
@@ -256,7 +299,7 @@ impl VenueMath for FastVenueMath {
             }
             PoolData::UniV4(s) => {
                 s.sqrt_price_x96 =
-                    cl_new_sqrt(s.sqrt_price_x96, s.liquidity, s.fee_ppm, edge.zero_for_one, u256_to_f64(amount_in));
+                    cl_new_sqrt(s.sqrt_price_x96, s.liquidity, s.effective_fee_ppm(), edge.zero_for_one, u256_to_f64(amount_in));
             }
             PoolData::CurveStable(c) => {
                 assert!(i < MAX_CURVE_COINS && j < MAX_CURVE_COINS);
@@ -298,9 +341,12 @@ impl VenueMath for FastVenueMath {
                 (rout as f64 / rin as f64) * (1.0 - s.fee_ppm as f64 / PPM as f64)
             }
             PoolData::UniV3(s) => cl_spot(s.sqrt_price_x96, s.liquidity, s.fee_ppm, edge.zero_for_one),
-            PoolData::UniV4(s) => cl_spot(s.sqrt_price_x96, s.liquidity, s.fee_ppm, edge.zero_for_one),
+            PoolData::UniV4(s) => cl_spot(s.sqrt_price_x96, s.liquidity, s.effective_fee_ppm(), edge.zero_for_one),
             PoolData::Erc4626(s) => {
-                let off = 10f64.powi(s.virtual_offset as i32);
+                if (edge.zero_for_one && !s.can_deposit()) || (!edge.zero_for_one && !s.can_redeem()) {
+                    return DEAD;
+                }
+                let off = 10f64.powi(s.decimals_offset() as i32);
                 let supply = u256_to_f64(s.total_supply) + off;
                 let assets = u256_to_f64(s.total_assets) + 1.0;
                 if s.total_assets.is_zero() && s.total_supply.is_zero() {

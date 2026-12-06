@@ -75,12 +75,24 @@ pub struct UniV4State {
     pub sqrt_price_x96: U256,
     pub liquidity: u128,
     pub tick: i32,
+    /// Immutable PoolKey.fee (needed to hash PoolKey on-chain in PoolManager).
     pub fee_ppm: u32,
+    /// Effective swap fee in ppm (lpFee + protocolFee from slot0 / Swap event); 0 falls back to fee_ppm.
+    #[serde(default)]
+    pub swap_fee_ppm: u32,
     pub tick_spacing: i32,
     pub currency0_is_eth: bool,
     pub tick_count: u16,
     #[serde(with = "ticks_serde")]
     pub ticks: [TickEntry; MAX_TICKS_PER_POOL],
+}
+
+impl UniV4State {
+    #[inline]
+    pub fn effective_fee_ppm(&self) -> u32 {
+        let f = if self.swap_fee_ppm > 0 { self.swap_fee_ppm } else { self.fee_ppm };
+        if f < 1_000_000 { f } else { 0 }
+    }
 }
 
 impl Default for UniV4State {
@@ -92,6 +104,7 @@ impl Default for UniV4State {
             liquidity: 0,
             tick: 0,
             fee_ppm: 3000,
+            swap_fee_ppm: 0,
             tick_spacing: 60,
             currency0_is_eth: false,
             tick_count: 0,
@@ -156,7 +169,28 @@ pub struct Erc4626State {
     pub share_addr: Address,
     pub total_assets: U256,
     pub total_supply: U256,
+    /// Lower 6 bits: decimal offset (0..=18). Bit 7 (0x80): redeem disabled (cooldown). Bit 6 (0x40): deposit disabled (maxDeposit == 0).
     pub virtual_offset: u8,
+}
+
+impl Erc4626State {
+    pub const FLAG_NO_REDEEM: u8 = 0x80;
+    pub const FLAG_NO_DEPOSIT: u8 = 0x40;
+
+    #[inline]
+    pub fn decimals_offset(&self) -> u8 {
+        self.virtual_offset & 0x3f
+    }
+
+    #[inline]
+    pub fn can_deposit(&self) -> bool {
+        (self.virtual_offset & Self::FLAG_NO_DEPOSIT) == 0
+    }
+
+    #[inline]
+    pub fn can_redeem(&self) -> bool {
+        (self.virtual_offset & Self::FLAG_NO_REDEEM) == 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
