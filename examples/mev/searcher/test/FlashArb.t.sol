@@ -20,8 +20,8 @@ contract FlashArbTest is Test {
     /// WETH -> USDC -> WETH on the same V3 pool: always loses the fee twice.
     function _roundTrip() internal pure returns (FlashArb.Step[] memory steps) {
         steps = new FlashArb.Step[](2);
-        steps[0] = FlashArb.Step({kind: 1, pool: USDC_WETH_V3_5, tokenIn: WETH, zeroForOne: false, fee: 500});
-        steps[1] = FlashArb.Step({kind: 1, pool: USDC_WETH_V3_5, tokenIn: USDC, zeroForOne: true, fee: 500});
+        steps[0] = FlashArb.Step({kind: 1, pool: USDC_WETH_V3_5, tokenIn: WETH, zeroForOne: false, fee: 500, amount: 0});
+        steps[1] = FlashArb.Step({kind: 1, pool: USDC_WETH_V3_5, tokenIn: USDC, zeroForOne: true, fee: 500, amount: 0});
     }
 
     function test_OwnerIsDeployer() public view {
@@ -50,13 +50,41 @@ contract FlashArbTest is Test {
 
     function test_ProbeV2Leg() public {
         FlashArb.Step[] memory steps = new FlashArb.Step[](2);
-        steps[0] = FlashArb.Step({kind: 1, pool: USDC_WETH_V3_5, tokenIn: WETH, zeroForOne: false, fee: 500});
-        steps[1] = FlashArb.Step({kind: 0, pool: USDC_WETH_V2, tokenIn: USDC, zeroForOne: true, fee: 3000});
+        steps[0] = FlashArb.Step({kind: 1, pool: USDC_WETH_V3_5, tokenIn: WETH, zeroForOne: false, fee: 500, amount: 0});
+        steps[1] = FlashArb.Step({kind: 0, pool: USDC_WETH_V2, tokenIn: USDC, zeroForOne: true, fee: 3000, amount: 0});
         try arb.probe(WETH, 1 ether, steps) {
             fail();
         } catch (bytes memory err) {
             assertEq(bytes4(err), FlashArb.ProbeResult.selector);
         }
+    }
+
+    /// Two round trips in one loan, each spending its own amount: the output is the loan minus both fees.
+    function _stacked(uint256 a1, uint256 a2) internal pure returns (FlashArb.Step[] memory steps) {
+        steps = new FlashArb.Step[](4);
+        steps[0] = FlashArb.Step({kind: 1, pool: USDC_WETH_V3_5, tokenIn: WETH, zeroForOne: false, fee: 500, amount: a1});
+        steps[1] = FlashArb.Step({kind: 1, pool: USDC_WETH_V3_5, tokenIn: USDC, zeroForOne: true, fee: 500, amount: 0});
+        steps[2] = FlashArb.Step({kind: 0, pool: USDC_WETH_V2, tokenIn: WETH, zeroForOne: false, fee: 3000, amount: a2});
+        steps[3] = FlashArb.Step({kind: 0, pool: USDC_WETH_V2, tokenIn: USDC, zeroForOne: true, fee: 3000, amount: 0});
+    }
+
+    function test_StackedCyclesSpendTheirOwnAmounts() public {
+        try arb.probe(WETH, 3 ether, _stacked(1 ether, 2 ether)) {
+            fail();
+        } catch (bytes memory err) {
+            assertEq(bytes4(err), FlashArb.ProbeResult.selector);
+            uint256 out;
+            assembly {
+                out := mload(add(err, 36))
+            }
+            assertGt(out, 2.97 ether);
+            assertLt(out, 3 ether);
+        }
+    }
+
+    function test_StackedCycleOverspendReverts() public {
+        vm.expectRevert();
+        arb.probe(WETH, 2 ether, _stacked(1 ether, 2 ether));
     }
 
     function test_UnprofitableExecuteReverts() public {

@@ -95,22 +95,24 @@ contract Strategy is IStrategy {
 
     /// Gas kept back from the 50M planning budget: probing candidates stops below SCAN_RESERVE,
     /// refinement below REFINE_RESERVE; the rest builds the calls.
-    uint256 internal constant SCAN_RESERVE = 12_000_000;
+    uint256 internal constant SCAN_RESERVE = 24_000_000;
     uint256 internal constant REFINE_RESERVE = 2_500_000;
-    uint256 internal constant REFINE_ITERS = 10;
+    uint256 internal constant REFINE_ITERS = 4;
     /// Gas cap of one probe: a swap that would cross hundreds of ticks fails instead of burning the budget.
     uint256 internal constant PROBE_GAS = 4_000_000;
     uint256 internal constant BUILD_RESERVE = 1_500_000;
     uint256 internal constant MIN_SIZE = 0.02 ether;
     uint256 internal constant MAX_CANDS = 48;
     uint256 internal constant TOP = 5;
+    uint256 internal constant STACK_ITERS = 4;
+    uint256 internal constant STACK_RESERVE = 6_000_000;
     uint256 internal constant MAX_CALLS = 4;
 
     function plan(Context calldata ctx) external returns (Call[] memory calls) {
         uint256 gasCost = GAS_ESTIMATE * ctx.gasPrice;
         Best[] memory top = _search(ctx.executor, gasCost);
-        calls = _build(top, gasCost);
-        if (calls.length > 0) emit Note("price-filtered two-pool cycles, golden-section sizes, tuned bid");
+        calls = _build(ctx.executor, top, gasCost);
+        if (calls.length > 0) emit Note("stacked two-pool cycles in one flashloan, golden-section sizes, tuned bid");
     }
 
     /// The most profitable cycles on the current state: graph, candidate edges, sizing.
@@ -132,7 +134,7 @@ contract Strategy is IStrategy {
         uint256 bestSeen;
         for (uint256 c = 0; c < nc && gasleft() > SCAN_RESERVE; c++) {
             // ranked by estimate: the rest cannot add more than a sliver to what is already found
-            if (cands[c].est * 32 < bestSeen) break;
+            if (cands[c].est * 12 < bestSeen) break;
             FlashArb.Step[] memory steps = new FlashArb.Step[](2);
             steps[0] = _step(cands[c].a, WETH);
             steps[1] = _step(cands[c].b, cands[c].quote);
@@ -140,44 +142,118 @@ contract Strategy is IStrategy {
             _insert(top, profit, amountIn, steps);
             if (profit > bestSeen) bestSeen = profit;
         }
-        for (uint256 t = 0; t < TOP; t++) {
-            if (top[t].profit > gasCost) _refine(executor, top[t], maxLoan);
+        _sort(top);
+        if (top[0].profit > gasCost) _refine(executor, top[0], maxLoan);
+    }
+
+    function _sort(Best[] memory top) internal pure {
+        for (uint256 i = 1; i < top.length; i++) {
+            for (uint256 j = i; j > 0 && top[j].profit > top[j - 1].profit; j--) {
+                (top[j], top[j - 1]) = (top[j - 1], top[j]);
+            }
         }
     }
 
-    /// Greedy selection of pool-disjoint cycles (their sizes were computed on the same state, so
-    /// they must not interact), one bid share for all of them.
-    function _build(Best[] memory top, uint256 gasCost) internal pure returns (Call[] memory calls) {
-        Best[] memory chosen = new Best[](MAX_CALLS);
-        uint256 n;
-        uint256 gross;
-        bool[] memory used = new bool[](TOP);
-        while (n < MAX_CALLS) {
-            uint256 pick = type(uint256).max;
-            uint256 pickProfit;
-            for (uint256 t = 0; t < TOP; t++) {
-                if (used[t] || top[t].profit <= gasCost || top[t].profit <= pickProfit) continue;
-                if (_overlaps(top[t], chosen, n)) continue;
-                pick = t;
-                pickProfit = top[t].profit;
+    /// One flashloan, several cycles. The best cycle is the base; every further candidate is sized
+    /// on the state the earlier ones leave behind (the combined route is what gets probed), so cycles
+    /// that share a pool (typically the displaced one) are sized against each other. One bid share.
+    function _build(address executor, Best[] memory top, uint256 gasCost) internal returns (Call[] memory calls) {
+        if (top[0].profit <= gasCost) return new Call[](0);
+        Stack memory g = Stack(new Best[](TOP), 1, top[0], false);
+        g.chosen[0] = top[0];
+        uint256 gross = top[0].profit;
+        for (uint256 t = 1; t < TOP; t++) {
+            if (top[t].profit <= gasCost || gasleft() < STACK_RESERVE) break;
+            g.c = top[t];
+            g.scale = false;
+            (uint256 amt, uint256 total) = _golden(executor, g, 0, top[t].amountIn * 5 / 4);
+            if (total <= gross + gasCost * 2) continue;
+            top[t].amountIn = amt;
+            g.chosen[g.n++] = top[t];
+            gross = total;
+        }
+        if (g.n > 1 && gasleft() > STACK_RESERVE) {
+            // the cycles were sized one after the other: one common scale for all of them
+            g.scale = true;
+            (uint256 sc, uint256 total) = _golden(executor, g, 7_000, 13_000);
+            if (total > gross) {
+                for (uint256 k = 0; k < g.n; k++) g.chosen[k].amountIn = g.chosen[k].amountIn * sc / 10_000;
+                gross = total;
             }
-            if (pick == type(uint256).max) break;
-            used[pick] = true;
-            chosen[n++] = top[pick];
-            gross += pickProfit;
         }
-        if (n == 0) return new Call[](0);
+        (FlashArb.Step[] memory flat, uint256 loan) = _flat(g.chosen, g.n, 10_000, top[0], 0);
+        uint256 bidBps = _bidBps(gross, g.n * gasCost);
+        calls = new Call[](1);
+        calls[0] =
+            Call({data: abi.encodeCall(FlashArb.executeAndBid, (WETH, loan, g.n * gasCost, bidBps, flat)), gas: 0});
+    }
 
-        uint256 bidBps = _bidBps(gross, n * gasCost);
-        calls = new Call[](n);
-        for (uint256 k = 0; k < n; k++) {
-            calls[k] = Call({
-                data: abi.encodeCall(
-                    FlashArb.executeAndBid, (WETH, chosen[k].amountIn, gasCost, bidBps, chosen[k].steps)
-                ),
-                gas: 0
-            });
+    struct Stack {
+        Best[] chosen;
+        uint256 n;
+        Best c; // candidate being added
+        bool scale; // search the common scale of the chosen cycles instead of c's amount
+    }
+
+    /// The route of the first n chosen cycles (amounts scaled by scaleBps) plus, when amt != 0, c at
+    /// amt: every cycle's first step carries its input. Returns the route and the flashloan (the sum).
+    function _flat(Best[] memory chosen, uint256 n, uint256 scaleBps, Best memory c, uint256 amt)
+        internal
+        pure
+        returns (FlashArb.Step[] memory flat, uint256 loan)
+    {
+        uint256 len;
+        for (uint256 k = 0; k < n; k++) len += chosen[k].steps.length;
+        if (amt != 0) len += c.steps.length;
+        flat = new FlashArb.Step[](len);
+        uint256 m;
+        for (uint256 k = 0; k < n || (k == n && amt != 0); k++) {
+            Best memory cy = k < n ? chosen[k] : c;
+            uint256 a = k < n ? cy.amountIn * scaleBps / 10_000 : amt;
+            loan += a;
+            for (uint256 i = 0; i < cy.steps.length; i++) {
+                FlashArb.Step memory st = cy.steps[i];
+                flat[m++] = FlashArb.Step(st.kind, st.pool, st.tokenIn, st.zeroForOne, st.fee, i == 0 ? a : 0);
+            }
         }
+    }
+
+    /// Golden-section search on [lo, hi] of the combined profit, either of c's amount (scale = false)
+    /// or of the common scale (bps) of the chosen cycles. Returns the best x and its profit.
+    function _golden(address executor, Stack memory g, uint256 lo, uint256 hi) internal returns (uint256, uint256) {
+        uint256 x1 = hi - (hi - lo) * 618 / 1000;
+        uint256 x2 = lo + (hi - lo) * 618 / 1000;
+        uint256 f1 = _evalAt(executor, g, x1);
+        uint256 f2 = _evalAt(executor, g, x2);
+        for (uint256 i = 0; i < STACK_ITERS && gasleft() > STACK_RESERVE / 2; i++) {
+            if (f1 < f2) {
+                lo = x1;
+                x1 = x2;
+                f1 = f2;
+                x2 = lo + (hi - lo) * 618 / 1000;
+                f2 = _evalAt(executor, g, x2);
+            } else {
+                hi = x2;
+                x2 = x1;
+                f2 = f1;
+                x1 = hi - (hi - lo) * 618 / 1000;
+                f1 = _evalAt(executor, g, x1);
+            }
+        }
+        return f1 >= f2 ? (x1, f1) : (x2, f2);
+    }
+
+    /// Profit of the combined route at x (0 if it loses).
+    function _evalAt(address executor, Stack memory g, uint256 x) internal returns (uint256) {
+        (FlashArb.Step[] memory flat, uint256 loan) =
+            g.scale ? _flat(g.chosen, g.n, x, g.c, 0) : _flat(g.chosen, g.n, 10_000, g.c, x);
+        if (loan == 0) return 0;
+        // the cap shrinks to what is left rather than skipping the probe
+        uint256 cap = PROBE_GAS * (g.n + 1);
+        if (gasleft() < cap + BUILD_RESERVE) cap = gasleft() > BUILD_RESERVE + 2_000_000 ? gasleft() - BUILD_RESERVE : 0;
+        if (cap == 0) return 0;
+        uint256 out = _probe(executor, loan, flat, cap);
+        return out > loan ? out - loan : 0;
     }
 
     // ---------------------------------------------------------------------------------------
@@ -271,7 +347,7 @@ contract Strategy is IStrategy {
     }
 
     function _step(Pool memory p, address tokenIn) internal pure returns (FlashArb.Step memory) {
-        return FlashArb.Step({kind: p.kind, pool: p.pool, tokenIn: tokenIn, zeroForOne: tokenIn == p.token0, fee: p.fee});
+        return FlashArb.Step({kind: p.kind, pool: p.pool, tokenIn: tokenIn, zeroForOne: tokenIn == p.token0, fee: p.fee, amount: 0});
     }
 
     // ---------------------------------------------------------------------------------------
@@ -370,9 +446,16 @@ contract Strategy is IStrategy {
 
     /// The route's output for amountIn, from FlashArb.probe (which always reverts); 0 on failure.
     function _probe(address executor, uint256 amountIn, FlashArb.Step[] memory steps) internal returns (uint256) {
+        return _probe(executor, amountIn, steps, PROBE_GAS);
+    }
+
+    function _probe(address executor, uint256 amountIn, FlashArb.Step[] memory steps, uint256 cap)
+        internal
+        returns (uint256)
+    {
         // never start a probe the plan could not survive: the calls still have to be built afterwards
-        if (gasleft() < PROBE_GAS + BUILD_RESERVE) return 0;
-        try FlashArb(payable(executor)).probe{gas: PROBE_GAS}(WETH, amountIn, steps) {
+        if (gasleft() < cap + BUILD_RESERVE) return 0;
+        try FlashArb(payable(executor)).probe{gas: cap}(WETH, amountIn, steps) {
             return 0;
         } catch (bytes memory err) {
             if (err.length != 36 || bytes4(err) != FlashArb.ProbeResult.selector) return 0;

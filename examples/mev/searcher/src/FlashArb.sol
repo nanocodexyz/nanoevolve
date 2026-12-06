@@ -42,6 +42,10 @@ contract FlashArb {
         address tokenIn;
         bool zeroForOne;
         uint24 fee;
+        /// Cycle start: when non-zero, this step starts a new WETH cycle that spends exactly this
+        /// amount of the WETH held (the loan plus what earlier cycles returned). 0 = chain the
+        /// previous step's output (and, on step 0, spend the whole loan).
+        uint256 amount;
     }
 
     address internal constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
@@ -139,14 +143,24 @@ contract FlashArb {
         _transfer(token, owner, profit - bid);
     }
 
-    function _route(uint256 amount, Step[] memory steps) internal returns (uint256) {
+    /// Runs the steps. Several cycles can share one loan: a step with `amount != 0` starts a cycle
+    /// that spends that much of the WETH held; the output of the earlier cycles is kept aside.
+    /// The profit is what is held at the end minus the loan (checked in _settle).
+    function _route(uint256 loan, Step[] memory steps) internal returns (uint256) {
+        uint256 carry = loan; // what flows from step to step
+        uint256 held; // set aside by finished cycles
         for (uint256 i = 0; i < steps.length; i++) {
             Step memory s = steps[i];
-            if (s.kind == 0) amount = _swapV2(s, amount);
-            else if (s.kind == 1) amount = _swapV3(s, amount);
+            if (s.amount != 0) {
+                held += carry;
+                held -= s.amount; // reverts if the cycle spends more than is held
+                carry = s.amount;
+            }
+            if (s.kind == 0) carry = _swapV2(s, carry);
+            else if (s.kind == 1) carry = _swapV3(s, carry);
             else revert UnknownKind(s.kind);
         }
-        return amount;
+        return held + carry;
     }
 
     function _swapV2(Step memory s, uint256 amountIn) internal returns (uint256 amountOut) {
