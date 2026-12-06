@@ -1,5 +1,5 @@
 {
- "description": "MEV backrun eval set built by find_scenarios.py",
+ "description": "MEV eval set: 10 large-swap backruns built by find_scenarios.py, plus one reference multi-venue arbitrage",
  "scenarios": [
   {
    "name": "b26562248-univ3-usdt-5-71f3",
@@ -210,6 +210,15 @@
     "maxPriorityFeePerGas": "0x0"
    },
    "note": "457.5 WETH swap on univ3-wbtc-5 (tx index 0); analytic post-victim gap -10.0 bps after fees between univ3-wbtc-5 and univ3-wbtc-30; baseline profit when built: 0.000000 ETH"
+  },
+  {
+   "name": "b26559892-reference",
+   "block": 26559892,
+   "fork_block": 26559891,
+   "victim": {
+    "hash": "0x1f5225deeddc99fec53d5f51a5b541c48cd06723dcc7fb60094b2d73d408a3d6"
+   },
+   "note": "State right before a large multi-venue arbitrage (35 pools: Uniswap V2/V3/V4, Curve, Balancer, ERC-4626) that a searcher landed through Titan at tx index 34: it netted 104.01 WETH and paid Titan 11.04 ETH. The trigger is the transaction just before it."
   }
  ]
 }

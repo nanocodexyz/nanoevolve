@@ -1,0 +1,34 @@
+[package]
+name = "mevsim"
+description = "In-process EVM (evm2) simulator, backtester and shadow runner for the MEV example"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+evm2 = { version = "1.0.0", features = ["serde", "std", "block"] }
+alloy-chains = { version = "0.2.34", features = ["std"] }
+alloy-consensus = { version = "2.0.4", features = ["std"] }
+alloy-eips = { version = "2.0.4", features = ["std"] }
+alloy-hardforks = "0.4"
+alloy-primitives = { version = "1.5.7", features = ["map", "serde", "std"] }
+alloy-provider = { version = "2.0.4", features = ["reqwest", "reqwest-rustls-tls"] }
+alloy-rpc-client = { version = "2.0.4", features = ["reqwest"] }
+alloy-rpc-types-eth = { version = "2.0.4", features = ["std"] }
+alloy-sol-types = { version = "1.5.7", features = ["std", "json"] }
+alloy-transport = "2.0.4"
+alloy-json-rpc = "2.0.4"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+tower = "0.5"
+
+[profile.release]
+debug = "line-tables-only"

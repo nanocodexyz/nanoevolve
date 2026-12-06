@@ -957,3 +957,27 @@ pub fn bullets(reply: &str) -> String {
     }
     if out.is_empty() { reply.trim().to_owned() } else { out.join("\n") }
 }
+
+/// Checks out the best program at work_dir/best and runs the manifest's on_best command there.
+pub fn run_on_best(cfg: &Config, p: &Program) -> Result<()> {
+    let dir = cfg.work_dir.join("best");
+    if dir.exists() {
+        let _ = crate::util::git(&cfg.repo, &["worktree", "remove", "--force", &dir.to_string_lossy()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+    crate::util::git(&cfg.repo, &["worktree", "add", "--detach", &dir.to_string_lossy(), &p.commit])?;
+    let fill = |a: &String| {
+        a.replace("{dir}", &dir.to_string_lossy())
+            .replace("{id}", &p.id.to_string())
+            .replace("{score}", &format!("{}", p.eval.score))
+            .replace("{commit}", &p.commit)
+            .replace("{work_dir}", &cfg.work_dir.to_string_lossy())
+    };
+    let argv: Vec<String> = cfg.on_best.iter().map(fill).collect();
+    let out =
+        std::process::Command::new(&argv[0]).args(&argv[1..]).current_dir(&cfg.harness).envs(cfg.env.iter().map(|(k, v)| (k.clone(), fill(v)))).output()?;
+    if !out.status.success() {
+        return Err(format!("{:?} exited with {}: {}", argv, out.status, String::from_utf8_lossy(&out.stderr)).into());
+    }
+    Ok(())
+}

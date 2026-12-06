@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
-import {Script, console} from "forge-std/Script.sol";
-import {FlashArb} from "../src/FlashArb.sol";
+import {FlashArb} from "./FlashArb.sol";
+import {Call, Context, IStrategy} from "./IStrategy.sol";
 
 interface IV2Factory {
     function getPair(address a, address b) external view returns (address);
@@ -24,22 +24,15 @@ interface IERC20View {
     function balanceOf(address) external view returns (uint256);
 }
 
-/// @notice The backrun strategy. Runs (without broadcasting) against a local fork whose state is the
-/// block right after the victim transaction, and writes a plan: a list of calls to the deployed
-/// FlashArb executor that the evaluator then sends from the searcher account.
-///
-/// Inputs (environment):
-///   MEV_EXECUTOR   the deployed FlashArb (owned by the searcher)
-///   MEV_SEARCHER   the searcher account that will send the plan's transactions
-///   MEV_GAS_PRICE  the gas price (wei) the plan's transactions will pay
-///   MEV_TOUCHED    comma-separated addresses that emitted logs in the victim transaction
-///   MEV_PLAN_PATH  where to write the plan JSON: {"txs":[{"data":"0x..","gas":0}]}
+/// @notice The backrun strategy. mevsim deploys it next to the executor and calls plan() right
+/// after a trigger transaction, on the state it left. The returned calls are then sent from the
+/// searcher to the executor.
 ///
 /// Baseline (deliberately simple): two-pool cycles WETH -> X -> WETH between pools of the same pair
 /// on Uniswap V2, SushiSwap and Uniswap V3 (all fee tiers), for X in {USDC, USDT, DAI, WBTC}, only
-/// for pairs where a pool was touched by the victim. Sizing is a coarse doubling grid. At most one
-/// transaction (the single best cycle) is sent.
-contract Search is Script {
+/// for pairs where a pool was touched by the trigger. Sizing is a coarse doubling grid. At most one
+/// transaction (the single best cycle) is sent, bidding half its profit to the builder.
+contract Strategy is IStrategy {
     struct Pool {
         uint8 kind; // 0 = V2 pair, 1 = V3 pool
         address pool;
@@ -61,39 +54,35 @@ contract Search is Script {
     /// Gas a two-swap execute() is assumed to use when deciding whether a cycle pays for itself.
     uint256 internal constant GAS_ESTIMATE = 300_000;
 
-    function run() external {
-        address executor = vm.envAddress("MEV_EXECUTOR");
-        string memory planPath = vm.envString("MEV_PLAN_PATH");
-        uint256 gasPrice = vm.envUint("MEV_GAS_PRICE");
-        address[] memory touched = vm.envOr("MEV_TOUCHED", ",", new address[](0));
+    /// Share of the profit bid to the block builder (basis points). Builders such as Titan include
+    /// the bundle that pays them most; a backrun that bids less than a competitor does not land.
+    uint256 internal constant BID_BPS = 5_000;
 
+    struct Best {
+        uint256 profit;
+        uint256 amountIn;
+        FlashArb.Step[] steps;
+    }
+
+    function plan(Context calldata ctx) external returns (Call[] memory calls) {
         uint256 maxLoan = IERC20View(WETH).balanceOf(BALANCER_VAULT);
         address[4] memory quotes = [USDC, USDT, DAI, WBTC];
 
         Best memory best;
         for (uint256 q = 0; q < quotes.length; q++) {
             Pool[] memory pools = _pools(WETH, quotes[q]);
-            if (!_anyTouched(pools, touched)) continue;
-            _scanPair(executor, pools, quotes[q], maxLoan, best);
+            if (!_anyTouched(pools, ctx.touched)) continue;
+            _scanPair(ctx.executor, pools, quotes[q], maxLoan, best);
         }
 
-        uint256 gasCost = GAS_ESTIMATE * gasPrice;
-        string memory plan = '{"txs":[]}';
-        if (best.profit > gasCost) {
-            bytes memory data = abi.encodeCall(FlashArb.execute, (WETH, best.amountIn, gasCost, best.steps));
-            plan = string.concat('{"txs":[{"data":"', vm.toString(data), '"}]}');
-            console.log("plan: profit (wei) %s, amountIn (wei) %s", best.profit, best.amountIn);
-            console.log("  buy on %s, sell on %s", best.steps[0].pool, best.steps[1].pool);
-        } else {
-            console.log("plan: nothing profitable (best %s wei vs gas %s wei)", best.profit, gasCost);
-        }
-        vm.writeFile(planPath, plan);
-    }
-
-    struct Best {
-        uint256 profit;
-        uint256 amountIn;
-        FlashArb.Step[] steps;
+        uint256 gasCost = GAS_ESTIMATE * ctx.gasPrice;
+        if (best.profit <= gasCost) return new Call[](0);
+        calls = new Call[](1);
+        calls[0] = Call({
+            data: abi.encodeCall(FlashArb.executeAndBid, (WETH, best.amountIn, gasCost, BID_BPS, best.steps)),
+            gas: 0
+        });
+        emit Note("one two-pool cycle");
     }
 
     /// Every ordered pair of pools (buy X on one, sell it on the other).
@@ -131,7 +120,7 @@ contract Search is Script {
 
     /// The route's output for amountIn, from FlashArb.probe (which always reverts); 0 on failure.
     function _probe(address executor, uint256 amountIn, FlashArb.Step[] memory steps) internal returns (uint256) {
-        try FlashArb(executor).probe(WETH, amountIn, steps) {
+        try FlashArb(payable(executor)).probe(WETH, amountIn, steps) {
             return 0;
         } catch (bytes memory err) {
             if (err.length != 36 || bytes4(err) != FlashArb.ProbeResult.selector) return 0;
@@ -170,7 +159,7 @@ contract Search is Script {
         return FlashArb.Step({kind: p.kind, pool: p.pool, tokenIn: tokenIn, zeroForOne: tokenIn == p.token0, fee: p.fee});
     }
 
-    function _anyTouched(Pool[] memory pools, address[] memory touched) internal pure returns (bool) {
+    function _anyTouched(Pool[] memory pools, address[] calldata touched) internal pure returns (bool) {
         for (uint256 i = 0; i < pools.length; i++) {
             for (uint256 j = 0; j < touched.length; j++) {
                 if (pools[i].pool == touched[j]) return true;

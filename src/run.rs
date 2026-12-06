@@ -148,6 +148,7 @@ pub fn run(cfg: Arc<Config>) -> Result<String> {
             eprintln!("nanoevolve: integrity violation while scoring #{pid}; finishing jobs in flight, then stopping");
             stop.get_or_insert(format!("stopping the run: integrity violation while scoring #{pid}: {}", p.eval.feedback));
         }
+        let best_before = db.best().id;
         db.push(p)?;
         // Confirmation may have re-measured the champion on disk: reload so selection sees it.
         let migrated = std::mem::take(&mut db.migrated);
@@ -160,6 +161,13 @@ pub fn run(cfg: Arc<Config>) -> Result<String> {
             eprintln!("nanoevolve: preference update failed: {e}");
         }
         free.push(slot);
+        let best = db.best().clone();
+        if best.id != best_before && best.id != 0 && !cfg.on_best.is_empty() {
+            match engine::run_on_best(&cfg, &best) {
+                Ok(()) => eprintln!("nanoevolve: on_best ran for #{} ({:.4})", best.id, best.eval.score),
+                Err(e) => eprintln!("nanoevolve: on_best failed for #{}: {e}", best.id),
+            }
+        }
         if cfg.migrate_every > 0 && (db.programs.len() - 1).is_multiple_of(cfg.migrate_every) {
             db.migrate(cfg.islands);
         }

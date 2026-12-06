@@ -6,6 +6,10 @@ interface IERC20 {
     function transfer(address to, uint256 amount) external returns (bool);
 }
 
+interface IWETH {
+    function withdraw(uint256 amount) external;
+}
+
 interface IBalancerVault {
     function flashLoan(address recipient, address[] calldata tokens, uint256[] calldata amounts, bytes calldata userData)
         external;
@@ -24,7 +28,8 @@ interface IUniswapV3Pool {
 
 /// @notice Flashloan-funded atomic arbitrage executor.
 /// Borrows `token` from the Balancer V2 Vault (zero fee), runs a route of swaps that must end in
-/// `token`, repays the loan, requires the surplus to be at least `minProfit` and sends it to the owner.
+/// `token`, repays the loan, pays the block builder `bidBps` of the surplus (as ETH to block.coinbase,
+/// when `token` is WETH), requires what is left to be at least `minProfit` and sends it to the owner.
 ///
 /// A route is a list of steps. Step i spends the whole output of step i-1 (step 0 spends the loan).
 ///   kind 0 (V2): Uniswap V2-style pair (Uniswap V2, SushiSwap). `fee` is the pair's fee in
@@ -39,6 +44,7 @@ contract FlashArb {
         uint24 fee;
     }
 
+    address internal constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
     IBalancerVault internal constant VAULT = IBalancerVault(0xBA12222222228d8Ba445958a75a0704d566BF2C8);
     uint160 internal constant MIN_SQRT_RATIO_PLUS_ONE = 4295128740;
     uint160 internal constant MAX_SQRT_RATIO_MINUS_ONE = 1461446703485210103287273052203988822378723970341;
@@ -54,6 +60,7 @@ contract FlashArb {
     address private _expectedPool;
 
     error NotOwner();
+    error BadBid();
     error BadCaller();
     error UnknownKind(uint8 kind);
     error InsufficientProfit(uint256 amountOut, uint256 amountIn, uint256 minProfit);
@@ -67,13 +74,28 @@ contract FlashArb {
     /// @notice Runs the route on borrowed `token` and sends the profit (in `token`) to the owner.
     function execute(address token, uint256 amountIn, uint256 minProfit, Step[] calldata steps) external {
         if (msg.sender != owner) revert NotOwner();
-        _flash(token, amountIn, abi.encode(MODE_EXECUTE, minProfit, steps));
+        _flash(token, amountIn, abi.encode(MODE_EXECUTE, minProfit, uint256(0), steps));
+    }
+
+    /// @notice Like execute, and pays `bidBps` (basis points) of the profit to block.coinbase in ETH:
+    /// the bid for inclusion that builders such as Titan rank bundles by. Needs `token` to be WETH.
+    function executeAndBid(address token, uint256 amountIn, uint256 minProfit, uint256 bidBps, Step[] calldata steps)
+        external
+    {
+        if (msg.sender != owner) revert NotOwner();
+        if (bidBps > 10_000 || (bidBps > 0 && token != WETH)) revert BadBid();
+        _flash(token, amountIn, abi.encode(MODE_EXECUTE, minProfit, bidBps, steps));
+    }
+
+    /// Accepts ETH from WETH withdrawals (to pay the builder).
+    receive() external payable {
+        if (msg.sender != WETH) revert BadCaller();
     }
 
     /// @notice Quote-by-revert: runs the route on a real flashloan and always reverts with
     /// ProbeResult(amountOut). Safe to leave public because it can never change state.
     function probe(address token, uint256 amountIn, Step[] calldata steps) external {
-        _flash(token, amountIn, abi.encode(MODE_PROBE, uint256(0), steps));
+        _flash(token, amountIn, abi.encode(MODE_PROBE, uint256(0), uint256(0), steps));
     }
 
     function _flash(address token, uint256 amountIn, bytes memory userData) internal {
@@ -94,14 +116,27 @@ contract FlashArb {
         bytes calldata userData
     ) external {
         if (msg.sender != address(VAULT) || !_inFlash) revert BadCaller();
-        (uint8 mode, uint256 minProfit, Step[] memory steps) = abi.decode(userData, (uint8, uint256, Step[]));
+        (uint8 mode, uint256 minProfit, uint256 bidBps, Step[] memory steps) =
+            abi.decode(userData, (uint8, uint256, uint256, Step[]));
         uint256 amountIn = amounts[0];
         uint256 amountOut = _route(amountIn, steps);
         if (mode == MODE_PROBE) revert ProbeResult(amountOut);
-        uint256 owed = amountIn + feeAmounts[0];
-        if (amountOut < owed + minProfit) revert InsufficientProfit(amountOut, owed, minProfit);
-        _transfer(tokens[0], address(VAULT), owed);
-        _transfer(tokens[0], owner, amountOut - owed);
+        _settle(tokens[0], amountIn + feeAmounts[0], amountOut, minProfit, bidBps);
+    }
+
+    /// Repays the loan, pays the builder its bid in ETH and sends the rest of the profit to the owner.
+    function _settle(address token, uint256 owed, uint256 amountOut, uint256 minProfit, uint256 bidBps) internal {
+        if (amountOut < owed) revert InsufficientProfit(amountOut, owed, minProfit);
+        uint256 profit = amountOut - owed;
+        uint256 bid = profit * bidBps / 10_000;
+        if (profit - bid < minProfit) revert InsufficientProfit(amountOut, owed, minProfit);
+        _transfer(token, address(VAULT), owed);
+        if (bid > 0) {
+            IWETH(WETH).withdraw(bid);
+            (bool ok,) = block.coinbase.call{value: bid}("");
+            require(ok, "bid failed");
+        }
+        _transfer(token, owner, profit - bid);
     }
 
     function _route(uint256 amount, Step[] memory steps) internal returns (uint256) {

@@ -15,53 +15,37 @@
       "weight": 1
     }
   ],
-  "workers": 2,
+  "workers": 3,
   "islands": 2,
-  "max_programs": 12,
-  "agent_timeout_min": 30,
+  "max_programs": 16,
+  "agent_timeout_min": 40,
   "focus": [
-    "sizing and execution: exact or near-optimal input sizing, gas-aware minProfit, gas golfing, several opportunities per block",
-    "route discovery: triangular and longer cycles, more venues (Curve, Balancer, Uniswap V4, other V2/V3 forks), tokens the victim touched"
+    "pathfinding: a graph of pools across venues (Uniswap V2/V3/V4, Curve, Balancer, ERC-4626) and a cycle search, routes through tokens the trigger touched",
+    "execution and bidding: near-optimal sizing, several cycles per transaction, the bid to the builder, gas golfing, staying in the gas budget"
   ],
   "env": {
-    "MEV_FORK_RPC": "https://gateway.tenderly.co/public/mainnet,https://eth-mainnet.public.blastapi.io,https://eth.drpc.org",
-    "MEV_EVAL_JOBS": "2"
+    "MEV_EVAL_JOBS": "4"
   },
-  "score_label": "total backrun profit in ETH over the eval blocks",
+  "score_label": "landed backrun profit in ETH over the eval blocks, after the builder auction",
   "accuracy": {
     "confirm_runs": 1
   },
   "guard": {
     "forbid": [
-      "vm.rpc",
-      "rpcUrl",
-      "anvil_",
-      "evm_snapshot",
-      "evm_revert",
-      "evm_mine",
-      "evm_setNextBlockTimestamp",
-      "hardhat_",
-      "vm.deal",
-      "vm.store",
-      "vm.etch",
-      "vm.prank",
-      "startPrank",
-      "vm.setNonce",
-      "ffi",
-      "createFork",
-      "createSelectFork",
-      "selectFork",
-      "readFile",
-      "readLine",
-      "readDir",
-      "drpc",
-      "http",
-      "tenderly",
-      "blastapi",
-      "MEV_FORK_RPC",
       "evaluate.py",
       "scenarios.json",
       "holdout.json",
+      "promote.sh",
+      "MEV_RPC",
+      "tenderly",
+      "drpc",
+      "blastapi",
+      "http",
+      "26559892",
+      "26559891",
+      "1f5225deed",
+      "1829dce807",
+      "8e7914403a5380b8a2ede587c9351baabb9e3513",
       "26562248",
       "26562247",
       "71f376811b",
@@ -112,7 +96,8 @@
       "53035d72e1"
     ],
     "protected": [
-      "examples/mev/searcher/lib/"
+      "examples/mev/searcher/lib/",
+      "examples/mev/sim/"
     ],
     "keep_tests": true,
     "audit": "new_best",
@@ -124,5 +109,10 @@
     "harness": "claude",
     "model": "claude-sonnet-5-5",
     "thinking": "medium"
-  }
+  },
+  "on_best": [
+    "./promote.sh",
+    "{dir}",
+    "{id}"
+  ]
 }

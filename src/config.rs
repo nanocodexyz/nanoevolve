@@ -115,6 +115,11 @@ pub struct Manifest {
     pub focus: Vec<String>,
     #[serde(default = "d_seed")]
     pub rng_seed: u64,
+    /// Run whenever a program becomes the best (after confirmation and review), from the harness copy,
+    /// on a checkout of its commit at work_dir/best: for promoting it, such as hot-loading it into a
+    /// running service. Placeholders: {dir} (the checkout), {id}, {score}, {commit}, {work_dir}.
+    #[serde(default)]
+    pub on_best: Vec<String>,
     /// Environment for the agent, the helper, setup and the evaluator. Values may use {scratch}, {slot} and {work_dir}.
     #[serde(default)]
     pub env: BTreeMap<String, String>,

@@ -3,3 +3,4 @@ searcher/cache/
 searcher/broadcast/
 searcher/plans/
 target/__pycache__/
+sim/target/

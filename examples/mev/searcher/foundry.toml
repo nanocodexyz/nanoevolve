@@ -1,16 +1,12 @@
 [profile.default]
 src = "src"
-script = "script"
 test = "test"
 libs = ["lib"]
 solc_version = "0.8.30"
-evm_version = "cancun"
+evm_version = "prague"
 optimizer = true
 optimizer_runs = 1000000
 via_ir = false
-# The strategy script writes its plan inside the project directory (the evaluator points
-# MEV_PLAN_PATH at ./plans/). No other file access is needed.
-fs_permissions = [{ access = "read-write", path = "./plans" }]
 no_storage_caching = true
 
 remappings = ["forge-std/=lib/forge-std/src/"]
