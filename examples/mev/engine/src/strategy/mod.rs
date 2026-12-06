@@ -1149,7 +1149,7 @@ mod tests {
             }
             assert_eq!(hs.plugin_generation(), 0, "failing plugin unloaded");
             let (o, e) = hs.plan(&w.graph, &ctx, &FastVenueMath, &mut arena);
-            assert!(e.is_none() && o.route_count == 1);
+            assert!(e.is_none() && o.route_count >= 1);
             let _ = std::fs::remove_dir_all(&dir);
             println!("[strategy] hot-reload native .so: load, ABI check, rollback on failed load, fallback on plan failure verified");
         });

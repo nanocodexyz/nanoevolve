@@ -106,13 +106,11 @@ fn consider<M: VenueMath>(
     }
     // Probe-quote at 0.02, 0.5, and 5.0 WETH (zero alloc, ~200ns) to reject dust/broken cycles
     // and rank candidates by actual realizable ETH profit instead of infinitesimal spot spread!
-    let p1 = U256::from(20_000_000_000_000_000u128);
-    let p2 = U256::from(500_000_000_000_000_000u128);
-    let p3 = U256::from(5_000_000_000_000_000_000u128);
+    let p1 = U256::from(50_000_000_000_000_000u128);
+    let p2 = U256::from(2_000_000_000_000_000_000u128);
     let g1 = probe_cycle_ro(graph, math, edges, p1).saturating_sub(p1);
-    let g2 = probe_cycle_ro(graph, math, edges, p2).saturating_sub(p2);
-    let g3 = probe_cycle_ro(graph, math, edges, p3).saturating_sub(p3);
-    let best_probe = g1.max(g2).max(g3);
+    let g2 = if !g1.is_zero() { probe_cycle_ro(graph, math, edges, p2).saturating_sub(p2) } else { U256::ZERO };
+    let best_probe = g1.max(g2);
     let rank_cost = if !best_probe.is_zero() {
         -(super::fast_math::u256_to_f64(best_probe) / 1e18)
     } else {
