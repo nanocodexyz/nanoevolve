@@ -7,8 +7,7 @@
     "examples/mev/engine/src/venues/mod.rs"
   ],
   "evaluator": [
-    "python3",
-    "examples/mev/target_v2/evaluate.py"
+    "./evaluate.py"
   ],
   "task": "task.md",
   "models": [
