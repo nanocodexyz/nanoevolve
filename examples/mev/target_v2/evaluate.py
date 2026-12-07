@@ -27,6 +27,12 @@ def main():
     t = subprocess.run(["cargo", "test", "--release", "--lib", "strategy", "--quiet"], cwd=engine, env=ENV, capture_output=True, text=True, timeout=300)
     if t.returncode != 0:
         report(out_path, ok=False, stage="test", score=0, feedback="strategy tests failed:\n" + (t.stdout + t.stderr)[-2500:])
+    td = subprocess.run(["cargo", "test", "--release", "--lib", "dst::pipeline_dst::tests::smoke_calm", "--quiet"], cwd=engine, env=ENV, capture_output=True, text=True, timeout=300)
+    if td.returncode != 0:
+        report(out_path, ok=False, stage="dst", score=0, feedback="pipeline DST failed:\n" + (td.stdout + td.stderr)[-2500:])
+    ta = subprocess.run(["cargo", "test", "--release", "--test", "pipeline_alloc", "--quiet"], cwd=engine, env=ENV, capture_output=True, text=True, timeout=300)
+    if ta.returncode != 0:
+        report(out_path, ok=False, stage="alloc", score=0, feedback="pipeline_alloc failed:\n" + (ta.stdout + ta.stderr)[-2500:])
     b = subprocess.run(["cargo", "build", "--release", "--bin", "mevbot", "--quiet"], cwd=engine, env=ENV, capture_output=True, text=True, timeout=300)
     if b.returncode != 0:
         report(out_path, ok=False, stage="build", score=0, feedback="cargo build failed:\n" + (b.stdout + b.stderr)[-2500:])
