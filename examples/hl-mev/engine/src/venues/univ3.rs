@@ -3,6 +3,7 @@
 use crate::types::UniV3State;
 use alloy_primitives::U256;
 
+#[allow(dead_code)]
 const Q96: u128 = 1u128 << 96;
 const P96_F64: f64 = 79_228_162_514_264_337_593_543_950_336.0;
 const PPM: u64 = 1_000_000;

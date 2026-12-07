@@ -52,6 +52,40 @@ fn cycle_dedup_key(edges: &[u16; MAX_HOPS], hop_count: usize) -> u64 {
     h.finish()
 }
 
+/// Apply a route's trades to the sparse pool overlay so subsequent cycles see
+/// post-trade residual liquidity. Zero heap allocations. Available for stacking passes.
+#[allow(dead_code)]
+#[inline]
+fn apply_route_to_overlay(
+    graph: &PoolGraph,
+    overlay: &mut [Option<PoolEntry>; MAX_POOLS],
+    edges: &[u16; MAX_HOPS],
+    hop_count: usize,
+    amount_in: U256,
+) {
+    let mut cur_amt = amount_in;
+    for hop in 0..hop_count {
+        let eid = edges[hop] as usize;
+        if eid >= graph.edge_count { break; }
+        let edge = graph.edges[eid];
+        let pid = edge.pool_id.0 as usize;
+        if pid >= MAX_POOLS { break; }
+
+        let mut pool_entry: PoolEntry = if let Some(ref oe) = overlay[pid] {
+            *oe
+        } else {
+            *graph.pool(edge.pool_id)
+        };
+
+        let out = crate::venues::quote_pool(&pool_entry.data, edge.zero_for_one, cur_amt);
+        if out.is_zero() { break; }
+
+        crate::venues::apply_swap_pool(&mut pool_entry.data, edge.zero_for_one, cur_amt, out);
+        overlay[pid] = Some(pool_entry);
+        cur_amt = out;
+    }
+}
+
 /// Plan arbitrage opportunities. Zero heap allocations.
 pub fn plan(
     graph: &PoolGraph,
@@ -223,7 +257,7 @@ fn scan_direct_cycles(
 fn spfa_scan(
     graph: &PoolGraph,
     arena: &mut SearchArena,
-    params: &StrategyParams,
+    _params: &StrategyParams,
     whype: TokenId,
 ) {
     let n = graph.token_count;
