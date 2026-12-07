@@ -617,6 +617,11 @@ mod fork {
     const BAL_BAL_WETH: B256 = alloy_primitives::b256!("0x5c6ee304399dbdb9c8ef030ab642b10820db8f56000200000000000000000014");
 
     fn fork_sim() -> Option<Sim> {
+        fork_sim_with(&[])
+    }
+
+    /// The fork simulator with storage slots overridden before the first transaction (address, slot, value).
+    fn fork_sim_with(overrides: &[(Address, U256, U256)]) -> Option<Sim> {
         let Ok(url) = std::env::var("MEV_FORK_RPC") else {
             eprintln!("MEV_FORK_RPC is not set: skipping the fork test");
             return None;
@@ -624,11 +629,15 @@ mod fork {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("runtime");
         let provider = RootProvider::<Ethereum>::new(RpcClient::builder().http(url.parse().expect("url")));
         let head = rt.block_on(provider.get_block_number()).expect("head");
-        let (env, _) = rt.block_on(fork_env(&provider, BlockId::number(head - 3))).expect("fork env");
+        let (env, _) = rt.block_on(fork_env(&provider, BlockId::number(std::env::var("MEV_FORK_BLOCK").ok().and_then(|b| b.parse().ok()).unwrap_or(head - 3)))).expect("fork env");
         let meta = BlockchainDbMeta::new(1, env.block_number).with_block_hash(env.block_hash).with_url(&url);
         let backend = SharedBackend::spawn_backend_thread(provider, BlockchainDb::new(meta, None), Some(BlockId::hash(env.block_hash)));
         let mut db = CacheDB::new(DbRef::new(backend));
         db.insert_account_info(&DEPLOYER, AccountInfo::default().with_balance(e18(1_000)));
+        db.insert_account_info(&STRANGER, AccountInfo::default().with_balance(e18(1_000)));
+        for (at, slot, value) in overrides {
+            db.insert_account_storage(at, slot, value);
+        }
         let mut block = env.block;
         block.beneficiary = COINBASE;
         let evm = Evm::new(env.spec_id, block, ethereum_tx_registry(env.spec_id), db, Precompiles::base(env.spec_id));
@@ -655,6 +664,13 @@ mod fork {
     /// Runs the route with an unreachable minProfit: reaching InsufficientProfit means every leg executed on the
     /// real contracts and settlement was evaluated. Returns the route's output for one WETH of input.
     fn settles(sim: &mut Sim, what: &str, source: FlashSource, steps: &[SwapStep]) -> U256 {
+        let out = final_amount(sim, what, source, steps);
+        assert!(out > e18(97) / U256::from(100) && out < e18(103) / U256::from(100), "{what}: implausible output {out}");
+        out
+    }
+
+    /// Like [`settles`] without the plausibility band: the exact WETH the route ends with for one WETH in.
+    fn final_amount(sim: &mut Sim, what: &str, source: FlashSource, steps: &[SwapStep]) -> U256 {
         let mut rt = route(source, e18(1), 0, steps);
         rt.min_profit = e18(1_000);
         let r = sim.run(&rt);
@@ -663,7 +679,6 @@ mod fork {
         let err = InsufficientProfit::abi_decode(&r.output).expect("decode");
         println!("{what}: out for 1 WETH = {} wei, gas {}", err.finalAmount, r.total_gas_spent);
         assert_eq!(err.owed, e18(1));
-        assert!(err.finalAmount > e18(97) / U256::from(100) && err.finalAmount < e18(103) / U256::from(100), "{what}: implausible output {}", err.finalAmount);
         err.finalAmount
     }
 
@@ -760,5 +775,209 @@ mod fork {
         t.curve_j = 0;
         let steps = [t, v3(V3_USDT_WETH_500, USDT, WETH)];
         settles(&mut sim, "tricrypto2->V3 (USDT no-return transfer)", FlashSource::MorphoBlue, &steps);
+    }
+
+    // ---- Maker LitePSM and Ring V2 ----
+
+    const QUOTER_V2: Address = address!("0x61fFE014bA17989E743c5F6cB21bF9697530B21e");
+    const WBTC: Address = address!("0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599");
+    const V3_WBTC_WETH_500: Address = address!("0x4585FE77225b41b697C938B018E2Ac67Ac5a20c0");
+    /// Ring V2 WBTC/WETH pair: token0 is fwWBTC (8 decimals), token1 is fwWETH.
+    const RING_WBTC_WETH: Address = address!("0x00B06862dE00a7e67a2d6d3FbEEa592A32460de0");
+    /// LitePSM storage layout: slot 3 is `tin`, slot 4 is `tout`.
+    const PSM_TIN_SLOT: u64 = 3;
+    const PSM_TOUT_SLOT: u64 = 4;
+
+    mod quoter {
+        alloy_sol_types::sol! {
+            struct QuoteParams { address tokenIn; address tokenOut; uint256 amountIn; uint24 fee; uint160 sqrtPriceLimitX96; }
+            function quoteExactInputSingle(QuoteParams params) returns (uint256 amountOut, uint160 sqrtPriceX96After, uint32 ticksCrossed, uint256 gasEstimate);
+        }
+    }
+
+    mod psm_abi {
+        alloy_sol_types::sol! {
+            function tin() returns (uint256);
+            function tout() returns (uint256);
+            function to18ConversionFactor() returns (uint256);
+            function getReserves() returns (uint112 r0, uint112 r1, uint32 ts);
+        }
+    }
+
+    /// What a V3 swap returns, from the mainnet QuoterV2 (an eth_call on the fork).
+    fn quote_v3(sim: &mut Sim, token_in: Address, token_out: Address, fee: u32, amount_in: U256) -> U256 {
+        use alloy_primitives::aliases::{U24, U160};
+        let params = quoter::QuoteParams { tokenIn: token_in, tokenOut: token_out, amountIn: amount_in, fee: U24::from(fee), sqrtPriceLimitX96: U160::ZERO };
+        let out = sim.view(QUOTER_V2, quoter::quoteExactInputSingleCall { params }.abi_encode());
+        U256::from_be_slice(&out[..32])
+    }
+
+    fn word(out: &Bytes, i: usize) -> U256 {
+        U256::from_be_slice(&out[32 * i..32 * (i + 1)])
+    }
+
+    fn psm_state(sim: &mut Sim) -> crate::types::LitePsmState {
+        use crate::limits::addrs::LITE_PSM_USDC_A;
+        let u128_of = |v: U256| u128::try_from(v).expect("fits u128");
+        // HALTED is type(uint256).max: the engine saturates it to u128::MAX.
+        let u128_sat = |v: U256| u128::try_from(v).unwrap_or(u128::MAX);
+        let tin = u128_sat(word(&sim.view(LITE_PSM_USDC_A, psm_abi::tinCall {}.abi_encode()), 0));
+        let tout = u128_sat(word(&sim.view(LITE_PSM_USDC_A, psm_abi::toutCall {}.abi_encode()), 0));
+        let to18 = word(&sim.view(LITE_PSM_USDC_A, psm_abi::to18ConversionFactorCall {}.abi_encode()), 0);
+        let pocket = PSM_POCKET;
+        let gem_balance = u128_of(sim.bal(USDC, pocket));
+        let dai_balance = u128_of(sim.bal(DAI, LITE_PSM_USDC_A));
+        crate::types::LitePsmState { tin, tout, gem_balance, dai_balance, to18: u64::try_from(to18).expect("to18"), pocket }
+    }
+
+    const PSM_POCKET: Address = address!("0x37305B1cD40574E4C5Ce33f8e8306Be057fD7341");
+
+    /// WETH -> USDC -> (sellGem) DAI -> WETH and WETH -> DAI -> (buyGem) USDC -> WETH against the real
+    /// LitePSM: the executor's output equals the engine's psm::quote chain exactly, for the given fees.
+    fn psm_round(tin: u64, tout: u64) {
+        use crate::limits::addrs::LITE_PSM_USDC_A as PSM;
+        let overrides = [(PSM, U256::from(PSM_TIN_SLOT), U256::from(tin)), (PSM, U256::from(PSM_TOUT_SLOT), U256::from(tout))];
+        let Some(mut sim) = fork_sim_with(&overrides) else { return };
+        let st = psm_state(&mut sim);
+        assert_eq!((st.tin, st.tout), (u128::from(tin), u128::from(tout)), "storage override took effect");
+        assert!(st.dai_balance > 1_000_000_000_000_000_000_000_000 && st.gem_balance > 1_000_000_000_000_000, "PSM is funded: {st:?}");
+
+        // sellGem (USDC -> DAI).
+        let usdc = quote_v3(&mut sim, WETH, USDC, 500, e18(1));
+        let dai = crate::venues::psm::quote(&st, true, usdc);
+        assert!(!dai.is_zero());
+        let expected = quote_v3(&mut sim, DAI, WETH, 3000, dai);
+        let mut sell = step(VenueKind::LitePsm, PSM, USDC, DAI);
+        sell.zero_for_one = true;
+        let got = final_amount(&mut sim, "V3->LitePSM sellGem->V3", FlashSource::MorphoBlue, &[v3(V3_USDC_WETH_500, WETH, USDC), sell, v3(V3_DAI_WETH_3000, DAI, WETH)]);
+        assert_eq!(got, expected, "sellGem (tin {tin}) must match psm::quote exactly");
+
+        // buyGem (DAI -> USDC).
+        let dai = quote_v3(&mut sim, WETH, DAI, 3000, e18(1));
+        let usdc = crate::venues::psm::quote(&st, false, dai);
+        assert!(!usdc.is_zero());
+        let expected = quote_v3(&mut sim, USDC, WETH, 500, usdc);
+        let mut buy = step(VenueKind::LitePsm, PSM, DAI, USDC);
+        buy.zero_for_one = false;
+        let got = final_amount(&mut sim, "V3->LitePSM buyGem->V3", FlashSource::MorphoBlue, &[v3(V3_DAI_WETH_3000, WETH, DAI), buy, v3(V3_USDC_WETH_500, USDC, WETH)]);
+        assert_eq!(got, expected, "buyGem (tout {tout}) must match psm::quote exactly");
+    }
+
+    #[test]
+    #[ignore = "needs an archive node (MEV_FORK_RPC)"]
+    fn real_litepsm_zero_fee_matches_quote() {
+        psm_round(0, 0);
+    }
+
+    #[test]
+    #[ignore = "needs an archive node (MEV_FORK_RPC)"]
+    fn real_litepsm_with_fees_matches_quote_rounding() {
+        // 0.1% in, 0.25% out, then odd values that exercise the floor rounding of fee and gem amount.
+        psm_round(1_000_000_000_000_000, 2_500_000_000_000_000);
+        psm_round(123_456_789_012_345, 7_654_321_098_765_432);
+    }
+
+    #[test]
+    #[ignore = "needs an archive node (MEV_FORK_RPC)"]
+    fn real_litepsm_halted_direction_reverts() {
+        use crate::limits::addrs::LITE_PSM_USDC_A as PSM;
+        // HALTED is type(uint256).max: sellGem (tin) reverts, and the engine quotes the direction as dead.
+        let overrides = [(PSM, U256::from(PSM_TIN_SLOT), U256::MAX)];
+        let Some(mut sim) = fork_sim_with(&overrides) else { return };
+        let st = psm_state(&mut sim);
+        assert!(!st.can_sell_gem() && st.can_buy_gem());
+        let mut sell = step(VenueKind::LitePsm, PSM, USDC, DAI);
+        sell.zero_for_one = true;
+        let mut rt = route(FlashSource::MorphoBlue, e18(1), 0, &[v3(V3_USDC_WETH_500, WETH, USDC), sell, v3(V3_DAI_WETH_3000, DAI, WETH)]);
+        rt.min_profit = e18(1_000);
+        let r = sim.run(&rt);
+        assert!(!r.status);
+        assert_ne!(selector(&r), InsufficientProfit::SELECTOR, "the halted PSM must revert the leg, not settle");
+    }
+
+    fn ring_state(sim: &mut Sim) -> crate::types::UniV2State {
+        let out = sim.view(RING_WBTC_WETH, psm_abi::getReservesCall {}.abi_encode());
+        crate::types::UniV2State {
+            reserve0: u128::try_from(word(&out, 0)).expect("r0"),
+            reserve1: u128::try_from(word(&out, 1)).expect("r1"),
+            fee_ppm: 3000,
+        }
+    }
+
+    /// Ring pair over fwUSDT/fwWETH: the fwUSDT the pair holds is mostly unbacked, so the swap can only pay out
+    /// what the fwUSDT contract holds in USDT. The engine's backing cap matches the chain at the exact boundary.
+    #[test]
+    #[ignore = "needs an archive node (MEV_FORK_RPC)"]
+    fn real_ring_v2_output_is_capped_by_fw_token_backing() {
+        use alloy_primitives::keccak256;
+        let pair = address!("0x147d15e009a63ebed5196ea029679329204f98fd");
+        let fw_usdt = address!("0xef87f4608e601E8564800265AeE1c1FfaDF73283");
+        // USDT keeps balances in the mapping at slot 2.
+        let slot = keccak256([[0u8; 12].as_slice(), fw_usdt.as_slice(), U256::from(2).to_be_bytes::<32>().as_slice()].concat());
+        let read = |overrides: &[(Address, U256, U256)]| {
+            let mut sim = fork_sim_with(overrides)?;
+            let out = sim.view(pair, psm_abi::getReservesCall {}.abi_encode());
+            let v2 = crate::types::UniV2State { reserve0: u128::try_from(word(&out, 0)).expect("r0"), reserve1: u128::try_from(word(&out, 1)).expect("r1"), fee_ppm: 3000 };
+            Some((sim, v2))
+        };
+        let Some((_, v2)) = read(&[]) else { return };
+        // fwWETH is token0 of this pair (0xa250 < 0xef87), so WETH -> USDT is zeroForOne.
+        let want = crate::venues::univ2::quote(&v2, true, e18(1));
+        assert!(!want.is_zero());
+        let ring = |from: Address, to: Address| SwapStep { fee: 3000, zero_for_one: from == WETH, ..step(VenueKind::RingV2, pair, from, to) };
+        let steps = [ring(WETH, USDT), ring(USDT, WETH)];
+
+        // Backing == the output: executes and matches the V2 round trip; one wei less: the unwrap reverts.
+        let mut ok_sim = read(&[(USDT, U256::from_be_bytes(slot.0), want)]).expect("fork").0;
+        let got = final_amount(&mut ok_sim, "Ring with exactly enough backing", FlashSource::MorphoBlue, &steps);
+        let mut moved = v2;
+        crate::venues::univ2::apply(&mut moved, true, e18(1), want);
+        assert_eq!(got, crate::venues::univ2::quote(&moved, false, want));
+
+        let mut short_sim = read(&[(USDT, U256::from_be_bytes(slot.0), want - U256::from(1))]).expect("fork").0;
+        let mut rt = route(FlashSource::MorphoBlue, e18(1), 0, &steps);
+        rt.min_profit = e18(1_000);
+        let r = short_sim.run(&rt);
+        assert!(!r.status);
+        assert_ne!(selector(&r), InsufficientProfit::SELECTOR, "an unwrap above the backing must revert");
+
+        // The engine's quote agrees on both sides of the boundary.
+        let state = |b: U256| crate::types::RingV2State { v2, backing0: u128::MAX, backing1: b.to::<u128>(), ..Default::default() };
+        assert_eq!(crate::venues::ring::quote(&state(want), true, e18(1)), want);
+        assert!(crate::venues::ring::quote(&state(want - U256::from(1)), true, e18(1)).is_zero());
+    }
+
+    /// Ring V2 pair (Uniswap V2 over Few Wrapped Tokens, entry tokens are the underlyings): WETH -> WBTC through
+    /// Ring then back through Uniswap V3, and the reverse. Exact against the engine's V2 math and the V3 quoter.
+    #[test]
+    #[ignore = "needs an archive node (MEV_FORK_RPC)"]
+    fn real_ring_v2_wrap_swap_unwrap_matches_quote() {
+        let Some(mut sim) = fork_sim() else { return };
+        let st = ring_state(&mut sim);
+        assert!(st.reserve0 > 100_000_000 && st.reserve1 > 1_000_000_000_000_000_000, "pair is funded: {st:?}");
+        // The pair's token0 is fwWBTC, so WBTC -> WETH is zeroForOne.
+        let ring = |from: Address, to: Address| SwapStep { fee: 3000, zero_for_one: from == WBTC, ..step(VenueKind::RingV2, RING_WBTC_WETH, from, to) };
+
+        // Ring WETH -> WBTC, then V3 WBTC -> WETH.
+        let wbtc = crate::venues::univ2::quote(&st, false, e18(1));
+        assert!(!wbtc.is_zero());
+        let expected = quote_v3(&mut sim, WBTC, WETH, 500, wbtc);
+        let got = final_amount(&mut sim, "Ring WETH->WBTC->V3", FlashSource::MorphoBlue, &[ring(WETH, WBTC), v3(V3_WBTC_WETH_500, WBTC, WETH)]);
+        assert_eq!(got, expected, "Ring WETH->WBTC must match the V2 quote exactly");
+
+        // V3 WETH -> WBTC, then Ring WBTC -> WETH.
+        let wbtc = quote_v3(&mut sim, WETH, WBTC, 500, e18(1));
+        let expected = crate::venues::univ2::quote(&st, true, wbtc);
+        assert!(!expected.is_zero());
+        let got = final_amount(&mut sim, "V3->Ring WBTC->WETH", FlashSource::MorphoBlue, &[v3(V3_WBTC_WETH_500, WETH, WBTC), ring(WBTC, WETH)]);
+        assert_eq!(got, expected, "Ring WBTC->WETH must match the V2 quote exactly");
+
+        // Round trip on the pair itself: both legs wrap/swap/unwrap, with the pair state moved by the first.
+        let mut moved = st;
+        let wbtc = crate::venues::univ2::quote(&moved, false, e18(1));
+        crate::venues::univ2::apply(&mut moved, false, e18(1), wbtc);
+        let expected = crate::venues::univ2::quote(&moved, true, wbtc);
+        let got = final_amount(&mut sim, "Ring round trip", FlashSource::MorphoBlue, &[ring(WETH, WBTC), ring(WBTC, WETH)]);
+        assert_eq!(got, expected, "Ring round trip must match the V2 quote chain exactly");
     }
 }

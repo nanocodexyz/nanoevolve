@@ -11,13 +11,22 @@
 //!   prng.rs         xoshiro256++ / SplitMix64 / FNV-1a
 //!   fault_world.rs  clock, RPC cluster, chain, Titan builder, strategy files, safety faults
 //!   engine_sim.rs   fixed-capacity BotEngineStateMachine and check_invariants
+//!   pipeline_market.rs  seeded multi-venue market (V2/V3/V4/Curve/Tricrypto/Balancer/ERC-4626)
+//!   pipeline_dst.rs     full pipeline DST: real graph + updater + planner + safety guard + reloader
+//!                       against a chain-truth oracle, with reorgs, JIT storms and operational faults
 
 pub mod engine_sim;
 pub mod fault_world;
+pub mod pipeline_dst;
+pub mod pipeline_market;
 pub mod prng;
 
 pub use engine_sim::{BotEngineStateMachine, InvariantState, Violation, ViolationKind, check_invariants};
 pub use fault_world::{FaultConfig, FaultWorld};
+pub use pipeline_dst::{
+    PipelineConfig, PipelineDstReport, PipelineDstSuiteReport, run_pipeline_dst, run_pipeline_dst_detailed, run_pipeline_dst_suite,
+    verify_pipeline_determinism,
+};
 pub use prng::Prng;
 
 use prng::Fnv64;

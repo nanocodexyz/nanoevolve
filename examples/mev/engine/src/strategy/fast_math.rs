@@ -264,7 +264,13 @@ pub fn quote_f64(pool: &PoolEntry, edge: &Edge, x: f64) -> f64 {
             }
         }
         PoolData::UniV2(s) => v2_out_f64(s, edge.zero_for_one, x),
+        PoolData::RingV2(s) => {
+            let out = v2_out_f64(&s.v2, edge.zero_for_one, x);
+            let backing = if edge.zero_for_one { s.backing1 } else { s.backing0 };
+            if out > backing as f64 { 0.0 } else { out }
+        }
         PoolData::Erc4626(s) => erc4626_out_f64(s, edge.zero_for_one, x),
+        PoolData::LitePsm(s) => u256_to_f64(crate::venues::psm::quote(s, edge.zero_for_one, f64_to_u256(x))),
     }
 }
 
@@ -275,7 +281,9 @@ impl VenueMath for FastVenueMath {
         }
         match &pool.data {
             PoolData::UniV2(s) => v2_out(s, edge.zero_for_one, amount_in),
+            PoolData::RingV2(s) => crate::venues::ring::quote(s, edge.zero_for_one, amount_in),
             PoolData::Erc4626(s) => erc4626_out(s, edge.zero_for_one, amount_in),
+            PoolData::LitePsm(s) => crate::venues::psm::quote(s, edge.zero_for_one, amount_in),
             _ => f64_to_u256(quote_f64(pool, edge, u256_to_f64(amount_in))),
         }
     }
@@ -291,6 +299,21 @@ impl VenueMath for FastVenueMath {
                 } else {
                     s.reserve1 = s.reserve1.saturating_add(din);
                     s.reserve0 = s.reserve0.saturating_sub(dout);
+                }
+            }
+            PoolData::RingV2(s) => {
+                // Reserves and backing move the same way (wrap in, unwrap out).
+                let (din, dout) = (u128_sat(amount_in), u128_sat(amount_out));
+                if edge.zero_for_one {
+                    s.v2.reserve0 = s.v2.reserve0.saturating_add(din);
+                    s.v2.reserve1 = s.v2.reserve1.saturating_sub(dout);
+                    s.backing0 = s.backing0.saturating_add(din);
+                    s.backing1 = s.backing1.saturating_sub(dout);
+                } else {
+                    s.v2.reserve1 = s.v2.reserve1.saturating_add(din);
+                    s.v2.reserve0 = s.v2.reserve0.saturating_sub(dout);
+                    s.backing1 = s.backing1.saturating_add(din);
+                    s.backing0 = s.backing0.saturating_sub(dout);
                 }
             }
             PoolData::UniV3(s) => {
@@ -316,6 +339,16 @@ impl VenueMath for FastVenueMath {
                 b.balances[i] = b.balances[i].saturating_add(amount_in);
                 b.balances[j] = b.balances[j].saturating_sub(amount_out);
             }
+            PoolData::LitePsm(s) => {
+                // Same balance moves as venues::psm::apply, saturating instead of asserting.
+                if edge.zero_for_one {
+                    s.dai_balance = s.dai_balance.saturating_sub(u128_sat(amount_out));
+                    s.gem_balance = s.gem_balance.saturating_add(u128_sat(amount_in));
+                } else {
+                    s.gem_balance = s.gem_balance.saturating_sub(u128_sat(amount_out));
+                    s.dai_balance = s.dai_balance.saturating_add(u128_sat(crate::venues::psm::buy_gem_dai_cost(s, amount_out)));
+                }
+            }
             PoolData::Erc4626(s) => {
                 if edge.zero_for_one {
                     s.total_assets = s.total_assets.saturating_add(amount_in);
@@ -333,9 +366,18 @@ impl VenueMath for FastVenueMath {
             return DEAD;
         }
         let rate = match &pool.data {
+            PoolData::LitePsm(s) => crate::venues::psm::spot_rate(s, edge.zero_for_one),
             PoolData::UniV2(s) => {
                 let (rin, rout) = if edge.zero_for_one { (s.reserve0, s.reserve1) } else { (s.reserve1, s.reserve0) };
                 if rin == 0 || rout == 0 {
+                    return DEAD;
+                }
+                (rout as f64 / rin as f64) * (1.0 - s.fee_ppm as f64 / PPM as f64)
+            }
+            PoolData::RingV2(r) => {
+                let s = &r.v2;
+                let (rin, rout) = if edge.zero_for_one { (s.reserve0, s.reserve1) } else { (s.reserve1, s.reserve0) };
+                if rin == 0 || rout == 0 || !crate::venues::ring::tradable(r, edge.zero_for_one) {
                     return DEAD;
                 }
                 (rout as f64 / rin as f64) * (1.0 - s.fee_ppm as f64 / PPM as f64)
@@ -409,3 +451,202 @@ fn cl_spot(sqrt_x96: U256, liquidity: u128, fee_ppm: u32, zfo: bool) -> f64 {
     let p = s * s;
     (if zfo { p } else { 1.0 / p }) * (1.0 - fee_ppm as f64 / PPM as f64)
 }
+
+/// ln(1.0001): sqrt(1.0001^tick) = exp(tick * LN_1P0001 / 2).
+const LN_1P0001: f64 = 9.999500033330834e-5;
+
+#[inline]
+fn sqrt_at_tick_f64(tick: i32) -> f64 {
+    (tick as f64 * (0.5 * LN_1P0001)).exp()
+}
+
+/// f64 mirror of the exact tick-walking exact-in swap (venues::univ3::swap_exact_in): walks the initialized ticks
+/// of a concentrated-liquidity pool and returns the output amount. Relative error vs the exact integer swap is
+/// ~1e-12; used for every search / sizing probe, while accepted trades are always re-quoted and applied exactly.
+pub fn cl_walk_out_f64(
+    sqrt_x96: U256,
+    liquidity: u128,
+    tick: i32,
+    fee_ppm: u32,
+    ticks: &[TickEntry],
+    zfo: bool,
+    x: f64,
+) -> f64 {
+    let n = ticks.len();
+    let gamma = 1.0 - fee_ppm as f64 / PPM as f64;
+    let mut s = u256_to_f64(sqrt_x96) / P96;
+    if !(s > 0.0) || !(gamma > 0.0) || !(x > 0.0) {
+        return 0.0;
+    }
+    let mut liq = liquidity;
+    let first_gt = ticks.partition_point(|t| t.tick <= tick);
+    let mut cursor: isize = if zfo { first_gt as isize - 1 } else { first_gt as isize };
+    let mut rem = x;
+    let mut out = 0.0f64;
+    for _ in 0..(n + 3) {
+        let (tn, init) = if zfo {
+            if cursor >= 0 { (ticks[cursor as usize].tick, true) } else { (MIN_TICK_F, false) }
+        } else if (cursor as usize) < n {
+            (ticks[cursor as usize].tick, true)
+        } else {
+            (MAX_TICK_F, false)
+        };
+        let tn = tn.clamp(MIN_TICK_F, MAX_TICK_F);
+        let mut st = sqrt_at_tick_f64(tn);
+        // A stale tick on the wrong side of the price would run the step backwards (exact code stops there).
+        if zfo && st > s {
+            if st > s * (1.0 + 1.0e-12) {
+                break;
+            }
+            st = s;
+        } else if !zfo && st < s {
+            if st < s * (1.0 - 1.0e-12) {
+                break;
+            }
+            st = s;
+        }
+        let l = liq as f64;
+        if zfo {
+            let need = l * (1.0 / st - 1.0 / s) / gamma;
+            if rem >= need {
+                out += l * (s - st);
+                rem -= need;
+            } else {
+                let xe = rem * gamma;
+                out += xe * s * s / (1.0 + xe * s / l);
+                break;
+            }
+        } else {
+            let need = l * (st - s) / gamma;
+            if rem >= need {
+                out += l * (1.0 / s - 1.0 / st);
+                rem -= need;
+            } else {
+                let xe = rem * gamma;
+                out += xe / (s * s + s * xe / l);
+                break;
+            }
+        }
+        s = st;
+        if !init {
+            break;
+        }
+        let net = ticks[cursor as usize].liquidity_net;
+        let signed = if zfo {
+            match net.checked_neg() {
+                Some(d) => d,
+                None => break,
+            }
+        } else {
+            net
+        };
+        let next = if signed >= 0 {
+            liq.checked_add(signed as u128)
+        } else {
+            liq.checked_sub(signed.unsigned_abs())
+        };
+        match next {
+            Some(v) => liq = v,
+            None => break,
+        }
+        cursor += if zfo { -1 } else { 1 };
+        if !(rem > 0.0) {
+            break;
+        }
+    }
+    out
+}
+
+const MIN_TICK_F: i32 = -887_272;
+const MAX_TICK_F: i32 = 887_272;
+
+#[inline]
+fn view_ticks(t: &[TickEntry; MAX_TICKS_PER_POOL], count: u16) -> &[TickEntry] {
+    &t[..(count as usize).min(MAX_TICKS_PER_POOL)]
+}
+
+/// Search/sizing math: tick-walking f64 quotes for UniV3/UniV4 (the dominant cost of exact quoting), the wrapped
+/// exact math for every other venue; apply and spot rates always delegate to the wrapped math.
+pub struct HybridMath<'a, M: VenueMath>(pub &'a M);
+
+impl<M: VenueMath> VenueMath for HybridMath<'_, M> {
+    #[inline]
+    fn quote(&self, pool: &PoolEntry, edge: &Edge, amount_in: U256) -> U256 {
+        match &pool.data {
+            PoolData::UniV3(s) => {
+                if amount_in.is_zero() || !pool.active {
+                    return U256::ZERO;
+                }
+                f64_to_u256(cl_walk_out_f64(
+                    s.sqrt_price_x96,
+                    s.liquidity,
+                    s.tick,
+                    s.fee_ppm,
+                    view_ticks(&s.ticks, s.tick_count),
+                    edge.zero_for_one,
+                    u256_to_f64(amount_in),
+                ))
+            }
+            PoolData::UniV4(s) => {
+                if amount_in.is_zero() || !pool.active {
+                    return U256::ZERO;
+                }
+                f64_to_u256(cl_walk_out_f64(
+                    s.sqrt_price_x96,
+                    s.liquidity,
+                    s.tick,
+                    s.effective_fee_ppm(),
+                    view_ticks(&s.ticks, s.tick_count),
+                    edge.zero_for_one,
+                    u256_to_f64(amount_in),
+                ))
+            }
+            _ => self.0.quote(pool, edge, amount_in),
+        }
+    }
+
+    #[inline]
+    fn apply(&self, pool: &mut PoolEntry, edge: &Edge, amount_in: U256, amount_out: U256) {
+        self.0.apply(pool, edge, amount_in, amount_out)
+    }
+
+    #[inline]
+    fn spot_neg_log_rate(&self, pool: &PoolEntry, edge: &Edge) -> f64 {
+        self.0.spot_neg_log_rate(pool, edge)
+    }
+}
+
+#[cfg(test)]
+mod hybrid_tests {
+    use super::*;
+    use crate::venues::univ3::{PoolView, get_sqrt_ratio_at_tick, swap_exact_in};
+
+    /// The f64 tick walk tracks the exact integer swap across several initialized ticks, both directions.
+    #[test]
+    fn cl_walk_matches_exact_swap_across_ticks() {
+        let ticks = [
+            TickEntry { tick: -600, liquidity_net: 4_000_000_000_000_000_000 },
+            TickEntry { tick: -120, liquidity_net: 2_500_000_000_000_000_000 },
+            TickEntry { tick: -20, liquidity_net: -1_500_000_000_000_000_000 },
+            TickEntry { tick: 60, liquidity_net: 3_000_000_000_000_000_000 },
+            TickEntry { tick: 300, liquidity_net: -2_000_000_000_000_000_000 },
+            TickEntry { tick: 900, liquidity_net: -6_000_000_000_000_000_000 },
+        ];
+        let cur_tick = 10;
+        let sqrt = get_sqrt_ratio_at_tick(cur_tick) + U256::from(12_345_678u64);
+        let liquidity = 5_000_000_000_000_000_000u128;
+        let v = PoolView { sqrt_price_x96: sqrt, liquidity, tick: cur_tick, fee_ppm: 500, ticks: &ticks };
+        for zfo in [true, false] {
+            for exp in [12u32, 14, 16, 17, 18, 19, 20, 21] {
+                let amt = U256::from(10u64).pow(U256::from(exp));
+                let exact = u256_to_f64(swap_exact_in(&v, zfo, amt).amount_out);
+                let fast = cl_walk_out_f64(sqrt, liquidity, cur_tick, 500, &ticks, zfo, u256_to_f64(amt));
+                assert!(
+                    (exact - fast).abs() <= 1e-9 * exact.max(1.0) + 2.0,
+                    "zfo={zfo} amt=1e{exp}: exact={exact} fast={fast}"
+                );
+            }
+        }
+    }
+}
+

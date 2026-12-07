@@ -1,4 +1,4 @@
-//! Exact, zero-allocation AMM math for all seven venues the executor supports.
+//! Exact, zero-allocation AMM math for all nine venues the executor supports.
 //!
 //! The public surface is four functions the planner calls on the hot path:
 //! [ quote_pool ], [ spot_neg_log_rate ], [ apply_swap ] and [ refresh_edge_weights ].
@@ -6,6 +6,8 @@
 
 pub mod curve;
 pub mod encode;
+pub mod psm;
+pub mod ring;
 pub mod univ2;
 pub mod univ3;
 
@@ -28,7 +30,12 @@ impl crate::strategy::VenueMath for ExactVenueMath {
     #[inline]
     fn spot_neg_log_rate(&self, pool: &PoolEntry, edge: &Edge) -> f64 {
         // Filter dust V2 pools (< 0.05 WETH or tiny reserves) so illiquid pools never distort Bellman-Ford/beam.
-        if let PoolData::UniV2(v2) = &pool.data {
+        let dust_v2 = match &pool.data {
+            PoolData::UniV2(v2) => Some(v2),
+            PoolData::RingV2(r) => Some(&r.v2),
+            _ => None,
+        };
+        if let Some(v2) = dust_v2 {
             if v2.reserve0 < 10_000 || v2.reserve1 < 10_000 {
                 return crate::strategy::DEAD_EDGE_COST;
             }
@@ -41,7 +48,7 @@ impl crate::strategy::VenueMath for ExactVenueMath {
         }
         // On WETH-out legs, quote a real 0.05 WETH probe so dust pools cannot present fake infinite rates.
         let from_addr = if edge.zero_for_one { pool.token0_addr } else { pool.token1_addr };
-        let r = if from_addr == crate::limits::addrs::WETH && matches!(pool.kind, crate::types::VenueKind::UniV2 | crate::types::VenueKind::UniV3 | crate::types::VenueKind::UniV4) {
+        let r = if from_addr == crate::limits::addrs::WETH && matches!(pool.kind, crate::types::VenueKind::UniV2 | crate::types::VenueKind::RingV2 | crate::types::VenueKind::UniV3 | crate::types::VenueKind::UniV4) {
             let probe = U256::from(50_000_000_000_000_000u128);
             let out = quote_pool(pool, edge, probe);
             if out.is_zero() { return crate::strategy::DEAD_EDGE_COST; }
@@ -85,6 +92,7 @@ pub fn quote_pool(pool: &PoolEntry, edge: &Edge, amount_in: U256) -> U256 {
     let (i, j) = (edge.coin_i as usize, edge.coin_j as usize);
     match &pool.data {
         PoolData::UniV2(s) => univ2::quote(s, edge.zero_for_one, amount_in),
+        PoolData::RingV2(s) => ring::quote(s, edge.zero_for_one, amount_in),
         PoolData::UniV3(s) => {
             let v = univ3::PoolView { sqrt_price_x96: s.sqrt_price_x96, liquidity: s.liquidity, tick: s.tick, fee_ppm: s.fee_ppm, ticks: view_ticks(&s.ticks, s.tick_count) };
             univ3::swap_exact_in(&v, edge.zero_for_one, amount_in).amount_out
@@ -97,6 +105,7 @@ pub fn quote_pool(pool: &PoolEntry, edge: &Edge, amount_in: U256) -> U256 {
         PoolData::CurveCrypto(s) => curve::crypto_quote(s, i, j, amount_in),
         PoolData::BalancerV2(s) => curve::balancer_quote(s, i, j, amount_in),
         PoolData::Erc4626(s) => curve::erc4626_quote(s, edge.zero_for_one, amount_in),
+        PoolData::LitePsm(s) => psm::quote(s, edge.zero_for_one, amount_in),
     }
 }
 
@@ -109,12 +118,14 @@ pub fn spot_rate(pool: &PoolEntry, edge: &Edge) -> f64 {
     let (i, j) = (edge.coin_i as usize, edge.coin_j as usize);
     match &pool.data {
         PoolData::UniV2(s) => univ2::spot_rate(s, edge.zero_for_one),
+        PoolData::RingV2(s) => ring::spot_rate(s, edge.zero_for_one),
         PoolData::UniV3(s) => univ3::spot_rate(s.sqrt_price_x96, s.liquidity, s.fee_ppm, edge.zero_for_one),
         PoolData::UniV4(s) => univ3::spot_rate(s.sqrt_price_x96, s.liquidity, s.effective_fee_ppm(), edge.zero_for_one),
         PoolData::CurveStable(s) => curve::stable_spot_rate(s, i, j),
         PoolData::CurveCrypto(s) => curve::crypto_spot_rate(s, i, j),
         PoolData::BalancerV2(s) => curve::balancer_spot_rate(s, i, j),
         PoolData::Erc4626(s) => curve::erc4626_spot_rate(s, edge.zero_for_one),
+        PoolData::LitePsm(s) => psm::spot_rate(s, edge.zero_for_one),
     }
 }
 
@@ -143,6 +154,7 @@ pub fn apply_swap(pool: &mut PoolEntry, edge: &Edge, amount_in: U256, amount_out
     assert!(i < MAX_CURVE_COINS && j < MAX_CURVE_COINS);
     match &mut pool.data {
         PoolData::UniV2(s) => univ2::apply(s, edge.zero_for_one, amount_in, amount_out),
+        PoolData::RingV2(s) => ring::apply(s, edge.zero_for_one, amount_in, amount_out),
         PoolData::UniV3(s) => {
             let v = univ3::PoolView { sqrt_price_x96: s.sqrt_price_x96, liquidity: s.liquidity, tick: s.tick, fee_ppm: s.fee_ppm, ticks: view_ticks(&s.ticks, s.tick_count) };
             let r = univ3::swap_exact_in(&v, edge.zero_for_one, amount_in);
@@ -163,6 +175,7 @@ pub fn apply_swap(pool: &mut PoolEntry, edge: &Edge, amount_in: U256, amount_out
         PoolData::CurveCrypto(s) => curve::crypto_apply(s, i, j, amount_in, amount_out),
         PoolData::BalancerV2(s) => curve::balancer_apply(s, i, j, amount_in, amount_out),
         PoolData::Erc4626(s) => curve::erc4626_apply(s, edge.zero_for_one, amount_in, amount_out),
+        PoolData::LitePsm(s) => psm::apply(s, edge.zero_for_one, amount_in, amount_out),
     }
 }
 
@@ -284,7 +297,7 @@ mod tests {
     }
 
     /// One pool per venue kind with the edge to probe and a reference size for the post-trade check.
-    fn every_venue() -> [(PoolEntry, Edge, u128); 8] {
+    fn every_venue() -> [(PoolEntry, Edge, u128); 11] {
         let e18 = 10u128.pow(18);
         let e6 = 10u128.pow(6);
         let mut stable = CurveStableState { n_coins: 3, amp: U256::from(4000u64), amp_precision: 1, fee_1e10: 1_500_000, ..Default::default() };
@@ -310,6 +323,8 @@ mod tests {
         bal_stable.amp = U256::from(1_000_000u64);
         bal_stable.scaling_factors = [U256::from(1u8); MAX_CURVE_COINS];
         let vault = Erc4626State { asset: TokenId(0), share: TokenId(1), total_assets: U256::from(1_050_000 * e18), total_supply: U256::from(1_000_000 * e18), virtual_offset: 0, ..Default::default() };
+        let psm_sell = LitePsmState { tin: 100_000_000_000_000, tout: 0, gem_balance: 3_000_000_000 * e6, dai_balance: 800_000_000 * e18, to18: 1_000_000_000_000, pocket: Address::with_last_byte(7) };
+        let psm_buy = LitePsmState { tin: 0, tout: 200_000_000_000_000, ..psm_sell };
         let ticks = [TickEntry { tick: -600, liquidity_net: 4 * e18 as i128 }, TickEntry { tick: 600, liquidity_net: -4 * e18 as i128 }];
         let v3 = v3_entry(univ3::Q96, 4 * e18, 0, &ticks, false);
         let v4 = v3_entry(univ3::Q96, 4 * e18, 0, &ticks, true);
@@ -322,6 +337,9 @@ mod tests {
             (entry(0, crate::types::VenueKind::BalancerV2, PoolData::BalancerV2(bal)), edge(PoolId(0), true, 0, 1), 50_000 * e18),
             (entry(0, crate::types::VenueKind::BalancerV2, PoolData::BalancerV2(bal_stable)), edge(PoolId(0), true, 0, 1), 50_000 * e18),
             (entry(0, crate::types::VenueKind::Erc4626, PoolData::Erc4626(vault)), edge(PoolId(0), true, 0, 1), 1_000 * e18),
+            (entry(0, crate::types::VenueKind::LitePsm, PoolData::LitePsm(psm_sell)), edge(PoolId(0), true, 0, 1), 1_000_000 * e6),
+            (entry(0, crate::types::VenueKind::LitePsm, PoolData::LitePsm(psm_buy)), edge(PoolId(0), false, 1, 0), 1_000_000 * e18),
+            (entry(0, crate::types::VenueKind::RingV2, PoolData::RingV2(crate::types::RingV2State { v2: UniV2State { reserve0: 100_000 * e6 * 100, reserve1: 33_000 * e18, fee_ppm: 3000 }, backing0: u128::MAX, backing1: u128::MAX, ..Default::default() })), edge(PoolId(0), true, 0, 1), 500 * e6 * 100),
         ]
     }
 

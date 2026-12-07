@@ -44,6 +44,22 @@ interface IBalancerVault {
 interface IUniswapV2Pair {
     function getReserves() external view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast);
     function swap(uint256 amount0Out, uint256 amount1Out, address to, bytes calldata data) external;
+    function token0() external view returns (address);
+    function token1() external view returns (address);
+}
+
+/// Few Wrapped Token (Ring V2 pairs trade these): wraps the underlying 1:1.
+interface IFewToken {
+    function wrap(uint256 amount) external;
+    function unwrap(uint256 amount) external;
+}
+
+/// Maker LitePSM (gem <-> DAI).
+interface ILitePsm {
+    function sellGem(address usr, uint256 gemAmt) external returns (uint256 daiOutWad);
+    function buyGem(address usr, uint256 gemAmt) external returns (uint256 daiInWad);
+    function tout() external view returns (uint256);
+    function to18ConversionFactor() external view returns (uint256);
 }
 
 interface IUniswapV3Pool {
@@ -101,7 +117,7 @@ interface IERC4626 {
 /// @notice Multi-venue, flashloan-funded atomic arbitrage executor.
 ///
 /// Borrows the route's start token from Morpho Blue or the Balancer V2 Vault (both fee free), runs a
-/// list of swaps over seven venue kinds, repays the loan, pays the block builder `bidBps` of the
+/// list of swaps over nine venue kinds, repays the loan, pays the block builder `bidBps` of the
 /// surplus as ETH to block.coinbase (token must be WETH), requires the remaining profit to be at least
 /// `minProfit` and sends it to the owner.
 ///
@@ -113,6 +129,9 @@ interface IERC4626 {
 ///   4 Curve CryptoSwap         (uint256 indices; flags bit2 = use_eth variant)
 ///   5 Balancer V2 Vault single swap (`poolId`)
 ///   6 ERC-4626 vault           (zeroForOne: deposit assets, else redeem shares)
+///   7 Maker LitePSM            (zeroForOne: sellGem gem -> DAI exact in, else buyGem DAI -> gem; `pool` is the PSM)
+///   8 Ring V2                  (Uniswap V2 pair over Few Wrapped Tokens: wrap, swap, unwrap; tokenIn/tokenOut
+///                               are the underlying tokens, `fee` in ppm, zeroForOne = tokenIn is the pair's token0 underlying)
 ///
 /// Balancer: a route that swaps on a Balancer pool must not borrow from the Balancer Vault (the vault is
 /// non-reentrant); borrow from Morpho instead.
@@ -314,6 +333,8 @@ contract FlashArb {
         if (s.kind == 4) return _swapCurveCrypto(s, amountIn);
         if (s.kind == 5) return _swapBalancer(s, amountIn);
         if (s.kind == 6) return _swap4626(s, amountIn);
+        if (s.kind == 7) return _swapLitePsm(s, amountIn);
+        if (s.kind == 8) return _swapRingV2(s, amountIn);
         revert UnknownKind(s.kind);
     }
 
@@ -504,6 +525,47 @@ contract FlashArb {
         } else {
             amountOut = IERC4626(s.pool).redeem(amountIn, address(this), address(this));
         }
+    }
+
+    // ---- kind 7: Maker LitePSM ----
+
+    function _swapLitePsm(Step memory s, uint256 amountIn) internal returns (uint256 amountOut) {
+        if (s.zeroForOne) {
+            // sellGem is exact in on the gem side and returns the DAI paid out.
+            _forceApprove(s.tokenIn, s.pool, amountIn);
+            amountOut = ILitePsm(s.pool).sellGem(address(this), amountIn);
+        } else {
+            // buyGem is exact out on the gem side and costs gemAmt * to18 * (1 + tout) DAI: buy the most
+            // whole gem units amountIn pays for (the sub-unit remainder stays here as dust).
+            ILitePsm psm = ILitePsm(s.pool);
+            uint256 gemAmt = (amountIn * 1e18) / (psm.to18ConversionFactor() * (1e18 + psm.tout()));
+            if (gemAmt == 0) revert BadRoute();
+            _forceApprove(s.tokenIn, s.pool, amountIn);
+            psm.buyGem(address(this), gemAmt);
+            amountOut = gemAmt;
+        }
+    }
+
+    // ---- kind 8: Ring V2 (Uniswap V2 pair over Few Wrapped Tokens) ----
+
+    function _swapRingV2(Step memory s, uint256 amountIn) internal returns (uint256 amountOut) {
+        IUniswapV2Pair pair = IUniswapV2Pair(s.pool);
+        (address fwIn, address fwOut) = s.zeroForOne ? (pair.token0(), pair.token1()) : (pair.token1(), pair.token0());
+        // Wrap the underlying (measured, so a wrapper that keeps back a fee is still priced correctly).
+        _forceApprove(s.tokenIn, fwIn, amountIn);
+        uint256 wrappedBefore = IERC20(fwIn).balanceOf(address(this));
+        IFewToken(fwIn).wrap(amountIn);
+        uint256 wrapped = IERC20(fwIn).balanceOf(address(this)) - wrappedBefore;
+        (uint112 r0, uint112 r1,) = pair.getReserves();
+        (uint256 reserveIn, uint256 reserveOut) = s.zeroForOne ? (uint256(r0), uint256(r1)) : (uint256(r1), uint256(r0));
+        uint256 amountInWithFee = wrapped * (1_000_000 - uint256(s.fee));
+        uint256 fwOutAmount = (amountInWithFee * reserveOut) / (reserveIn * 1_000_000 + amountInWithFee);
+        _transfer(fwIn, s.pool, wrapped);
+        (uint256 out0, uint256 out1) = s.zeroForOne ? (uint256(0), fwOutAmount) : (fwOutAmount, uint256(0));
+        pair.swap(out0, out1, address(this), "");
+        uint256 outBefore = IERC20(s.tokenOut).balanceOf(address(this));
+        IFewToken(fwOut).unwrap(fwOutAmount);
+        amountOut = IERC20(s.tokenOut).balanceOf(address(this)) - outBefore;
     }
 
     // ---------------------------------------------------------------------------------------------

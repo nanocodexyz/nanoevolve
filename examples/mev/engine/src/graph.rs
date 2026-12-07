@@ -140,7 +140,7 @@ impl PoolGraph {
     fn register_pool_edges(&mut self, pid: PoolId) {
         let entry = self.pools[pid.0 as usize].expect("pool present");
         match entry.data {
-            PoolData::UniV2(_) | PoolData::UniV3(_) | PoolData::UniV4(_) => {
+            PoolData::UniV2(_) | PoolData::UniV3(_) | PoolData::UniV4(_) | PoolData::LitePsm(_) | PoolData::RingV2(_) => {
                 self.push_edge(Edge { pool_id: pid, from_token: entry.token0, to_token: entry.token1, zero_for_one: true, coin_i: 0, coin_j: 1, neg_log_rate: 1e9, active: entry.active });
                 self.push_edge(Edge { pool_id: pid, from_token: entry.token1, to_token: entry.token0, zero_for_one: false, coin_i: 1, coin_j: 0, neg_log_rate: 1e9, active: entry.active });
             }

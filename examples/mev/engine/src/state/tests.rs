@@ -528,6 +528,9 @@ fn live_discovery_all_venues() {
             *counts.entry(format!("{:?}", graph.pool(PoolId(i as u16)).kind)).or_insert(0u32) += 1;
         }
         eprintln!("all venues at {at}: {} pools {counts:?} in {} s", graph.pool_count, t.elapsed().as_secs());
+        for k in ["LitePsm", "RingV2"] {
+            assert!(counts.get(k).copied().unwrap_or(0) > 0, "no {k} pool discovered: {counts:?}");
+        }
         for k in ["UniV2", "UniV3", "UniV4", "CurveStable", "BalancerV2", "Erc4626"] {
             assert!(counts.get(k).copied().unwrap_or(0) > 0, "no {k} pool discovered: {counts:?}");
         }

@@ -14,6 +14,10 @@ pub enum VenueKind {
     CurveCrypto = 4,
     BalancerV2 = 5,
     Erc4626 = 6,
+    /// Maker LitePSM (USDC <-> DAI at a fixed 1:1 rate plus tin/tout fees).
+    LitePsm = 7,
+    /// Ring V2 (Few-wrapped Uniswap V2 fork): constant product over `fwToken` reserves, traded in the underlying.
+    RingV2 = 8,
 }
 
 #[repr(u8)]
@@ -33,6 +37,21 @@ pub struct PoolId(pub u16);
 pub struct TickEntry {
     pub tick: i32,
     pub liquidity_net: i128,
+}
+
+/// Ring V2: a Uniswap V2 pair over Few Wrapped Tokens (fwTokens, 1:1 wrappers of an underlying token).
+/// The entry's tokens are the underlyings, in pair order. The pair's reserves are fwToken balances, but a
+/// fwToken only redeems against the underlying it holds, and most of a fwToken's supply is unbacked: a swap
+/// can only pay out up to the backing of the token it unwraps, so the backing caps each direction.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct RingV2State {
+    /// fwToken reserves and fee (a plain V2 pair).
+    pub v2: UniV2State,
+    /// Underlying held by fwToken0 / fwToken1: what an unwrap can pay out.
+    pub backing0: u128,
+    pub backing1: u128,
+    pub fw0: Address,
+    pub fw1: Address,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -193,6 +212,42 @@ impl Erc4626State {
     }
 }
 
+/// Maker LitePSM: sells gem (USDC) for DAI at `tin` and buys it back at `tout`, both fees in 1e18 units.
+///
+/// The pool's tokens are token0 = gem (USDC), token1 = DAI; edge `zero_for_one` is gem -> DAI (sellGem).
+/// Liquidity is two balances held outside the contract: DAI in the PSM itself and gem in the `pocket`.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct LitePsmState {
+    /// sellGem fee (gem -> DAI), 1e18 = 100%. [`LitePsmState::HALTED`] disables the direction.
+    pub tin: u128,
+    /// buyGem fee (DAI -> gem), 1e18 = 100%. [`LitePsmState::HALTED`] disables the direction.
+    pub tout: u128,
+    /// Gem (USDC) balance of the pocket: the cap on a DAI -> gem trade.
+    pub gem_balance: u128,
+    /// DAI balance of the PSM: the cap on a gem -> DAI trade.
+    pub dai_balance: u128,
+    /// 10^(18 - gem decimals).
+    pub to18: u64,
+    /// Account holding the gem (USDC for LitePSM USDC-A).
+    pub pocket: Address,
+}
+
+impl LitePsmState {
+    /// Sentinel `tin` / `tout` value: the PSM stores type(uint256).max, saturated to u128 here.
+    pub const HALTED: u128 = u128::MAX;
+    pub const WAD: u128 = 1_000_000_000_000_000_000;
+
+    #[inline]
+    pub fn can_sell_gem(&self) -> bool {
+        self.tin < Self::WAD
+    }
+
+    #[inline]
+    pub fn can_buy_gem(&self) -> bool {
+        self.tout != Self::HALTED
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum PoolData {
     UniV2(UniV2State),
@@ -202,6 +257,8 @@ pub enum PoolData {
     CurveCrypto(CurveCryptoState),
     BalancerV2(BalancerV2State),
     Erc4626(Erc4626State),
+    LitePsm(LitePsmState),
+    RingV2(RingV2State),
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
