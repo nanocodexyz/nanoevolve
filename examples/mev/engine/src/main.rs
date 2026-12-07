@@ -780,7 +780,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let signer_addr = signer.address();
         let (confirmed, missed) = tracker.reconcile(head, ts, &mut guard, &mut ledger, |tx_hash| {
-            let receipt = rpc.rt.block_on(async { rpc.provider.get_transaction_receipt(tx_hash).await }).ok()??;
+            let receipt = rpc.rt.block_on(async { rpc.provider.get_transaction_receipt(*tx_hash).await }).ok()??;
             let post_eth = rpc.rt.block_on(async { rpc.provider.get_balance(signer_addr).await }).unwrap_or(U256::ZERO);
             let mut bal_call = vec![0x70, 0xa0, 0x82, 0x31];
             bal_call.extend_from_slice(&[0u8; 12]);
