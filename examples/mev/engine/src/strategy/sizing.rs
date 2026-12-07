@@ -254,3 +254,19 @@ pub fn optimal_bid_bps(gross: f64, gas: f64, p: &StrategyParams) -> u16 {
     assert!(best >= p.base_bid_bps as i32 && best <= p.max_bid_bps as i32);
     best as u16
 }
+
+/// Gas-aware bid: the executor pays `bps` of the realised gross, the builder then sees
+/// share = bid / (bid + kept) with kept = gross*(1-bps) - gas, i.e. share = bps*gross/(gross-gas).
+/// Substituting u = share turns the problem into the gas-free one on net = gross - gas, solved
+/// exactly by [optimal_bid_bps]; the bps to send is u*net/gross, clamped to the admissible range.
+pub fn optimal_bid_bps_net(gross: f64, gas: f64, p: &StrategyParams) -> u16 {
+    let net = gross - gas;
+    if !(net > 0.0) || !(gross > 0.0) || !(gas >= 0.0) {
+        return optimal_bid_bps(gross, gas, p);
+    }
+    let u = optimal_bid_bps(net, 0.0, p) as f64;
+    let s = (u * net / gross).round() as i32;
+    let best = s.clamp(p.base_bid_bps as i32, p.max_bid_bps as i32);
+    assert!(best >= p.base_bid_bps as i32 && best <= p.max_bid_bps as i32);
+    best as u16
+}

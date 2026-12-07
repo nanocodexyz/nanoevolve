@@ -5,7 +5,7 @@
 //! is bounded by a constant from [`crate::limits`].
 
 use super::fast_math::HybridMath;
-use super::sizing::{BASE_GAS, optimal_bid_bps, pool_state, simulate_cycle, size_cycle, step_gas};
+use super::sizing::{BASE_GAS, optimal_bid_bps_net, pool_state, simulate_cycle, size_cycle, step_gas};
 use super::{
     CAND_DEAD, CAND_FRESH, CAND_SIZED, CAND_USED, CandidateCycle, DEAD_EDGE_COST, MAX_BEAM_WIDTH, MAX_RESIZES_CAP,
     NO_EDGE, SearchArena, SelectedCycle, StrategyParams, VenueMath,
@@ -1089,7 +1089,7 @@ fn assemble_route(graph: &PoolGraph, ctx: &PlanContext, p: &StrategyParams, aren
     flash = flash.min(ctx.max_flash_weth);
     let gas_cost = (gas as u128).saturating_mul(ctx.base_fee_wei.saturating_add(ctx.priority_fee_wei));
     let gross_f = super::fast_math::u256_to_f64(gross);
-    let bid = optimal_bid_bps(gross_f, gas_cost as f64, p);
+    let bid = optimal_bid_bps_net(gross_f, gas_cost as f64, p);
     let ev = super::sizing::p_land(bid as f64, p) * (gross_f * (1.0 - bid as f64 / 10_000.0) - gas_cost as f64);
     if !(ev > 0.0) {
         return; // not worth landing at any admissible bid
@@ -1122,7 +1122,7 @@ fn assemble_route(graph: &PoolGraph, ctx: &PlanContext, p: &StrategyParams, aren
             let g_cost = (g_single as u128).saturating_mul(ctx.base_fee_wei.saturating_add(ctx.priority_fee_wei));
             let gr = c.amount_out.saturating_sub(c.amount_in);
             let gr_f = super::fast_math::u256_to_f64(gr);
-            let b = optimal_bid_bps(gr_f, g_cost as f64, p);
+            let b = optimal_bid_bps_net(gr_f, g_cost as f64, p);
             r.step_count = c.len as usize;
             r.flash_source = if p.prefer_balancer_flash && !uses_bal { FlashSource::BalancerV2 } else { FlashSource::MorphoBlue };
             r.flash_token = crate::limits::addrs::WETH;
