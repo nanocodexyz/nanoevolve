@@ -1,0 +1,531 @@
+//! PendingBundleTracker and on-chain receipt reconciliation for the live loop.
+//!
+//! Fixed-capacity (MAX_PENDING_BUNDLES = 64) bounded table tracking submitted bundles. Properly
+//! releases SafetyGuard permits, reconciles receipts on-chain (real balance deltas, NEVER model
+//! estimates), and handles reorgs cleanly.
+
+use crate::landing::ledger::{Ledger, LedgerRecord, MissReason, balance_delta_wei};
+use crate::landing::safety::{SafetyGuard, SendPermit};
+use crate::limits::MAX_PENDING_BUNDLES;
+use alloy_primitives::B256;
+
+/// One in-flight bundle waiting for on-chain confirmation or expiry.
+#[derive(Clone, Debug)]
+pub struct PendingBundle {
+    pub bundle_id: u64,
+    pub target_block: u64,
+    pub tx_hashes: [B256; 4],
+    pub tx_count: usize,
+    pub expected_net_profit_wei: i128,
+    pub bid_wei: u128,
+    pub pre_eth_balance: u128,
+    pub pre_weth_balance: u128,
+}
+
+/// Fixed-capacity table of pending bundles. ZERO hot-path allocations: the table is a stack array.
+pub struct PendingBundleTracker {
+    entries: [Option<PendingBundle>; MAX_PENDING_BUNDLES],
+    permits: [Option<SendPermit>; MAX_PENDING_BUNDLES],
+    count: usize,
+}
+
+impl PendingBundleTracker {
+    pub fn new() -> Self {
+        Self {
+            entries: std::array::from_fn(|_| None),
+            permits: std::array::from_fn(|_| None),
+            count: 0,
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.count >= MAX_PENDING_BUNDLES
+    }
+
+    /// Track a submitted bundle. Returns false if full.
+    pub fn track(
+        &mut self,
+        permit: SendPermit,
+        bundle: PendingBundle,
+    ) -> bool {
+        assert!(self.count <= MAX_PENDING_BUNDLES);
+        if self.count >= MAX_PENDING_BUNDLES {
+            return false;
+        }
+        for i in 0..MAX_PENDING_BUNDLES {
+            if self.entries[i].is_none() {
+                self.entries[i] = Some(bundle);
+                self.permits[i] = Some(permit);
+                self.count += 1;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Reconcile on a new canonical head: expire bundles whose target_block <= head_block,
+    /// confirm landed bundles, and release permits.
+    ///
+    /// `check_receipt` returns (tx_found, tx_success, gas_used, effective_gas_price, coinbase_bid_wei,
+    /// post_eth, post_weth) for a given tx hash. Returns (confirmed, missed) counts.
+    pub fn reconcile<F>(
+        &mut self,
+        head_block: u64,
+        ts_secs: u64,
+        guard: &mut SafetyGuard,
+        ledger: &mut Ledger,
+        mut check_receipt: F,
+    ) -> (usize, usize)
+    where
+        F: FnMut(&B256) -> Option<ReceiptInfo>,
+    {
+        let mut confirmed = 0usize;
+        let mut missed = 0usize;
+
+        for i in 0..MAX_PENDING_BUNDLES {
+            let Some(entry) = &self.entries[i] else {
+                continue;
+            };
+            // Bundle only relevant if target_block <= head_block (it either landed or missed)
+            if entry.target_block > head_block {
+                continue;
+            }
+
+            let mut found = false;
+            // Check each tx hash
+            for t in 0..entry.tx_count.min(4) {
+                if let Some(info) = check_receipt(&entry.tx_hashes[t]) {
+                    // Landed!
+                    let real_pnl = balance_delta_wei(
+                        entry.pre_eth_balance,
+                        entry.pre_weth_balance,
+                        info.post_eth_wei,
+                        info.post_weth_wei,
+                    );
+                    let rec = LedgerRecord::receipt_confirmed(
+                        ts_secs,
+                        entry.bundle_id,
+                        info.block_number,
+                        entry.tx_hashes[t],
+                        info.tx_success,
+                        info.gas_used,
+                        info.effective_gas_price_wei,
+                        info.coinbase_bid_wei,
+                        entry.pre_eth_balance,
+                        entry.pre_weth_balance,
+                        info.post_eth_wei,
+                        info.post_weth_wei,
+                    );
+                    let _ = ledger.append(&rec);
+                    guard.record_realized_pnl(ts_secs, real_pnl);
+                    confirmed += 1;
+                    found = true;
+                    break;
+                }
+            }
+
+            if !found {
+                // Missed: target block has passed
+                let rec = LedgerRecord::BundleMissed {
+                    ts_secs,
+                    bundle_id: entry.bundle_id,
+                    target_block: entry.target_block,
+                    reason: MissReason::Expired,
+                    winner: None,
+                };
+                let _ = ledger.append(&rec);
+                missed += 1;
+            }
+
+            // Release the permit
+            if let Some(permit) = self.permits[i].take() {
+                guard.finish_bundle(permit);
+            }
+            self.entries[i] = None;
+            assert!(self.count > 0);
+            self.count -= 1;
+        }
+
+        (confirmed, missed)
+    }
+
+    /// Invalidate all bundles targeting blocks that were reorged out (> fork_point).
+    /// Releases their permits.
+    pub fn invalidate_reorg(
+        &mut self,
+        fork_point: u64,
+        ts_secs: u64,
+        guard: &mut SafetyGuard,
+        ledger: &mut Ledger,
+    ) -> usize {
+        let mut invalidated = 0usize;
+        for i in 0..MAX_PENDING_BUNDLES {
+            let Some(entry) = &self.entries[i] else {
+                continue;
+            };
+            if entry.target_block > fork_point {
+                let rec = LedgerRecord::BundleMissed {
+                    ts_secs,
+                    bundle_id: entry.bundle_id,
+                    target_block: entry.target_block,
+                    reason: MissReason::NotIncluded,
+                    winner: Some("reorg".to_string()),
+                };
+                let _ = ledger.append(&rec);
+                if let Some(permit) = self.permits[i].take() {
+                    guard.finish_bundle(permit);
+                }
+                self.entries[i] = None;
+                assert!(self.count > 0);
+                self.count -= 1;
+                invalidated += 1;
+            }
+        }
+        invalidated
+    }
+
+    /// Return bundle IDs of all pending bundles (for diagnostics).
+    pub fn pending_ids(&self) -> Vec<u64> {
+        let mut ids = Vec::with_capacity(self.count);
+        for i in 0..MAX_PENDING_BUNDLES {
+            if let Some(entry) = &self.entries[i] {
+                ids.push(entry.bundle_id);
+            }
+        }
+        ids
+    }
+}
+
+/// Info returned by the receipt checker closure.
+#[derive(Clone, Copy, Debug)]
+pub struct ReceiptInfo {
+    pub block_number: u64,
+    pub tx_success: bool,
+    pub gas_used: u64,
+    pub effective_gas_price_wei: u128,
+    pub coinbase_bid_wei: u128,
+    pub post_eth_wei: u128,
+    pub post_weth_wei: u128,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::landing::safety::{SafetyConfig, SendMode, SimVerification, BundleIntent};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const T0: u64 = 20_000 * 86_400 + 3_600;
+    const ETH: u128 = 1_000_000_000_000_000_000;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let p = std::env::temp_dir().join(format!("mevlive-{tag}-{}-{}-{nanos}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_guard(dir: &TempDir) -> SafetyGuard {
+        SafetyGuard::new(SafetyConfig::new(dir.path(), SendMode::DryRun))
+    }
+
+    fn make_intent(head: u64) -> BundleIntent {
+        BundleIntent {
+            current_head: head,
+            target_block: head + 1,
+            base_fee_wei: 2_000_000_000,
+            max_fee_per_gas_wei: 4_000_000_000,
+            gas_limit: 400_000,
+        }
+    }
+
+    fn make_sim(target: u64) -> SimVerification {
+        SimVerification {
+            target_block: target,
+            sim_ok: true,
+            net_profit_wei: 10_000_000_000_000_000,
+            gas_used: 300_000,
+            bid_wei: 5_000_000_000_000_000,
+            executor_has_profit_guard: true,
+        }
+    }
+
+    fn make_pending(bundle_id: u64, target_block: u64) -> PendingBundle {
+        PendingBundle {
+            bundle_id,
+            target_block,
+            tx_hashes: [B256::repeat_byte(bundle_id as u8), B256::ZERO, B256::ZERO, B256::ZERO],
+            tx_count: 1,
+            expected_net_profit_wei: 10_000_000_000_000_000,
+            bid_wei: 5_000_000_000_000_000,
+            pre_eth_balance: ETH,
+            pre_weth_balance: ETH,
+        }
+    }
+
+    // --- Permit release & reuse across >max_pending bundles ---
+    #[test]
+    fn permit_release_and_reuse_across_max_pending() {
+        let dir = TempDir::new("permit_reuse");
+        let mut guard = make_guard(&dir);
+        let mut ledger = Ledger::open(dir.path()).unwrap();
+        let mut tracker = PendingBundleTracker::new();
+
+        // Fill up to max_pending_bundles (use SafetyConfig default of 8)
+        let cap = guard.config().max_pending_bundles;
+        for i in 0..cap {
+            let permit = guard.authorize_send(T0, &make_intent(100 + i as u64), &make_sim(101 + i as u64)).unwrap();
+            let bundle = make_pending(i as u64 + 1, 101 + i as u64);
+            assert!(tracker.track(permit, bundle));
+        }
+        assert_eq!(tracker.count(), cap);
+        assert_eq!(guard.pending(), cap);
+
+        // Next authorize should fail (pending cap reached)
+        assert!(guard.authorize_send(T0, &make_intent(200), &make_sim(201)).is_err());
+
+        // Reconcile all as missed (head = 200 expires all)
+        let (confirmed, missed) = tracker.reconcile(200, T0, &mut guard, &mut ledger, |_| None);
+        assert_eq!(confirmed, 0);
+        assert_eq!(missed, cap);
+        assert_eq!(tracker.count(), 0);
+        assert_eq!(guard.pending(), 0);
+
+        // Now we can authorize again!
+        let permit = guard.authorize_send(T0, &make_intent(300), &make_sim(301)).unwrap();
+        let bundle = make_pending(100, 301);
+        assert!(tracker.track(permit, bundle));
+        assert_eq!(tracker.count(), 1);
+    }
+
+    // --- Receipt confirmation with positive & negative realized PnL ---
+    #[test]
+    fn receipt_confirmation_positive_and_negative_pnl() {
+        let dir = TempDir::new("pnl");
+        let mut guard = make_guard(&dir);
+        let mut ledger = Ledger::open(dir.path()).unwrap();
+        let mut tracker = PendingBundleTracker::new();
+
+        // Track a bundle
+        let permit = guard.authorize_send(T0, &make_intent(100), &make_sim(101)).unwrap();
+        let bundle = make_pending(1, 101);
+        let tx_hash = bundle.tx_hashes[0];
+        tracker.track(permit, bundle);
+
+        // Confirm with positive PnL (post balances higher than pre)
+        let (confirmed, missed) = tracker.reconcile(101, T0, &mut guard, &mut ledger, |h| {
+            if *h == tx_hash {
+                Some(ReceiptInfo {
+                    block_number: 101,
+                    tx_success: true,
+                    gas_used: 300_000,
+                    effective_gas_price_wei: 2_000_000_000,
+                    coinbase_bid_wei: 5_000_000_000_000_000,
+                    post_eth_wei: ETH + ETH / 100, // gained 0.01 ETH
+                    post_weth_wei: ETH,
+                })
+            } else {
+                None
+            }
+        });
+        assert_eq!(confirmed, 1);
+        assert_eq!(missed, 0);
+        assert!(guard.daily_realized_pnl_wei() > 0);
+
+        // Track another bundle for negative PnL
+        let permit2 = guard.authorize_send(T0, &make_intent(200), &make_sim(201)).unwrap();
+        let bundle2 = make_pending(2, 201);
+        let tx_hash2 = bundle2.tx_hashes[0];
+        tracker.track(permit2, bundle2);
+
+        let (confirmed, _) = tracker.reconcile(201, T0, &mut guard, &mut ledger, |h| {
+            if *h == tx_hash2 {
+                Some(ReceiptInfo {
+                    block_number: 201,
+                    tx_success: false,
+                    gas_used: 300_000,
+                    effective_gas_price_wei: 2_000_000_000,
+                    coinbase_bid_wei: 0,
+                    post_eth_wei: ETH / 2, // lost 0.5 ETH
+                    post_weth_wei: ETH,
+                })
+            } else {
+                None
+            }
+        });
+        assert_eq!(confirmed, 1);
+        // PnL should now be negative (lost more than gained)
+        assert!(guard.daily_realized_pnl_wei() < 0);
+    }
+
+    // --- Missed bundle expiry ---
+    #[test]
+    fn missed_bundle_expiry() {
+        let dir = TempDir::new("expiry");
+        let mut guard = make_guard(&dir);
+        let mut ledger = Ledger::open(dir.path()).unwrap();
+        let mut tracker = PendingBundleTracker::new();
+
+        let permit = guard.authorize_send(T0, &make_intent(100), &make_sim(101)).unwrap();
+        tracker.track(permit, make_pending(1, 101));
+
+        // Head advances past target but no receipt found
+        let (confirmed, missed) = tracker.reconcile(105, T0, &mut guard, &mut ledger, |_| None);
+        assert_eq!(confirmed, 0);
+        assert_eq!(missed, 1);
+        assert_eq!(tracker.count(), 0);
+        assert_eq!(guard.pending(), 0);
+    }
+
+    // --- Daily loss cap tripping + blocking subsequent sends ---
+    #[test]
+    fn daily_loss_cap_blocks_sends() {
+        let dir = TempDir::new("losscap");
+        let mut guard = SafetyGuard::new(SafetyConfig {
+            max_daily_loss_wei: ETH / 10, // 0.1 ETH loss cap
+            ..SafetyConfig::new(dir.path(), SendMode::DryRun)
+        });
+        let mut ledger = Ledger::open(dir.path()).unwrap();
+        let mut tracker = PendingBundleTracker::new();
+
+        // Submit and confirm with big loss
+        let permit = guard.authorize_send(T0, &make_intent(100), &make_sim(101)).unwrap();
+        let bundle = make_pending(1, 101);
+        let tx_hash = bundle.tx_hashes[0];
+        tracker.track(permit, bundle);
+
+        tracker.reconcile(101, T0, &mut guard, &mut ledger, |h| {
+            if *h == tx_hash {
+                Some(ReceiptInfo {
+                    block_number: 101,
+                    tx_success: false,
+                    gas_used: 300_000,
+                    effective_gas_price_wei: 2_000_000_000,
+                    coinbase_bid_wei: 0,
+                    post_eth_wei: ETH / 2, // lost 0.5 ETH from pre of 1 ETH
+                    post_weth_wei: ETH / 2, // lost 0.5 ETH WETH from pre of 1 ETH
+                })
+            } else {
+                None
+            }
+        });
+
+        // Should now be blocked by daily loss cap
+        assert!(guard.daily_loss_breached());
+        let result = guard.authorize_send(T0, &make_intent(200), &make_sim(201));
+        assert!(result.is_err());
+    }
+
+    // --- Kill switch enforcement ---
+    #[test]
+    fn kill_switch_blocks_tracking() {
+        let dir = TempDir::new("kill");
+        let mut guard = make_guard(&dir);
+        guard.trip_kill();
+        let result = guard.authorize_send(T0, &make_intent(100), &make_sim(101));
+        assert!(result.is_err());
+    }
+
+    // --- Chain reorg invalidation ---
+    #[test]
+    fn chain_reorg_invalidation() {
+        let dir = TempDir::new("reorg");
+        let mut guard = make_guard(&dir);
+        let mut ledger = Ledger::open(dir.path()).unwrap();
+        let mut tracker = PendingBundleTracker::new();
+
+        // Track bundles at blocks 101, 102, 103
+        for i in 0..3u64 {
+            let permit = guard.authorize_send(T0, &make_intent(100 + i), &make_sim(101 + i)).unwrap();
+            tracker.track(permit, make_pending(i + 1, 101 + i));
+        }
+        assert_eq!(tracker.count(), 3);
+        assert_eq!(guard.pending(), 3);
+
+        // Reorg at fork_point=101: invalidates bundles targeting 102, 103
+        let invalidated = tracker.invalidate_reorg(101, T0, &mut guard, &mut ledger);
+        assert_eq!(invalidated, 2);
+        assert_eq!(tracker.count(), 1); // only bundle at 101 remains
+        assert_eq!(guard.pending(), 1);
+    }
+
+    // --- DST: tracker under chaos ---
+    #[test]
+    fn dst_tracker_stress() {
+        let dir = TempDir::new("dst_stress");
+        let mut guard = make_guard(&dir);
+        let mut ledger = Ledger::open(dir.path()).unwrap();
+        let mut tracker = PendingBundleTracker::new();
+        let cap = guard.config().max_pending_bundles;
+
+        let mut total_confirmed = 0usize;
+        let mut total_missed = 0usize;
+        let mut head = 100u64;
+
+        // Run 200 cycles of submit + reconcile
+        for cycle in 0..200u64 {
+            // Try to submit
+            if tracker.count() < cap {
+                if let Ok(permit) = guard.authorize_send(T0 + cycle, &make_intent(head), &make_sim(head + 1)) {
+                    tracker.track(permit, make_pending(cycle + 1, head + 1));
+                }
+            }
+
+            // Advance head every 2 cycles
+            if cycle % 2 == 1 {
+                head += 1;
+                let (c, m) = tracker.reconcile(head, T0 + cycle, &mut guard, &mut ledger, |h| {
+                    // 50% chance of landing
+                    if h.0[0] % 2 == 0 {
+                        Some(ReceiptInfo {
+                            block_number: head,
+                            tx_success: true,
+                            gas_used: 200_000,
+                            effective_gas_price_wei: 2_000_000_000,
+                            coinbase_bid_wei: 1_000_000_000_000_000,
+                            post_eth_wei: ETH + ETH / 1000,
+                            post_weth_wei: ETH,
+                        })
+                    } else {
+                        None
+                    }
+                });
+                total_confirmed += c;
+                total_missed += m;
+            }
+
+            // Occasional reorg
+            if cycle % 50 == 25 && head > 5 {
+                tracker.invalidate_reorg(head - 2, T0 + cycle, &mut guard, &mut ledger);
+            }
+
+            // Invariants
+            assert!(tracker.count() <= MAX_PENDING_BUNDLES);
+            assert_eq!(tracker.count(), guard.pending());
+        }
+
+        // Clean up remaining
+        let (c, m) = tracker.reconcile(head + 100, T0 + 300, &mut guard, &mut ledger, |_| None);
+        total_confirmed += c;
+        total_missed += m;
+        assert_eq!(tracker.count(), 0);
+        assert_eq!(guard.pending(), 0);
+        assert!(total_confirmed + total_missed > 0, "DST exercised bundles");
+    }
+}

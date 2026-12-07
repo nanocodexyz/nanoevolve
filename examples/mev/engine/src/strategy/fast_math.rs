@@ -607,7 +607,11 @@ impl<M: VenueMath> VenueMath for HybridMath<'_, M> {
 
     #[inline]
     fn apply(&self, pool: &mut PoolEntry, edge: &Edge, amount_in: U256, amount_out: U256) {
-        self.0.apply(pool, edge, amount_in, amount_out)
+        let safe_out = match &pool.data {
+            PoolData::UniV3(_) | PoolData::UniV4(_) => amount_out.min(self.0.quote(pool, edge, amount_in)),
+            _ => amount_out,
+        };
+        self.0.apply(pool, edge, amount_in, safe_out)
     }
 
     #[inline]

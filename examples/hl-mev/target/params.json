@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "min_profit_wei": 100000000000000,
+  "max_priority_fee_gwei": 50.0,
+  "screen_threshold": -0.0002,
+  "max_gas": 500000,
+  "l1_staleness_blocks": 10,
+  "cross_domain_haircut_bps": 5.0,
+  "daily_loss_cap_wei": 1000000000000000000,
+  "pga_bid_fraction": 0.35,
+  "l1_min_spot_raw": 0,
+  "l1_max_spot_raw": 0
+}

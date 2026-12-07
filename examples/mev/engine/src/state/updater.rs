@@ -360,6 +360,17 @@ impl GraphUpdater {
                         out.overflowed = true;
                     }
                 }
+                // Propagate fwToken backing overlays to sibling Ring V2 pools sharing the same fwToken.
+                // This ensures that when one Ring V2 pool's backing changes (via wrap/unwrap Transfer),
+                // all sibling pools using the same fwToken get consistent backing without hot-path allocs.
+                if let Some(p) = graph.pools[pidx].as_ref() {
+                    if matches!(p.data, PoolData::RingV2(_)) {
+                        propagate_ring_siblings(
+                            &self.ring_pools, &self.edge_start, &self.edge_len,
+                            graph, pidx, out, &mut self.marks,
+                        );
+                    }
+                }
             }
         }
     }
@@ -638,6 +649,76 @@ impl GraphUpdater {
     fn refresh_edges(&self, graph: &mut PoolGraph, pidx: usize) {
         let (start, len) = (self.edge_start[pidx] as usize, self.edge_len[pidx] as usize);
         refresh_edge_range(graph, pidx, start, len);
+    }
+}
+
+/// Propagates fwToken backing overlays from a source Ring V2 pool to all sibling Ring V2 pools
+/// sharing the same fwToken, then marks them in the UpdateResult. ZERO heap allocations: iterates
+/// the fixed ring_pools table and uses the existing marks bitmap.
+fn propagate_ring_siblings(
+    ring_pools: &[u16; MAX_RING_PAIRS],
+    edge_start: &[u32; MAX_POOLS],
+    edge_len: &[u16; MAX_POOLS],
+    graph: &mut PoolGraph,
+    source_pidx: usize,
+    out: &mut UpdateResult,
+    marks: &mut [u64; MARK_WORDS],
+) {
+    let Some(source) = graph.pools[source_pidx].as_ref() else { return };
+    let PoolData::RingV2(source_state) = &source.data else { return };
+    let fw0 = source_state.fw0;
+    let fw1 = source_state.fw1;
+    let backing0 = source_state.backing0;
+    let backing1 = source_state.backing1;
+    let token0_addr = source.token0_addr;
+    let token1_addr = source.token1_addr;
+
+    for k in 0..MAX_RING_PAIRS {
+        let pidx = ring_pools[k] as usize;
+        if pidx == EMPTY as usize {
+            break;
+        }
+        if pidx == source_pidx {
+            continue;
+        }
+        let Some(p) = graph.pools[pidx].as_ref() else { continue };
+        let PoolData::RingV2(s) = &p.data else { continue };
+        // Check if this sibling shares an fwToken with the source pool.
+        // An fwToken wraps one specific underlying, so we match (fwToken address, underlying address).
+        let shares_fw0_as_0 = s.fw0 == fw0 && p.token0_addr == token0_addr;
+        let shares_fw1_as_1 = s.fw1 == fw1 && p.token1_addr == token1_addr;
+        let shares_fw0_as_1 = s.fw1 == fw0 && p.token1_addr == token0_addr;
+        let shares_fw1_as_0 = s.fw0 == fw1 && p.token0_addr == token1_addr;
+        let any_shared = shares_fw0_as_0 || shares_fw1_as_1 || shares_fw0_as_1 || shares_fw1_as_0;
+        if !any_shared {
+            continue;
+        }
+        let PoolData::RingV2(ms) = &mut graph.pool_mut(PoolId(pidx as u16)).data else { unreachable!() };
+        if shares_fw0_as_0 {
+            ms.backing0 = backing0;
+        }
+        if shares_fw1_as_1 {
+            ms.backing1 = backing1;
+        }
+        if shares_fw0_as_1 {
+            ms.backing1 = backing0;
+        }
+        if shares_fw1_as_0 {
+            ms.backing0 = backing1;
+        }
+        let (start, len) = (edge_start[pidx] as usize, edge_len[pidx] as usize);
+        refresh_edge_range(graph, pidx, start, len);
+        // Mark this sibling as touched
+        let (w, b) = (pidx / 64, 1u64 << (pidx % 64));
+        if marks[w] & b == 0 {
+            marks[w] |= b;
+            if out.count < MAX_TOUCHED_POOLS {
+                out.touched[out.count] = PoolId(pidx as u16);
+                out.count += 1;
+            } else {
+                out.overflowed = true;
+            }
+        }
     }
 }
 

@@ -1,0 +1,53 @@
+{
+  "name": "hl-mev",
+  "description": "HyperLiquid MEV bot: 7-venue arbitrage with DST, 0-alloc, PGA",
+  "evaluate": "python3 evaluate.py {params}",
+  "params": "params.json",
+  "scenarios": "scenarios.json",
+  "holdout": "holdout.json",
+  "evolve": {
+    "population": 20,
+    "generations": 50,
+    "mutation_rate": 0.15,
+    "crossover_rate": 0.6,
+    "elite_count": 3,
+    "fields": [
+      {
+        "name": "min_profit_wei",
+        "min": 10000000000000,
+        "max": 10000000000000000,
+        "type": "integer"
+      },
+      {
+        "name": "max_priority_fee_gwei",
+        "min": 10,
+        "max": 500,
+        "type": "float"
+      },
+      {
+        "name": "screen_threshold",
+        "min": -0.1,
+        "max": -0.0001,
+        "type": "float"
+      },
+      {
+        "name": "max_gas",
+        "min": 200000,
+        "max": 2000000,
+        "type": "integer"
+      },
+      {
+        "name": "cross_domain_haircut_bps",
+        "min": 10,
+        "max": 200,
+        "type": "float"
+      },
+      {
+        "name": "pga_bid_fraction",
+        "min": 0.1,
+        "max": 0.9,
+        "type": "float"
+      }
+    ]
+  }
+}

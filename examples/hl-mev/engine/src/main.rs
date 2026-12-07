@@ -1,0 +1,152 @@
+//! hl-mev CLI: backtest, dst, shadow, pack subcommands.
+
+use std::env;
+use std::fs;
+use std::process;
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        eprintln!("Usage: hl-mev <backtest|dst|shadow|pack> [options]");
+        process::exit(1);
+    }
+    match args[1].as_str() {
+        "backtest" => cmd_backtest(&args[2..]),
+        "dst" => cmd_dst(&args[2..]),
+        "shadow" => cmd_shadow(&args[2..]),
+        "pack" => cmd_pack(&args[2..]),
+        other => { eprintln!("Unknown command: {other}"); process::exit(1); }
+    }
+}
+
+fn cmd_backtest(args: &[String]) {
+    let mut scenarios_path = String::new();
+    let mut params_path = String::new();
+    let mut json_output = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--scenarios" => { i += 1; scenarios_path = args[i].clone(); }
+            "--params" => { i += 1; params_path = args[i].clone(); }
+            "--json" => { json_output = true; }
+            _ => {}
+        }
+        i += 1;
+    }
+    if scenarios_path.is_empty() {
+        eprintln!("backtest: --scenarios required");
+        process::exit(1);
+    }
+    let sd = fs::read_to_string(&scenarios_path).expect("read scenarios");
+    let scenario: hl_mev::backtest::ScenarioFile = serde_json::from_str(&sd).expect("parse");
+    let params = if params_path.is_empty() {
+        hl_mev::strategy::StrategyParams::default()
+    } else {
+        serde_json::from_str(&fs::read_to_string(&params_path).expect("read")).expect("parse")
+    };
+    let m = hl_mev::backtest::run_backtest(&scenario, &params);
+    if json_output {
+        println!("{}", serde_json::to_string_pretty(&m).unwrap());
+    } else {
+        println!("=== HyperLiquid MEV Backtest ===");
+        println!("blocks: {} (small={}, big={})", m.blocks, m.small_blocks, m.big_blocks);
+        println!("opportunities: {}", m.opportunities);
+        println!("trades: attempted={} won={} rate={:.2}%", m.trades_attempted, m.trades_won, m.win_rate*100.0);
+        println!("gross_pnl_usd: {:.4}", m.gross_pnl_usd);
+        println!("gas_cost_usd: {:.4}", m.gas_cost_usd);
+        println!("pga_tip_usd: {:.4}", m.pga_tip_usd);
+        println!("revert_cost_usd: {:.4}", m.revert_cost_usd);
+        println!("hypercore_fee_usd: {:.4}", m.hypercore_fee_usd);
+        println!("net_pnl_usd: {:.4}", m.net_pnl_usd);
+        println!("net_pnl_hype: {:.6}", m.net_pnl_hype);
+        println!("sharpe: {:.4}", m.sharpe_ratio);
+        println!("max_drawdown_usd: {:.4}", m.max_drawdown_usd);
+        println!("evm_only_pnl: {:.4}", m.evm_only_pnl_usd);
+        println!("cross_domain_pnl: {:.4}", m.cross_domain_pnl_usd);
+        println!("p50_plan_us: {}", m.p50_plan_us);
+        println!("p99_plan_us: {}", m.p99_plan_us);
+    }
+}
+
+fn cmd_dst(args: &[String]) {
+    let mut seeds = 25usize;
+    let mut ticks = 500usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seeds" => { i += 1; seeds = args[i].parse().unwrap(); }
+            "--ticks" => { i += 1; ticks = args[i].parse().unwrap(); }
+            _ => {}
+        }
+        i += 1;
+    }
+    let cfg = hl_mev::dst::hl_dst::DstConfig { seeds, ticks, ..Default::default() };
+    println!("DST: {} seeds x {} ticks", seeds, ticks);
+    let (reports, digest) = hl_mev::dst::hl_dst::run_dst(&cfg);
+    let (mut opps, mut plans, mut rpc, mut reorgs, mut viol) = (0u64,0u64,0u64,0u64,0u64);
+    for r in &reports { opps += r.opportunities_found; plans += r.plans_executed; rpc += r.rpc_timeouts; reorgs += r.reorgs; viol += r.invariant_violations; }
+    println!("opportunities={} plans={} rpc_timeouts={} reorgs={} violations={}", opps, plans, rpc, reorgs, viol);
+    println!("digest: 0x{:016x}", digest);
+    assert_eq!(viol, 0, "violations!");
+}
+
+fn cmd_shadow(args: &[String]) {
+    let mut rpc = "https://rpc.hyperliquid.xyz/evm".to_string();
+    let mut blocks = 10usize;
+    let mut data_dir = "/tmp/hl_shadow".to_string();
+    let mut params_path = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rpc" => { i += 1; rpc = args[i].clone(); }
+            "--blocks" => { i += 1; blocks = args[i].parse().unwrap(); }
+            "--data" => { i += 1; data_dir = args[i].clone(); }
+            "--params" => { i += 1; params_path = args[i].clone(); }
+            _ => {}
+        }
+        i += 1;
+    }
+    fs::create_dir_all(&data_dir).ok();
+    let params = if params_path.is_empty() { hl_mev::strategy::StrategyParams::default() }
+    else { serde_json::from_str(&fs::read_to_string(&params_path).unwrap()).unwrap() };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let metrics = rt.block_on(hl_mev::live::run_shadow(&rpc, blocks, &data_dir, &params));
+    println!("shadow: {} blocks, {} opps", metrics.len(), metrics.iter().map(|m| m.opportunities).sum::<usize>());
+}
+
+fn cmd_pack(args: &[String]) {
+    let mut dd = "/tmp/hl_mainnet_data".to_string();
+    let mut oe = String::new();
+    let mut oh = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-dir" => { i += 1; dd = args[i].clone(); }
+            "--out-eval" => { i += 1; oe = args[i].clone(); }
+            "--out-holdout" => { i += 1; oh = args[i].clone(); }
+            _ => {}
+        }
+        i += 1;
+    }
+    if oe.is_empty() || oh.is_empty() { eprintln!("pack: --out-eval and --out-holdout required"); process::exit(1); }
+    let read_json = |name: &str| -> serde_json::Value {
+        let s = fs::read_to_string(format!("{dd}/{name}")).unwrap_or_else(|e| panic!("{name}: {e}"));
+        serde_json::from_str(&s).unwrap_or_else(|e| panic!("{name}: {e}"))
+    };
+    let pools = read_json("pools.json");
+    let be = read_json("blocks_eval.json");
+    let bh = read_json("blocks_holdout.json");
+    let pga = read_json("pga_calibration.json");
+    let hc = read_json("hypercore.json");
+    let nv = serde_json::Value::Null;
+    let mk = |blks: &serde_json::Value| serde_json::json!({
+        "snapshot_block": pools.get("snapshot_block").unwrap_or(&nv),
+        "tokens": pools.get("tokens").unwrap_or(&nv),
+        "pools": pools.get("pools").unwrap_or(&nv),
+        "blocks": blks, "pga": pga, "hypercore": hc
+    });
+    fs::write(&oe, serde_json::to_string(&mk(&be)).unwrap()).expect("write eval");
+    fs::write(&oh, serde_json::to_string(&mk(&bh)).unwrap()).expect("write holdout");
+    println!("eval: {} blocks -> {}", be.as_array().map_or(0,|a|a.len()), oe);
+    println!("holdout: {} blocks -> {}", bh.as_array().map_or(0,|a|a.len()), oh);
+}

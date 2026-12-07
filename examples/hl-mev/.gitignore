@@ -1,0 +1,12 @@
+# Build
+engine/target/
+__pycache__/
+
+# Logs
+*.log
+*.jsonl
+
+# IDE
+.idea/
+.vscode/
+*.swp

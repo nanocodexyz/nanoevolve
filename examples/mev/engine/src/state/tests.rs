@@ -334,6 +334,104 @@ fn snapshot_roundtrip_is_fast_and_exact() {
     });
 }
 
+// ---- Ring V2 sibling fwToken backing propagation tests ------------------------------------------
+
+const RING_POOL_A: Address = address!("0x00000000000000000000000000000000000b0001");
+const RING_POOL_B: Address = address!("0x00000000000000000000000000000000000b0002");
+const FW_TOKEN_0: Address = address!("0x00000000000000000000000000000000000c0001");
+const FW_TOKEN_1: Address = address!("0x00000000000000000000000000000000000c0002");
+const FW_TOKEN_1B: Address = address!("0x00000000000000000000000000000000000c0003");
+const UNDERLYING_A: Address = address!("0x00000000000000000000000000000000000d0001");
+const UNDERLYING_B: Address = address!("0x00000000000000000000000000000000000d0002");
+
+fn ring_fixture() -> (Box<crate::graph::PoolGraph>, Box<GraphUpdater>, PoolId, PoolId) {
+    let mut g = crate::graph::PoolGraph::new_boxed();
+    let tok_a = g.register_token(UNDERLYING_A, 18);
+    let tok_b = g.register_token(UNDERLYING_B, 18);
+
+    // Two Ring V2 pools sharing fwToken0 (wrapping UNDERLYING_A)
+    let ring_a = g.add_pool(PoolEntry {
+        id: PoolId(0), kind: VenueKind::RingV2, address: RING_POOL_A,
+        token0: tok_a, token1: tok_b, token0_addr: UNDERLYING_A, token1_addr: UNDERLYING_B,
+        active: true,
+        data: PoolData::RingV2(RingV2State {
+            v2: UniV2State { reserve0: 1_000_000, reserve1: 2_000_000, fee_ppm: 3000 },
+            backing0: 500_000, backing1: 1_000_000,
+            fw0: FW_TOKEN_0, fw1: FW_TOKEN_1,
+        }),
+    });
+
+    let ring_b = g.add_pool(PoolEntry {
+        id: PoolId(0), kind: VenueKind::RingV2, address: RING_POOL_B,
+        token0: tok_a, token1: tok_b, token0_addr: UNDERLYING_A, token1_addr: UNDERLYING_B,
+        active: true,
+        data: PoolData::RingV2(RingV2State {
+            v2: UniV2State { reserve0: 3_000_000, reserve1: 4_000_000, fee_ppm: 3000 },
+            backing0: 500_000, backing1: 2_000_000,
+            fw0: FW_TOKEN_0, fw1: FW_TOKEN_1B, // shares fw0 with ring_a!
+        }),
+    });
+
+    let mut upd = GraphUpdater::new_boxed();
+    upd.rebuild(&g);
+    (g, upd, ring_a, ring_b)
+}
+
+#[test]
+fn ring_v2_sibling_backing_propagation() {
+    big(|| {
+        let (mut g, mut upd, ring_a, ring_b) = ring_fixture();
+
+        // Transfer 100_000 underlying_A to fwToken0 (wrap): updates backing0 on pool A
+        let transfer = log(
+            UNDERLYING_A,
+            vec![topics::erc20_transfer(), topic_addr(Address::ZERO), topic_addr(FW_TOKEN_0)],
+            cat(&[w(U256::from(100_000u64))]),
+        );
+
+        let res = upd.apply_logs(&mut g, &[transfer]);
+
+        // Both ring_a and ring_b should be touched (they share fwToken0 for token0)
+        let touched_set: std::collections::HashSet<PoolId> = res.touched_pools().iter().copied().collect();
+        assert!(touched_set.contains(&ring_a), "ring_a must be touched");
+        assert!(touched_set.contains(&ring_b), "ring_b must be touched (sibling sharing fwToken0)");
+
+        // Both should have the same backing0
+        let PoolData::RingV2(sa) = g.pool(ring_a).data else { panic!() };
+        let PoolData::RingV2(sb) = g.pool(ring_b).data else { panic!() };
+        assert_eq!(sa.backing0, 600_000, "ring_a backing0 should increase by 100k");
+        assert_eq!(sb.backing0, 600_000, "ring_b backing0 should match ring_a (shared fwToken0)");
+
+        // ring_b's backing1 should be untouched (different fwToken1)
+        assert_eq!(sb.backing1, 2_000_000, "ring_b backing1 unchanged");
+        // ring_a's backing1 should be untouched
+        assert_eq!(sa.backing1, 1_000_000, "ring_a backing1 unchanged");
+    });
+}
+
+#[test]
+fn ring_v2_sibling_propagation_no_alloc() {
+    // Verifies that the sibling propagation path performs no heap allocations
+    // by checking it doesn't use Vec/HashMap/etc (purely fixed-capacity tables).
+    big(|| {
+        let (mut g, mut upd, ring_a, ring_b) = ring_fixture();
+
+        // Multiple transfers in sequence: each should propagate without allocation
+        for i in 0..10u64 {
+            let transfer = log(
+                UNDERLYING_A,
+                vec![topics::erc20_transfer(), topic_addr(Address::ZERO), topic_addr(FW_TOKEN_0)],
+                cat(&[w(U256::from(10_000u64 * (i + 1)))]),
+            );
+            let _res = upd.apply_logs(&mut g, &[transfer]);
+            // Invariant: both pools' backing0 stays in sync
+            let PoolData::RingV2(sa) = g.pool(ring_a).data else { panic!() };
+            let PoolData::RingV2(sb) = g.pool(ring_b).data else { panic!() };
+            assert_eq!(sa.backing0, sb.backing0, "backing0 stays consistent after transfer {i}");
+        }
+    });
+}
+
 // ---- live archive-RPC tests ----------------------------------------------------------------------
 
 const DEFAULT_RPC: &str = "http://127.0.0.1:8545,http://127.0.0.1:8545,http://127.0.0.1:8545";

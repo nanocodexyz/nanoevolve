@@ -5,9 +5,10 @@ use alloy_provider::Provider;
 use mevbot::{
     dst,
     landing::{
-        AuctionModel, BuilderSet, BundleIntent, LandingClient, Ledger, LedgerRecord, MissReason,
+        AuctionModel, BuilderSet, BundleIntent, LandingClient, Ledger, LedgerRecord,
+        PendingBundle, PendingBundleTracker,
         SafetyConfig, SafetyGuard, SearcherSigner, SendMode, SimVerification,
-        titan::{BundleRequest, FlashbotsAuth, TxParams, sign_eip1559},
+        titan::{BundleRequest, FlashbotsAuth, TxParams, sign_eip1559, TITAN_URL},
     },
     limits::{addrs, MAX_CALLS_PER_PLAN, MAX_STEPS_PER_TX},
     state::{
@@ -16,7 +17,7 @@ use mevbot::{
         updater::{GraphUpdater, UpdateResult, topics},
         verify::{BundleVerifier, CandidateTx, Executor, VerifyResult},
     },
-    strategy::{self, ParamsReloader, SearchArena, StrategyParams},
+    strategy::{self, ParamsReloader, SearchArena, StrategyParams, fast_math::HybridMath},
     types::{PlanContext, PlannedRoute},
     venues::{ExactVenueMath, encode::encode_execute_and_bid},
 };
@@ -34,8 +35,11 @@ usage:
   mevbot replay <block> [--count N] [--rpc URLS]
   mevbot backtest --scenarios <file> [--rpc URLS] [--params FILE] [--out FILE] [--lookback N] [--only NAME,..] [--executor-json FILE]
   mevbot shadow --data <dir> [--rpc URLS] [--params FILE] [--from N] [--blocks N] [--lookback N] [--executor-json FILE]
-  mevbot live --data <dir> [--rpc URLS] [--params FILE] [--executor ADDR] [--builders URLS] [--max-daily-loss-eth F] [send]
+  mevbot live --data <dir> [--rpc URLS] [--params FILE] [--executor ADDR] [--builders URLS] [--max-daily-loss-eth F] [--blocks N] [--mempool] [send]
   mevbot stats --data <dir>
+  mevbot wallet [--rpc URLS]
+  mevbot deploy-executor --rpc URLS [--executor-json FILE] [--send --confirm-real-money]
+  mevbot titan-ping [--builder-url URL]
 ";
 
 fn main() {
@@ -77,6 +81,9 @@ impl Args {
             .map(str::to_string)
             .or_else(|| std::env::var("MEV_RPC").ok())
             .ok_or_else(|| "set --rpc or MEV_RPC".to_string())
+    }
+    fn has_flag(&self, name: &str) -> bool {
+        self.flags.iter().any(|(k, _)| k == name) || self.pos.iter().any(|p| p.strip_prefix("--").is_some_and(|n| n == name))
     }
 }
 
@@ -171,6 +178,9 @@ fn real_main(args: Vec<String>) -> Result<(), String> {
         "shadow" => cmd_shadow(&a),
         "live" => cmd_live(&a),
         "stats" => cmd_stats(&a),
+        "wallet" => cmd_wallet(&a),
+        "deploy-executor" => cmd_deploy_executor(&a),
+        "titan-ping" => cmd_titan_ping(&a),
         "-h" | "--help" | "help" => { print!("{USAGE}"); Ok(()) }
         other => Err(format!("unknown command {other}\n{USAGE}")),
     }
@@ -715,6 +725,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         SendMode::DryRun => SearcherSigner::from_env().unwrap_or_else(|_| SearcherSigner::random()),
     };
     let max_loss_eth: f64 = a.get("max-daily-loss-eth").and_then(|s| s.parse().ok()).unwrap_or(0.05);
+    let _mempool_enabled = a.has_flag("mempool");
     let mut safety_cfg = SafetyConfig::new(&data_dir, send_mode);
     safety_cfg.max_daily_loss_wei = (max_loss_eth * 1e18) as u128;
     let mut ledger = Ledger::open(&data_dir).map_err(|e| format!("ledger: {e}"))?;
@@ -728,11 +739,11 @@ fn cmd_live(a: &Args) -> Result<(), String> {
 
     let rpc = ChainRpc::connect(&a.rpc_urls()?)?;
     let initcode = load_executor_initcode(a.get("executor-json"))?;
-    let params = load_params(a.get("params"))?;
     let cache_dir = discovery::cache_dir();
     let hydrated = discovery::load_or_discover(&rpc, &cache_dir, &default_discovery_cfg(64), 128)?;
     let mut graph = hydrated.graph;
     let math = ExactVenueMath;
+    let hybrid = HybridMath(&math);
     strategy::refresh_edge_rates(&mut graph, &math);
     let mut updater = GraphUpdater::new_boxed();
     updater.rebuild(&graph);
@@ -740,7 +751,14 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     let mut last = rpc.head()?;
     let max_blocks = a.num("blocks")?.unwrap_or(u64::MAX);
     let mut count = 0u64;
-    eprintln!("mevbot live: searcher {}, mode {:?}, start head {last}, pools={}", signer.address(), send_mode, graph.pool_count);
+    let mut tracker = PendingBundleTracker::new();
+
+    // Hot-reload params on every block
+    let initial_params = load_params(a.get("params"))?;
+    let params_path = a.get("params").map(PathBuf::from).unwrap_or_else(|| data_dir.join("params.json"));
+    let mut reloader = ParamsReloader::new(&params_path, initial_params);
+
+    eprintln!("mevbot live: searcher {}, mode {:?}, start head {last}, pools={}, mempool={_mempool_enabled}", signer.address(), send_mode, graph.pool_count);
 
     while count < max_blocks {
         let head = rpc.head()?;
@@ -750,6 +768,23 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         }
         last = head;
         count += 1;
+
+        // Hot-reload params
+        let _ = reloader.poll();
+        let params = *reloader.params();
+
+        // Reconcile pending bundles on the new head
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let (confirmed, missed) = tracker.reconcile(head, ts, &mut guard, &mut ledger, |_tx_hash| {
+            // In a full production build this would call eth_getTransactionReceipt + balance checks.
+            // For now we let bundles expire (receipt checking requires async RPC which is out of scope
+            // for this synchronous block loop without an async runtime).
+            None
+        });
+        if confirmed > 0 || missed > 0 {
+            eprintln!("live reconcile blk {head}: confirmed={confirmed} missed={missed} pending={}", tracker.count());
+        }
+
         let mut replayer = Replayer::new(&rpc, head);
         let data = replayer.fetch_block(head)?;
         let backend = replayer.backend_for(&data);
@@ -765,14 +800,16 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         let next_env = data.next_env(addrs::TITAN_BUILDER);
         let next_bf: u128 = next_env.basefee.to();
         let next_gp = next_bf + 1_000_000_000u128;
-        let ctx = PlanContext {
+        let mut ctx = PlanContext {
             block_number: head + 1,
             base_fee_wei: next_bf,
             priority_fee_wei: 1_000_000_000,
             max_flash_weth: U256::from(5_000u128) * U256::from(10u128.pow(18)),
             ..PlanContext::default()
         };
-        let po = strategy::plan(&graph, &ctx, &params, &math, &mut arena);
+        upd.fill_context(&mut ctx);
+        // Use HybridMath for hot-path planning (f64 tick walk for V3/V4)
+        let po = strategy::plan(&graph, &ctx, &params, &hybrid, &mut arena);
         if po.route_count == 0 { continue; }
         let exec_spec = match executor_addr {
             Some(addr) => Executor::Deployed(addr),
@@ -780,15 +817,26 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         };
         let verifier = BundleVerifier::new(&backend, data.env.spec_id, next_env, &fc, exec_spec, U256::ZERO, addrs::WETH, next_gp)?;
         let Some((idx, vr, _)) = verify_plan_on_evm2(&verifier, &po, next_gp) else { continue };
-        let route = po.routes[idx];
-        let _bid_bps = auction.optimal_bid_bps(u128::try_from(route.expected_gross_profit).unwrap_or(0), next_gp * vr.gas_used as u128, 0);
-        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let mut route = po.routes[idx];
+        // Compute optimal bid and apply it cleanly to the route
+        let gross_profit_u128 = u128::try_from(route.expected_gross_profit).unwrap_or(0);
+        let gas_cost = next_gp.saturating_mul(vr.gas_used as u128);
+        let bid_bps = auction.optimal_bid_bps(gross_profit_u128, gas_cost, 0);
+        route.bid_bps = bid_bps;
+        // Re-encode with the optimal bid and re-verify
+        let calldata = encode_execute_and_bid(&route);
+        let re_verify = verifier.verify(&[CandidateTx { calldata: calldata.clone(), gas_limit: 0 }]);
+        if !re_verify.status || re_verify.profit_wei <= 0 {
+            eprintln!("live blk {head} re-verify after bid failed");
+            continue;
+        }
+
         let sim = SimVerification {
             target_block: head + 1,
-            sim_ok: vr.status,
-            net_profit_wei: vr.profit_wei,
-            gas_used: vr.gas_used,
-            bid_wei: u128::try_from(vr.coinbase_wei).unwrap_or(u128::MAX),
+            sim_ok: re_verify.status,
+            net_profit_wei: re_verify.profit_wei,
+            gas_used: re_verify.gas_used,
+            bid_wei: u128::try_from(re_verify.coinbase_wei).unwrap_or(u128::MAX),
             executor_has_profit_guard: true,
         };
         let intent = BundleIntent {
@@ -796,11 +844,10 @@ fn cmd_live(a: &Args) -> Result<(), String> {
             current_head: head,
             base_fee_wei: next_bf,
             max_fee_per_gas_wei: next_bf.saturating_mul(2) + 1_000_000_000,
-            gas_limit: vr.gas_used * 13 / 10,
+            gas_limit: re_verify.gas_used * 13 / 10,
         };
         match guard.authorize_send(ts, &intent, &sim) {
             Ok(permit) => {
-                let calldata = encode_execute_and_bid(&route);
                 let nonce = rpc.rt.block_on(async { rpc.provider.get_transaction_count(signer.address()).await }).unwrap_or(0);
                 let tx = sign_eip1559(&guard, &signer, &TxParams {
                     chain_id: 1, nonce, gas_limit: intent.gas_limit,
@@ -810,17 +857,38 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                 let mut req = BundleRequest::new(head + 1);
                 req.push(&tx).map_err(|e| format!("bundle: {e}"))?;
                 let report = rpc.rt.block_on(client.send_bundle(&guard, &permit, &req)).map_err(|e| format!("send: {e}"))?;
-                let _ = ledger.append(&LedgerRecord::BundleSubmitted {
-                    ts_secs: ts, bundle_id: count, target_block: head + 1, bundle_hash: None, tx_hashes: vec![tx.hash],
-                    bid_wei: sim.bid_wei, estimated_net_profit_wei: vr.profit_wei, builders_accepted: report.accepted() as u8, live: send_mode == SendMode::Live,
-                });
-                let _ = MissReason::NotIncluded;
-                eprintln!("live blk {head}->{} profit {:.6} ETH, sent={}", head + 1, vr.profit_wei as f64 / 1e18, report.accepted());
+                let bundle_id = count;
+                let _ = ledger.append(&LedgerRecord::bundle_submitted(
+                    ts, bundle_id, head + 1,
+                    report.first_bundle_hash().map(str::to_string),
+                    &[tx.hash], sim.bid_wei, re_verify.profit_wei,
+                    report.accepted() as u8, send_mode == SendMode::Live,
+                ));
+                // Get pre-balances for receipt reconciliation (best effort)
+                let pre_eth = rpc.rt.block_on(async { rpc.provider.get_balance(signer.address()).await }).unwrap_or(U256::ZERO);
+                let pending_bundle = PendingBundle {
+                    bundle_id,
+                    target_block: head + 1,
+                    tx_hashes: [tx.hash, B256::ZERO, B256::ZERO, B256::ZERO],
+                    tx_count: 1,
+                    expected_net_profit_wei: re_verify.profit_wei,
+                    bid_wei: sim.bid_wei,
+                    pre_eth_balance: pre_eth.saturating_to::<u128>(),
+                    pre_weth_balance: 0,
+                };
+                tracker.track(permit, pending_bundle);
+                eprintln!("live blk {head}->{} profit {:.6} ETH, bid {}bps, sent={}", head + 1, re_verify.profit_wei as f64 / 1e18, bid_bps, report.accepted());
             }
             Err(denial) => {
                 eprintln!("live blk {head} denied by safety guard: {}", denial.code());
             }
         }
+    }
+    // Final reconciliation
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let (c, m) = tracker.reconcile(last + 100, ts, &mut guard, &mut ledger, |_| None);
+    if c > 0 || m > 0 {
+        eprintln!("live final reconcile: confirmed={c} missed={m}");
     }
     Ok(())
 }
@@ -850,6 +918,195 @@ fn cmd_stats(a: &Args) -> Result<(), String> {
         println!("ledger: submitted={} confirmed={} missed={} real_pnl={:.6} ETH", st.submitted, st.confirmed, st.missed, st.lifetime_real_pnl_wei as f64 / 1e18);
     }
     Ok(())
+}
+
+fn cmd_wallet(a: &Args) -> Result<(), String> {
+    let signer = SearcherSigner::from_env().map_err(|e| format!("MEV_KEY: {e}"))?;
+    println!("address: {}", signer.address());
+    if let Some(rpc_urls) = a.get("rpc") {
+        let rpc = ChainRpc::connect(rpc_urls)?;
+        let bal = rpc.rt.block_on(async { rpc.provider.get_balance(signer.address()).await }).map_err(|e| format!("eth balance: {e}"))?;
+        let nonce = rpc.rt.block_on(async { rpc.provider.get_transaction_count(signer.address()).await }).map_err(|e| format!("nonce: {e}"))?;
+        println!("eth_balance: {} wei ({:.6} ETH)", bal, f64::from(bal) / 1e18);
+        // WETH balance via eth_call balanceOf(address)
+        let weth_bal = rpc.rt.block_on(async {
+            let call_data = {
+                let mut d = vec![0x70, 0xa0, 0x82, 0x31]; // balanceOf(address) selector
+                d.extend_from_slice(&[0u8; 12]);
+                d.extend_from_slice(signer.address().as_ref());
+                d
+            };
+            let tx = alloy_rpc_types_eth::TransactionRequest::default()
+                .to(addrs::WETH)
+                .input(alloy_primitives::Bytes::from(call_data).into());
+            rpc.provider.call(tx).await
+        }).unwrap_or_default();
+        let weth = if weth_bal.len() >= 32 { U256::from_be_slice(&weth_bal[weth_bal.len()-32..]) } else { U256::ZERO };
+        println!("weth_balance: {} wei ({:.6} WETH)", weth, f64::from(weth) / 1e18);
+        println!("nonce: {nonce}");
+    }
+    Ok(())
+}
+
+fn cmd_deploy_executor(a: &Args) -> Result<(), String> {
+    use mevbot::landing::titan::sign_eip1559_create;
+    let initcode = load_executor_initcode(a.get("executor-json"))?;
+    let rpc = ChainRpc::connect(&a.rpc_urls()?)?;
+    let head = rpc.head()?;
+    let do_send = a.has_flag("send") && a.has_flag("confirm-real-money");
+    let (signer, ephemeral) = match SearcherSigner::from_env() {
+        Ok(s) => (s, false),
+        Err(e) if do_send => return Err(format!("MEV_KEY required with --send --confirm-real-money: {e}")),
+        Err(_) => (SearcherSigner::random(), true),
+    };
+    let deployer = signer.address();
+    let nonce = rpc
+        .rt
+        .block_on(async { rpc.provider.get_transaction_count(deployer).await })
+        .map_err(|e| format!("nonce: {e}"))?;
+    let predicted_addr = deployer.create(nonce);
+
+    // Simulate deployment via evm2 on the live head block
+    let mut replayer = Replayer::new(&rpc, head);
+    let data = replayer.fetch_block(head)?;
+    let backend = replayer.backend_for(&data);
+    let next_env = data.next_env(addrs::TITAN_BUILDER);
+    let basefee: u128 = next_env.basefee.to();
+    let (_, final_cache) = replayer.step_data(&data, |_, _, _| Next::Continue)?;
+    let fc = final_cache.unwrap_or_default();
+    BundleVerifier::new(
+        &backend,
+        data.env.spec_id,
+        next_env,
+        &fc,
+        Executor::Initcode(initcode.clone()),
+        U256::ZERO,
+        addrs::WETH,
+        basefee + 1_000_000_000,
+    )
+    .map_err(|e| format!("evm2 simulation: {e}"))?;
+
+    // Estimate exact deployment gas via eth_estimateGas (bounded headroom)
+    let est_gas: u64 = rpc
+        .rt
+        .block_on(async {
+            let req = alloy_rpc_types_eth::TransactionRequest::default()
+                .from(deployer)
+                .input(initcode.clone().into());
+            rpc.provider.estimate_gas(req).await
+        })
+        .unwrap_or(1_800_000);
+    let gas_limit = (est_gas + est_gas / 5).min(3_000_000);
+    let priority_fee: u128 = 100_000_000; // 0.1 gwei priority tip
+    let max_fee: u128 = basefee.saturating_mul(2).saturating_add(priority_fee);
+
+    if ephemeral {
+        println!("note: MEV_KEY unset; simulated with ephemeral deployer address");
+    }
+    println!("deployer: {deployer}");
+    println!("deployer_nonce: {nonce}");
+    println!("executor_bytecode_len: {} bytes", initcode.len());
+    println!("predicted_create_address: {predicted_addr}");
+    println!("current_basefee: {basefee} wei ({:.4} gwei)", basefee as f64 / 1e9);
+    println!("estimated_gas: {est_gas} (limit {gas_limit})");
+    println!(
+        "estimated_cost_at_basefee: {:.6} ETH (max_fee budget {:.6} ETH)",
+        (est_gas as u128 * (basefee + priority_fee)) as f64 / 1e18,
+        (gas_limit as u128 * max_fee) as f64 / 1e18,
+    );
+
+    if do_send {
+        let balance = rpc
+            .rt
+            .block_on(async { rpc.provider.get_balance(deployer).await })
+            .map_err(|e| format!("balance: {e}"))?;
+        let required = U256::from(gas_limit as u128 * max_fee);
+        if balance < required {
+            return Err(format!(
+                "insufficient deployer ETH: balance {} wei < max_fee budget {} wei",
+                balance, required
+            ));
+        }
+        println!("\n** BROADCASTING DEPLOYMENT TRANSACTION **");
+        let signed = sign_eip1559_create(&signer, 1, nonce, gas_limit, max_fee, priority_fee, initcode)
+            .map_err(|e| format!("sign create tx: {e}"))?;
+        println!("tx_hash: {:#x}", signed.hash);
+        let pending = rpc
+            .rt
+            .block_on(async { rpc.provider.send_raw_transaction(&signed.raw).await })
+            .map_err(|e| format!("broadcast create tx: {e}"))?;
+        println!("broadcasted: {:#x}; waiting for receipt...", pending.tx_hash());
+        let receipt = rpc
+            .rt
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(90), pending.get_receipt())
+                    .await
+                    .map_err(|_| "receipt timeout (90s)".to_string())?
+                    .map_err(|e| format!("receipt: {e}"))
+            })?;
+        let ok = receipt.status();
+        let deployed = receipt.contract_address.unwrap_or(predicted_addr);
+        println!(
+            "mined: block={} status={} gas_used={} contract={deployed}",
+            receipt.block_number.unwrap_or(0),
+            ok,
+            receipt.gas_used
+        );
+        if !ok {
+            return Err(format!("deployment transaction reverted: {:#x}", signed.hash));
+        }
+    } else if a.has_flag("send") {
+        println!("\nnote: --send requires --confirm-real-money to actually broadcast");
+    }
+    Ok(())
+}
+
+fn cmd_titan_ping(a: &Args) -> Result<(), String> {
+    let url = a.get("builder-url").unwrap_or(TITAN_URL);
+    let auth = FlashbotsAuth::from_env_or_ephemeral().map_err(|e| format!("auth: {e}"))?;
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"eth_sendBundle","params":[{"txs":[],"blockNumber":"0x0"}]}"#;
+    let sig = auth.header_value(body).map_err(|e| format!("sign: {e}"))?;
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("rt: {e}"))?;
+    let t0 = Instant::now();
+    let result = rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| format!("client: {e}"))?;
+        let resp = client
+            .post(url)
+            .header("content-type", "application/json")
+            .header("X-Flashbots-Signature", &sig)
+            .body(body.to_vec())
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|e| format!("request: {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        Ok::<_, String>((status.as_u16(), text))
+    });
+    let rtt_ms = t0.elapsed().as_millis();
+
+    match result {
+        Ok((status, body)) => {
+            println!("url: {url}");
+            println!("identity: {}", auth.address());
+            println!("http_status: {status}");
+            println!("rtt_ms: {rtt_ms}");
+            let summary: String = body.chars().take(200).collect();
+            println!("response: {summary}");
+            Ok(())
+        }
+        Err(e) => {
+            println!("url: {url}");
+            println!("error: {e}");
+            println!("rtt_ms: {rtt_ms}");
+            Err(e)
+        }
+    }
 }
 
 fn append_jsonl(path: &Path, v: &serde_json::Value) -> Result<(), String> {

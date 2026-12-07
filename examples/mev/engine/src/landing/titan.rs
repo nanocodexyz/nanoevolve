@@ -303,6 +303,47 @@ pub fn sign_eip1559(guard: &SafetyGuard, signer: &SearcherSigner, p: &TxParams) 
     Ok(SignedTx { hash, raw, gas_limit: p.gas_limit })
 }
 
+/// Build and sign one EIP-1559 contract-creation (TxKind::Create) transaction for executor deployment.
+pub fn sign_eip1559_create(
+    signer: &SearcherSigner,
+    chain_id: u64,
+    nonce: u64,
+    gas_limit: u64,
+    max_fee_per_gas: u128,
+    max_priority_fee_per_gas: u128,
+    initcode: Bytes,
+) -> Result<SignedTx, LandingError> {
+    if chain_id == 0 {
+        return Err(LandingError::BadTx("chain_id is zero"));
+    }
+    if gas_limit == 0 {
+        return Err(LandingError::BadTx("gas_limit is zero"));
+    }
+    if max_fee_per_gas < max_priority_fee_per_gas {
+        return Err(LandingError::BadTx("max_fee_per_gas < max_priority_fee_per_gas"));
+    }
+    if initcode.is_empty() || initcode.len() > MAX_CALLDATA_BYTES {
+        return Err(LandingError::BadTx("initcode empty or too large"));
+    }
+    let mut tx = TxEip1559 {
+        chain_id,
+        nonce,
+        gas_limit,
+        max_fee_per_gas,
+        max_priority_fee_per_gas,
+        to: TxKind::Create,
+        value: U256::ZERO,
+        access_list: Default::default(),
+        input: initcode,
+    };
+    let sig = signer.inner.sign_transaction_sync(&mut tx).map_err(|_| LandingError::Sign)?;
+    let env = TxEnvelope::Eip1559(tx.into_signed(sig));
+    let hash = *env.tx_hash();
+    let raw: Bytes = env.encoded_2718().into();
+    assert!(!raw.is_empty() && raw[0] == 0x02, "EIP-1559 create envelope starts with type byte 0x02");
+    Ok(SignedTx { hash, raw, gas_limit })
+}
+
 // --- bundles -------------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
@@ -460,10 +501,8 @@ impl LandingClient {
         if builders.is_empty() {
             return Err(LandingError::NoBuilders);
         }
-        // Builder endpoints are dialed directly (never through an HTTP proxy): latency matters and
-        // the signed bodies must not transit a middlebox.
+        // Respect HTTPS_PROXY when running in an egress-proxied environment; dials directly when unset.
         let http = reqwest::Client::builder()
-            .no_proxy()
             .tcp_nodelay(true)
             .connect_timeout(Duration::from_millis(REQUEST_TIMEOUT_MS))
             .build()

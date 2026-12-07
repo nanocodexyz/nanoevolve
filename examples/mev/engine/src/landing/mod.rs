@@ -8,11 +8,13 @@
 
 pub mod auction;
 pub mod ledger;
+pub mod live_loop;
 pub mod safety;
 pub mod titan;
 
 pub use auction::{AuctionModel, BidOutcome};
 pub use ledger::{Ledger, LedgerRecord, LedgerStats, MissReason};
+pub use live_loop::{PendingBundle, PendingBundleTracker, ReceiptInfo};
 pub use safety::{BundleIntent, GuardDenial, SafetyConfig, SafetyGuard, SendMode, SendPermit, SimVerification};
 pub use titan::{BuilderKind, BuilderSet, FlashbotsAuth, LandingClient, SearcherSigner};
 
