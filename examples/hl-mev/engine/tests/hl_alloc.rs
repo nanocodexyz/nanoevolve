@@ -302,3 +302,156 @@ fn hip_1_2_3_4_hot_path_allocates_nothing() {
         assert!(plan_out.route_count <= MAX_CYCLES_PER_PLAN);
     });
 }
+
+#[test]
+fn cross_chain_hot_path_allocates_nothing() {
+    on_big_stack(|| {
+        use hl_mev::cross_chain::types::*;
+        use hl_mev::cross_chain::planner;
+
+        // Setup: allocations allowed here
+        let mut state = CrossChainState::new_boxed();
+        state.params = CrossChainParams {
+            eth_gas_price_gwei: 20.0,
+            eth_swap_gas: DEFAULT_ETH_SWAP_GAS,
+            eth_price_usd: 3500.0,
+            max_bid_bps: DEFAULT_MAX_BID_BPS,
+            adverse_bps: DEFAULT_ADVERSE_BPS,
+            max_inventory_usd: 100_000.0,
+            daily_loss_cap_usd: 5_000.0,
+            current_daily_pnl_usd: 0.0,
+            current_inventory_usd: 0.0,
+            now_ms: 1_700_000_000_000,
+        };
+
+        // ETH asset with HL Perp book + ETH AMM pool
+        let mut eth_asset = CrossAsset::default();
+        eth_asset.set_symbol(b"ETH");
+        eth_asset.active = true;
+        eth_asset.has_perp = true;
+        eth_asset.perp_taker_fee_bps = HYPERCORE_TAKER_FEE_BPS;
+        eth_asset.perp_mark_px = 3500.0;
+        eth_asset.perp_oracle_px = 3500.0;
+        eth_asset.perp_funding_rate_8h_bps = 0.5;
+        eth_asset.perp_bid_count = 10;
+        eth_asset.perp_ask_count = 10;
+        for j in 0..10 {
+            eth_asset.perp_bids[j] = XLevel {
+                px: 3499.0 - j as f64 * 0.5,
+                sz: 10.0 + j as f64 * 2.0,
+            };
+            eth_asset.perp_asks[j] = XLevel {
+                px: 3501.0 + j as f64 * 0.5,
+                sz: 10.0 + j as f64 * 2.0,
+            };
+        }
+        eth_asset.eth_pool_count = 1;
+        // Synthetic UniV3 pool: USDC/WETH, base(WETH)=token1, is_base_token0=false
+        // sqrtPriceX96 for ~3400 USDC/ETH
+        let raw_price: f64 = (1.0 / 3400.0) * 1e12; // 10^(18-6) = 10^12
+        let sqrt_p = raw_price.sqrt() * P96_F64;
+        eth_asset.eth_pools[0] = EthPool {
+            sqrt_price_x96_f64: sqrt_p,
+            liquidity: 2.0e19,
+            fee_ppm: 500,
+            base_decimals: 18,
+            quote_decimals: 6,
+            is_base_token0: false,
+            quote_usd_price: 1.0,
+            active: true,
+        };
+
+        // BTC asset
+        let mut btc_asset = CrossAsset::default();
+        btc_asset.set_symbol(b"BTC");
+        btc_asset.active = true;
+        btc_asset.has_perp = true;
+        btc_asset.has_spot = true;
+        btc_asset.perp_taker_fee_bps = HYPERCORE_TAKER_FEE_BPS;
+        btc_asset.perp_mark_px = 95000.0;
+        btc_asset.perp_oracle_px = 95000.0;
+        btc_asset.perp_funding_rate_8h_bps = -0.3;
+        btc_asset.perp_bid_count = 5;
+        btc_asset.perp_ask_count = 5;
+        btc_asset.spot_bid_count = 3;
+        btc_asset.spot_ask_count = 3;
+        btc_asset.spot_mid_px = 94800.0;
+        btc_asset.spot_taker_fee_bps = HYPERCORE_TAKER_FEE_BPS;
+        for j in 0..5 {
+            btc_asset.perp_bids[j] = XLevel { px: 94990.0 - j as f64 * 10.0, sz: 0.5 + j as f64 * 0.2 };
+            btc_asset.perp_asks[j] = XLevel { px: 95010.0 + j as f64 * 10.0, sz: 0.5 + j as f64 * 0.2 };
+        }
+        for j in 0..3 {
+            btc_asset.spot_bids[j] = XLevel { px: 94790.0 - j as f64 * 20.0, sz: 1.0 };
+            btc_asset.spot_asks[j] = XLevel { px: 94810.0 + j as f64 * 20.0, sz: 1.0 };
+        }
+        btc_asset.eth_pool_count = 1;
+        let btc_raw_price: f64 = 95000.0 * 1e2; // 10^(8-6)=10^2, is_base_token0=true
+        let btc_sqrt_p = btc_raw_price.sqrt() * P96_F64;
+        btc_asset.eth_pools[0] = EthPool {
+            sqrt_price_x96_f64: btc_sqrt_p,
+            liquidity: 1.0e15,
+            fee_ppm: 3000,
+            base_decimals: 8,
+            quote_decimals: 6,
+            is_base_token0: true,
+            quote_usd_price: 1.0,
+            active: true,
+        };
+
+        state.add_asset(eth_asset);
+        state.add_asset(btc_asset);
+
+        let mut output = CrossChainOutput::default();
+
+        // === HOT PATH: ZERO ALLOCATIONS ===
+        let before = probe();
+
+        // Run L2 book walking
+        let (vwap_sell, filled_sell) = planner::l2_vwap_sell(
+            &state.assets[0].perp_bids, state.assets[0].perp_bid_count, 5.0);
+        let (vwap_buy, filled_buy) = planner::l2_vwap_buy(
+            &state.assets[0].perp_asks, state.assets[0].perp_ask_count, 5.0);
+
+        // Run ETH AMM math
+        let base_out = planner::eth_amm_buy_base(&state.assets[0].eth_pools[0], 10000.0);
+        let quote_out = planner::eth_amm_sell_base(&state.assets[0].eth_pools[0], 1.0);
+        let mid = planner::eth_pool_mid_price(&state.assets[0].eth_pools[0]);
+
+        // Run delta-neutral profit calculation
+        let dn_profit = planner::delta_neutral_profit(
+            &state.assets[0], &state.assets[0].eth_pools[0], &state.params,
+            1.0, CrossDirection::BuyEthSellHl);
+
+        // Run bridge spot profit calculation
+        let bs_profit = planner::bridge_spot_profit(
+            &state.assets[1], &state.assets[1].eth_pools[0], &state.params,
+            0.1, CrossDirection::BuyEthSellHl);
+
+        // Run optimal size search
+        let (opt_q, opt_p) = planner::find_optimal_size(
+            &state.assets[0], &state.assets[0].eth_pools[0], &state.params,
+            CrossMode::DeltaNeutral, CrossDirection::BuyEthSellHl);
+
+        // Run full scanner
+        planner::scan_all(&state, &mut output);
+
+        // Run scanner again (state updated)
+        state.assets[0].perp_mark_px = 3510.0;
+        state.assets[0].perp_bids[0].px = 3509.0;
+        planner::scan_all(&state, &mut output);
+
+        let after = probe();
+        let allocs = after - before;
+        // === END HOT PATH ===
+
+        assert_eq!(allocs, 0, "cross-chain hot path allocated {allocs} times");
+        assert!(filled_sell > 0.0, "L2 sell must fill");
+        assert!(filled_buy > 0.0, "L2 buy must fill");
+        assert!(vwap_sell > 0.0 && vwap_buy > 0.0, "VWAPs must be positive");
+        assert!(base_out > 0.0, "ETH AMM buy must produce output");
+        assert!(quote_out > 0.0, "ETH AMM sell must produce output");
+        assert!(mid > 0.0, "mid price must be positive");
+        assert!(output.plan_count <= MAX_CROSS_PLANS, "plan count bounded");
+    });
+}

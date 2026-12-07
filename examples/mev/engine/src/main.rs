@@ -9,6 +9,7 @@ use mevbot::{
         PendingBundle, PendingBundleTracker,
         SafetyConfig, SafetyGuard, SearcherSigner, SendMode, SimVerification,
         titan::{BundleRequest, FlashbotsAuth, TxParams, sign_eip1559, TITAN_URL},
+        mempool::{SeenTxRing, PendingFilter, FilteredPending, PoolSnapshot, simulate_victim_on_evm2, encode_victim_raw},
     },
     limits::{addrs, MAX_CALLS_PER_PLAN, MAX_STEPS_PER_TX},
     state::{
@@ -728,7 +729,8 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     let max_bid_bps: u16 = a.get("max-bid-bps").and_then(|s| s.parse().ok()).unwrap_or(1500).min(9900);
     let min_bid_bps: u16 = a.get("min-bid-bps").and_then(|s| s.parse().ok()).unwrap_or(100).min(max_bid_bps);
     let priority_fee_wei: u128 = a.get("priority-fee-wei").and_then(|s| s.parse().ok()).unwrap_or(0);
-    let _mempool_enabled = a.has_flag("mempool");
+    let mempool_enabled = a.get("mempool").map(|v| v == "1" || v == "true").unwrap_or_else(|| a.has_flag("mempool"));
+    let poll_ms: u64 = a.get("poll-ms").and_then(|s| s.parse().ok()).unwrap_or(600).clamp(100, 5_000);
     let mut safety_cfg = SafetyConfig::new(&data_dir, send_mode);
     safety_cfg.max_daily_loss_wei = (max_loss_eth * 1e18) as u128;
     let mut ledger = Ledger::open(&data_dir).map_err(|e| format!("ledger: {e}"))?;
@@ -761,7 +763,12 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     let params_path = a.get("params").map(PathBuf::from).unwrap_or_else(|| data_dir.join("params.json"));
     let mut reloader = ParamsReloader::new(&params_path, initial_params);
 
-    eprintln!("mevbot live: searcher {}, mode {:?}, start head {last}, pools={}, mempool={_mempool_enabled}", signer.address(), send_mode, graph.pool_count);
+    // Mempool backrunning state
+    let mut seen_ring = SeenTxRing::new();
+    let pending_filter = PendingFilter::new(signer.address());
+    let mut pool_snap = PoolSnapshot::new();
+
+    eprintln!("mevbot live: searcher {}, mode {:?}, start head {last}, pools={}, mempool={mempool_enabled}, poll_ms={poll_ms}", signer.address(), send_mode, graph.pool_count);
 
     while count < max_blocks {
         let head = rpc.head()?;
@@ -832,79 +839,256 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         upd.fill_context(&mut ctx);
         // Use HybridMath for hot-path planning (f64 tick walk for V3/V4)
         let po = strategy::plan(&graph, &ctx, &params, &hybrid, &mut arena);
-        if po.route_count == 0 { continue; }
-        let exec_spec = match executor_addr {
-            Some(addr) => Executor::Deployed(addr),
-            None => Executor::Initcode(initcode.clone()),
-        };
-        let verifier = BundleVerifier::new(&backend, data.env.spec_id, next_env, &fc, exec_spec, U256::ZERO, addrs::WETH, next_gp)?;
-        let Some((idx, vr, _)) = verify_plan_on_evm2(&verifier, &po, next_gp) else { continue };
-        let mut route = po.routes[idx];
-        // Skill-first cheap MEV bidding: cap builder share at max_bid_bps (default 15%) instead of overpaying.
-        let gross_profit_u128 = u128::try_from(route.expected_gross_profit).unwrap_or(0);
-        let gas_cost = next_gp.saturating_mul(vr.gas_used as u128);
-        let bid_bps = auction.optimal_bid_bps(gross_profit_u128, gas_cost, 0).clamp(min_bid_bps, max_bid_bps);
-        route.bid_bps = bid_bps;
-        // Re-encode with the optimal bid and re-verify
-        let calldata = encode_execute_and_bid(&route);
-        let re_verify = verifier.verify(&[CandidateTx { calldata: calldata.clone(), gas_limit: 0 }]);
-        if !re_verify.status || re_verify.profit_wei <= 0 {
-            eprintln!("live blk {head} re-verify after bid failed");
-            continue;
+        let tob_routes = po.route_count;
+        let mut tob_sent = 0usize;
+        if po.route_count > 0 {
+            let exec_spec = match executor_addr {
+                Some(addr) => Executor::Deployed(addr),
+                None => Executor::Initcode(initcode.clone()),
+            };
+            let verifier = BundleVerifier::new(&backend, data.env.spec_id, next_env, &fc, exec_spec, U256::ZERO, addrs::WETH, next_gp)?;
+            if let Some((idx, vr, _)) = verify_plan_on_evm2(&verifier, &po, next_gp) {
+                let mut route = po.routes[idx];
+                let gross_profit_u128 = u128::try_from(route.expected_gross_profit).unwrap_or(0);
+                let gas_cost = next_gp.saturating_mul(vr.gas_used as u128);
+                let bid_bps = auction.optimal_bid_bps(gross_profit_u128, gas_cost, 0).clamp(min_bid_bps, max_bid_bps);
+                route.bid_bps = bid_bps;
+                let calldata = encode_execute_and_bid(&route);
+                let re_verify = verifier.verify(&[CandidateTx { calldata: calldata.clone(), gas_limit: 0 }]);
+                if re_verify.status && re_verify.profit_wei > 0 {
+                    let sim = SimVerification {
+                        target_block: head + 1, sim_ok: re_verify.status, net_profit_wei: re_verify.profit_wei,
+                        gas_used: re_verify.gas_used, bid_wei: u128::try_from(re_verify.coinbase_wei).unwrap_or(u128::MAX),
+                        executor_has_profit_guard: true,
+                    };
+                    let intent = BundleIntent {
+                        target_block: head + 1, current_head: head, base_fee_wei: next_bf,
+                        max_fee_per_gas_wei: next_bf.saturating_mul(115) / 100 + priority_fee_wei,
+                        gas_limit: re_verify.gas_used * 12 / 10,
+                    };
+                    match guard.authorize_send(ts, &intent, &sim) {
+                        Ok(permit) => {
+                            let nonce = rpc.rt.block_on(async { rpc.provider.get_transaction_count(signer.address()).await }).unwrap_or(0);
+                            let tx = sign_eip1559(&guard, &signer, &TxParams {
+                                chain_id: 1, nonce, gas_limit: intent.gas_limit,
+                                max_fee_per_gas: intent.max_fee_per_gas_wei, max_priority_fee_per_gas: priority_fee_wei,
+                                to: executor_addr.unwrap_or(verifier.executor()), value: U256::ZERO, input: calldata,
+                            }).map_err(|e| format!("sign: {e}"))?;
+                            let mut req = BundleRequest::new(head + 1);
+                            req.push(&tx).map_err(|e| format!("bundle: {e}"))?;
+                            let report = rpc.rt.block_on(client.send_bundle(&guard, &permit, &req)).map_err(|e| format!("send: {e}"))?;
+                            let bundle_id = count;
+                            let _ = ledger.append(&LedgerRecord::bundle_submitted(
+                                ts, bundle_id, head + 1,
+                                report.first_bundle_hash().map(str::to_string),
+                                &[tx.hash], sim.bid_wei, re_verify.profit_wei,
+                                report.accepted() as u8, send_mode == SendMode::Live,
+                            ));
+                            let pre_eth = rpc.rt.block_on(async { rpc.provider.get_balance(signer.address()).await }).unwrap_or(U256::ZERO);
+                            let pending_bundle = PendingBundle {
+                                bundle_id, target_block: head + 1,
+                                tx_hashes: [tx.hash, B256::ZERO, B256::ZERO, B256::ZERO], tx_count: 1,
+                                expected_net_profit_wei: re_verify.profit_wei, bid_wei: sim.bid_wei,
+                                pre_eth_balance: pre_eth.saturating_to::<u128>(), pre_weth_balance: 0,
+                            };
+                            tracker.track(permit, pending_bundle);
+                            tob_sent += 1;
+                            eprintln!("live blk {head}->{} profit {:.6} ETH, bid {}bps, sent={}", head + 1, re_verify.profit_wei as f64 / 1e18, bid_bps, report.accepted());
+                        }
+                        Err(denial) => {
+                            eprintln!("live blk {head} denied by safety guard: {}", denial.code());
+                        }
+                    }
+                }
+            }
         }
 
-        let sim = SimVerification {
-            target_block: head + 1,
-            sim_ok: re_verify.status,
-            net_profit_wei: re_verify.profit_wei,
-            gas_used: re_verify.gas_used,
-            bid_wei: u128::try_from(re_verify.coinbase_wei).unwrap_or(u128::MAX),
-            executor_has_profit_guard: true,
-        };
-        let intent = BundleIntent {
-            target_block: head + 1,
-            current_head: head,
-            base_fee_wei: next_bf,
-            max_fee_per_gas_wei: next_bf.saturating_mul(115) / 100 + priority_fee_wei,
-            gas_limit: re_verify.gas_used * 12 / 10,
-        };
-        match guard.authorize_send(ts, &intent, &sim) {
-            Ok(permit) => {
-                let nonce = rpc.rt.block_on(async { rpc.provider.get_transaction_count(signer.address()).await }).unwrap_or(0);
-                let tx = sign_eip1559(&guard, &signer, &TxParams {
-                    chain_id: 1, nonce, gas_limit: intent.gas_limit,
-                    max_fee_per_gas: intent.max_fee_per_gas_wei, max_priority_fee_per_gas: priority_fee_wei,
-                    to: executor_addr.unwrap_or(verifier.executor()), value: U256::ZERO, input: calldata,
-                }).map_err(|e| format!("sign: {e}"))?;
-                let mut req = BundleRequest::new(head + 1);
-                req.push(&tx).map_err(|e| format!("bundle: {e}"))?;
-                let report = rpc.rt.block_on(client.send_bundle(&guard, &permit, &req)).map_err(|e| format!("send: {e}"))?;
-                let bundle_id = count;
-                let _ = ledger.append(&LedgerRecord::bundle_submitted(
-                    ts, bundle_id, head + 1,
-                    report.first_bundle_hash().map(str::to_string),
-                    &[tx.hash], sim.bid_wei, re_verify.profit_wei,
-                    report.accepted() as u8, send_mode == SendMode::Live,
-                ));
-                // Get pre-balances for receipt reconciliation (best effort)
-                let pre_eth = rpc.rt.block_on(async { rpc.provider.get_balance(signer.address()).await }).unwrap_or(U256::ZERO);
-                let pending_bundle = PendingBundle {
-                    bundle_id,
-                    target_block: head + 1,
-                    tx_hashes: [tx.hash, B256::ZERO, B256::ZERO, B256::ZERO],
-                    tx_count: 1,
-                    expected_net_profit_wei: re_verify.profit_wei,
-                    bid_wei: sim.bid_wei,
-                    pre_eth_balance: pre_eth.saturating_to::<u128>(),
-                    pre_weth_balance: 0,
+        // --- Mempool backrunning: scan pending txs within the 12-second slot ---
+        let mut pending_scanned = 0usize;
+        let mut victim_hits = 0usize;
+        let mut bundles_sent = 0usize;
+        if mempool_enabled {
+            let slot_start = Instant::now();
+            let slot_deadline = Duration::from_secs(11); // leave 1s margin before next block
+            let poll_interval = Duration::from_millis(poll_ms);
+
+            while slot_start.elapsed() < slot_deadline {
+                // Check for new head: if a new block arrived, break out to process it
+                if let Ok(new_head) = rpc.head() {
+                    if new_head > head {
+                        break;
+                    }
+                }
+
+                // Poll pending block
+                let pending_block: Option<alloy_rpc_types_eth::Block> = rpc.rt.block_on(async {
+                    rpc.provider.raw_request::<_, Option<alloy_rpc_types_eth::Block>>(
+                        "eth_getBlockByNumber".into(),
+                        ("pending", true),
+                    ).await.ok().flatten()
+                });
+
+                let Some(pb) = pending_block else {
+                    std::thread::sleep(poll_interval);
+                    continue;
                 };
-                tracker.track(permit, pending_bundle);
-                eprintln!("live blk {head}->{} profit {:.6} ETH, bid {}bps, sent={}", head + 1, re_verify.profit_wei as f64 / 1e18, bid_bps, report.accepted());
-            }
-            Err(denial) => {
-                eprintln!("live blk {head} denied by safety guard: {}", denial.code());
+
+                let pending_txs: Vec<alloy_rpc_types_eth::Transaction> = pb.transactions.into_transactions().collect();
+                let mut filtered = FilteredPending::default();
+                pending_filter.filter(&pending_txs, next_bf, &mut seen_ring, &mut filtered);
+                pending_scanned += filtered.count;
+
+                // Process each filtered pending tx
+                for fi in 0..filtered.count {
+                    let victim_idx = filtered.indices[fi];
+                    let victim_hash = filtered.hashes[fi];
+                    let victim_tx_rpc = &pending_txs[victim_idx];
+
+                    // Convert RPC tx to replay-compatible Recovered tx for evm2 simulation
+                    let (envelope, signer_addr) = victim_tx_rpc.inner.clone().into_parts();
+                    let victim_recovered = alloy_consensus::transaction::Recovered::new_unchecked(
+                        envelope.map_eip4844(alloy_consensus::TxEip4844::from),
+                        signer_addr,
+                    );
+
+                    // Simulate victim on evm2 atop final_cache (clones, never mutates original)
+                    let sim_result = simulate_victim_on_evm2(
+                        &backend, data.env.spec_id, next_env, &fc, &victim_recovered,
+                    );
+                    let Some((victim_logs, post_victim_cache)) = sim_result else {
+                        continue; // victim reverted or emitted 0 logs
+                    };
+
+                    // Apply victim's logs to graph, check if any tracked pool was touched
+                    let mut victim_upd = UpdateResult::default();
+                    // Save touched pools before applying victim logs
+                    pool_snap.save_touched(&graph, upd.touched_pools());
+                    updater.apply_logs_into(&mut graph, &victim_logs, &mut victim_upd);
+                    if victim_upd.count == 0 {
+                        // Restore and continue: victim didn't touch any tracked pool
+                        pool_snap.restore(&mut graph);
+                        strategy::refresh_pool_edges(&mut graph, &math, upd.touched_pools());
+                        continue;
+                    }
+
+                    // Save the pools the victim touched so we can restore them
+                    let mut victim_snap = PoolSnapshot::new();
+                    victim_snap.save_touched(&graph, victim_upd.touched_pools());
+
+                    // Refresh edges for victim-touched pools and re-plan
+                    strategy::refresh_pool_edges(&mut graph, &math, victim_upd.touched_pools());
+                    let mut victim_ctx = PlanContext {
+                        block_number: head + 1,
+                        base_fee_wei: next_bf,
+                        priority_fee_wei: 0, // mempool bundles use 0 priority fee
+                        max_flash_weth: U256::from(5_000u128) * U256::from(10u128.pow(18)),
+                        ..PlanContext::default()
+                    };
+                    victim_upd.fill_context(&mut victim_ctx);
+                    let victim_po = strategy::plan(&graph, &victim_ctx, &params, &hybrid, &mut arena);
+
+                    // Restore graph: undo victim's pool changes
+                    pool_snap.restore(&mut graph);
+                    victim_snap.restore(&mut graph);
+                    strategy::refresh_pool_edges(&mut graph, &math, victim_upd.touched_pools());
+                    // Also refresh original touched pools
+                    strategy::refresh_pool_edges(&mut graph, &math, upd.touched_pools());
+
+                    if victim_po.route_count == 0 {
+                        continue;
+                    }
+
+                    victim_hits += 1;
+
+                    // Verify on evm2 atop post-victim cache
+                    let exec_spec = match executor_addr {
+                        Some(addr) => Executor::Deployed(addr),
+                        None => Executor::Initcode(initcode.clone()),
+                    };
+                    let victim_verifier = match BundleVerifier::new(
+                        &backend, data.env.spec_id, next_env, &post_victim_cache,
+                        exec_spec, U256::ZERO, addrs::WETH, next_bf.saturating_add(1),
+                    ) {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    };
+                    let Some((v_idx, v_vr, _)) = verify_plan_on_evm2(&victim_verifier, &victim_po, next_bf.saturating_add(1)) else { continue };
+                    let mut v_route = victim_po.routes[v_idx];
+
+                    // Cheap skill-first bidding for mempool bundles
+                    let v_gross = u128::try_from(v_route.expected_gross_profit).unwrap_or(0);
+                    let v_gas_cost = next_bf.saturating_mul(v_vr.gas_used as u128);
+                    let v_bid_bps = auction.optimal_bid_bps(v_gross, v_gas_cost, 0).clamp(min_bid_bps, max_bid_bps);
+                    v_route.bid_bps = v_bid_bps;
+                    v_route.min_profit = U256::from(next_bf.saturating_mul(v_vr.gas_used as u128));
+                    let v_calldata = encode_execute_and_bid(&v_route);
+                    let v_re = victim_verifier.verify(&[CandidateTx { calldata: v_calldata.clone(), gas_limit: 0 }]);
+                    if !v_re.status || v_re.profit_wei <= 0 {
+                        continue;
+                    }
+
+                    // Safety guard check
+                    let v_sim = SimVerification {
+                        target_block: head + 1, sim_ok: v_re.status, net_profit_wei: v_re.profit_wei,
+                        gas_used: v_re.gas_used, bid_wei: u128::try_from(v_re.coinbase_wei).unwrap_or(u128::MAX),
+                        executor_has_profit_guard: true,
+                    };
+                    let v_intent = BundleIntent {
+                        target_block: head + 1, current_head: head, base_fee_wei: next_bf,
+                        max_fee_per_gas_wei: next_bf.saturating_mul(115) / 100,
+                        gas_limit: v_re.gas_used * 12 / 10,
+                    };
+                    let v_ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                    match guard.authorize_send(v_ts, &v_intent, &v_sim) {
+                        Ok(permit) => {
+                            let nonce = rpc.rt.block_on(async { rpc.provider.get_transaction_count(signer.address()).await }).unwrap_or(0);
+                            let our_tx = sign_eip1559(&guard, &signer, &TxParams {
+                                chain_id: 1, nonce, gas_limit: v_intent.gas_limit,
+                                max_fee_per_gas: next_bf.saturating_mul(115) / 100,
+                                max_priority_fee_per_gas: 0,
+                                to: executor_addr.unwrap_or(victim_verifier.executor()),
+                                value: U256::ZERO, input: v_calldata,
+                            }).map_err(|e| format!("sign: {e}"))?;
+
+                            // Build 2-tx bundle: victim first, our arb second
+                            let victim_raw = encode_victim_raw(&victim_recovered);
+                            let mut req = BundleRequest::new(head + 1);
+                            req.push_raw(victim_hash, &victim_raw).map_err(|e| format!("push_raw: {e}"))?;
+                            req.push(&our_tx).map_err(|e| format!("push arb: {e}"))?;
+                            assert_eq!(req.len(), 2, "backrun bundle must be exactly 2 txs");
+                            assert_eq!(*req.txs().first().unwrap() != *req.txs().last().unwrap(), true, "txs must differ");
+
+                            let report = rpc.rt.block_on(client.send_bundle(&guard, &permit, &req)).map_err(|e| format!("send: {e}"))?;
+                            let bundle_id = count * 1000 + bundles_sent as u64;
+                            let _ = ledger.append(&LedgerRecord::bundle_submitted(
+                                v_ts, bundle_id, head + 1,
+                                report.first_bundle_hash().map(str::to_string),
+                                &[victim_hash, our_tx.hash], v_sim.bid_wei, v_re.profit_wei,
+                                report.accepted() as u8, send_mode == SendMode::Live,
+                            ));
+                            let pre_eth = rpc.rt.block_on(async { rpc.provider.get_balance(signer.address()).await }).unwrap_or(U256::ZERO);
+                            let pending_bundle = PendingBundle {
+                                bundle_id, target_block: head + 1,
+                                tx_hashes: [victim_hash, our_tx.hash, B256::ZERO, B256::ZERO], tx_count: 2,
+                                expected_net_profit_wei: v_re.profit_wei, bid_wei: v_sim.bid_wei,
+                                pre_eth_balance: pre_eth.saturating_to::<u128>(), pre_weth_balance: 0,
+                            };
+                            tracker.track(permit, pending_bundle);
+                            bundles_sent += 1;
+                            eprintln!("mempool blk {head}->{} victim={:#x} profit {:.6} ETH, bid {}bps, sent={}", head + 1, victim_hash, v_re.profit_wei as f64 / 1e18, v_bid_bps, report.accepted());
+                        }
+                        Err(denial) => {
+                            eprintln!("mempool blk {head} denied: {}", denial.code());
+                        }
+                    }
+                }
+
+                std::thread::sleep(poll_interval);
             }
         }
+
+        // Per-block telemetry
+        eprintln!("live blk {head}: tob_routes={tob_routes}, pending_scanned={pending_scanned}, victim_hits={victim_hits}, bundles_sent={}", tob_sent + bundles_sent);
     }
     // Final reconciliation
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();

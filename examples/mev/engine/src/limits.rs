@@ -21,6 +21,10 @@ pub const MAX_TOUCHED_POOLS: usize = 256;
 pub const MAX_BLOCK_TXS: usize = 2048;
 pub const MAX_BUILDERS: usize = 8;
 pub const MAX_EVM_VERIFY_CANDIDATES: usize = 8;
+pub const MAX_SEEN_PENDING: usize = 4096;
+pub const MAX_PENDING_PER_POLL: usize = 64;
+/// Maximum number of pool entries saved/restored during a single pending-tx simulation.
+pub const MAX_VICTIM_TOUCHED_POOLS: usize = 32;
 
 /// Well-known Ethereum mainnet protocol addresses.
 pub mod addrs {

@@ -7,7 +7,7 @@ use std::process;
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: hl-mev <backtest|dst|shadow|hip-shadow|pack> [options]");
+        eprintln!("Usage: hl-mev <backtest|dst|shadow|hip-shadow|pack|hl-eth-dst|hl-eth-shadow> [options]");
         process::exit(1);
     }
     match args[1].as_str() {
@@ -16,6 +16,8 @@ fn main() {
         "shadow" => cmd_shadow(&args[2..]),
         "hip-shadow" => cmd_hip_shadow(&args[2..]),
         "pack" => cmd_pack(&args[2..]),
+        "hl-eth-dst" => cmd_hl_eth_dst(&args[2..]),
+        "hl-eth-shadow" => cmd_hl_eth_shadow(&args[2..]),
         other => { eprintln!("Unknown command: {other}"); process::exit(1); }
     }
 }
@@ -150,6 +152,59 @@ fn cmd_pack(args: &[String]) {
     fs::write(&oh, serde_json::to_string(&mk(&bh)).unwrap()).expect("write holdout");
     println!("eval: {} blocks -> {}", be.as_array().map_or(0,|a|a.len()), oe);
     println!("holdout: {} blocks -> {}", bh.as_array().map_or(0,|a|a.len()), oh);
+}
+
+fn cmd_hl_eth_dst(args: &[String]) {
+    let mut seeds = 25usize;
+    let mut ticks = 500usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--seeds" => { i += 1; seeds = args[i].parse().unwrap(); }
+            "--ticks" => { i += 1; ticks = args[i].parse().unwrap(); }
+            _ => {}
+        }
+        i += 1;
+    }
+    let cfg = hl_mev::cross_chain::types::CrossDstConfig { seeds, ticks, ..Default::default() };
+    println!("Cross-chain DST: {} seeds x {} ticks", seeds, ticks);
+    let (reports, digest) = hl_mev::cross_chain::dst::run_cross_dst(&cfg);
+    let (mut opps, mut plans, mut reorgs, mut partials, mut viol) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    for r in &reports {
+        opps += r.opportunities_found;
+        plans += r.plans_executed;
+        reorgs += r.eth_reorgs;
+        partials += r.partial_fills;
+        viol += r.invariant_violations;
+    }
+    println!("opportunities={} plans={} eth_reorgs={} partial_fills={} violations={}", opps, plans, reorgs, partials, viol);
+    println!("digest: 0x{:016x}", digest);
+    assert_eq!(viol, 0, "violations!");
+}
+
+fn cmd_hl_eth_shadow(args: &[String]) {
+    let mut eth_rpc = String::new();
+    let mut ticks = 5usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--eth-rpc" => { i += 1; if i < args.len() { eth_rpc = args[i].clone(); } }
+            "--ticks" => { i += 1; if i < args.len() { ticks = args[i].parse().unwrap_or(5); } }
+            _ => {}
+        }
+        i += 1;
+    }
+    if eth_rpc.is_empty() {
+        // Check MEV_RPC env var
+        eth_rpc = env::var("MEV_RPC").unwrap_or_default();
+    }
+    if eth_rpc.is_empty() {
+        eprintln!("hl-eth-shadow: --eth-rpc <url> required (or set MEV_RPC env var)");
+        process::exit(1);
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let reports = rt.block_on(hl_mev::cross_chain::shadow::run_hl_eth_shadow(&eth_rpc, ticks));
+    println!("hl-eth-shadow: {} ticks completed", reports.len());
 }
 
 fn cmd_hip_shadow(args: &[String]) {

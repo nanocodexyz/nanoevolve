@@ -368,6 +368,23 @@ impl BundleRequest {
         Ok(())
     }
 
+    /// Push a raw (already-signed) transaction into the bundle by its hash and EIP-2718 bytes.
+    /// Used for mempool backrunning: the victim tx goes in first (`txs[0]`), our arb tx second.
+    pub fn push_raw(&mut self, hash: B256, raw: &[u8]) -> Result<(), LandingError> {
+        assert!(!raw.is_empty(), "raw transaction bytes must not be empty");
+        assert!(hash != B256::ZERO, "transaction hash must not be zero");
+        if self.txs.len() >= MAX_CALLS_PER_PLAN {
+            return Err(LandingError::BadBundleSize);
+        }
+        self.hashes[self.txs.len()] = hash;
+        self.txs.push(format!("0x{}", hex::encode(raw)));
+        Ok(())
+    }
+
+    pub fn txs(&self) -> &[String] {
+        &self.txs
+    }
+
     pub fn len(&self) -> usize {
         self.txs.len()
     }
