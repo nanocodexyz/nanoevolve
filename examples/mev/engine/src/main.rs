@@ -724,7 +724,10 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         SendMode::Live => SearcherSigner::from_env().map_err(|e| format!("MEV_KEY: {e}"))?,
         SendMode::DryRun => SearcherSigner::from_env().unwrap_or_else(|_| SearcherSigner::random()),
     };
-    let max_loss_eth: f64 = a.get("max-daily-loss-eth").and_then(|s| s.parse().ok()).unwrap_or(0.05);
+    let max_loss_eth: f64 = a.get("max-daily-loss-eth").and_then(|s| s.parse().ok()).unwrap_or(0.01);
+    let max_bid_bps: u16 = a.get("max-bid-bps").and_then(|s| s.parse().ok()).unwrap_or(1500).min(9900);
+    let min_bid_bps: u16 = a.get("min-bid-bps").and_then(|s| s.parse().ok()).unwrap_or(100).min(max_bid_bps);
+    let priority_fee_wei: u128 = a.get("priority-fee-wei").and_then(|s| s.parse().ok()).unwrap_or(0);
     let _mempool_enabled = a.has_flag("mempool");
     let mut safety_cfg = SafetyConfig::new(&data_dir, send_mode);
     safety_cfg.max_daily_loss_wei = (max_loss_eth * 1e18) as u128;
@@ -773,13 +776,31 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         let _ = reloader.poll();
         let params = *reloader.params();
 
-        // Reconcile pending bundles on the new head
+        // Reconcile pending bundles on the new head using real on-chain receipts and ETH/WETH balances.
         let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        let (confirmed, missed) = tracker.reconcile(head, ts, &mut guard, &mut ledger, |_tx_hash| {
-            // In a full production build this would call eth_getTransactionReceipt + balance checks.
-            // For now we let bundles expire (receipt checking requires async RPC which is out of scope
-            // for this synchronous block loop without an async runtime).
-            None
+        let signer_addr = signer.address();
+        let (confirmed, missed) = tracker.reconcile(head, ts, &mut guard, &mut ledger, |tx_hash| {
+            let receipt = rpc.rt.block_on(async { rpc.provider.get_transaction_receipt(tx_hash).await }).ok()??;
+            let post_eth = rpc.rt.block_on(async { rpc.provider.get_balance(signer_addr).await }).unwrap_or(U256::ZERO);
+            let mut bal_call = vec![0x70, 0xa0, 0x82, 0x31];
+            bal_call.extend_from_slice(&[0u8; 12]);
+            bal_call.extend_from_slice(signer_addr.as_ref());
+            let weth_req = alloy_rpc_types_eth::TransactionRequest::default()
+                .to(addrs::WETH)
+                .input(alloy_primitives::Bytes::from(bal_call).into());
+            let post_weth = rpc.rt.block_on(async { rpc.provider.call(weth_req).await })
+                .ok()
+                .and_then(|b| (b.len() >= 32).then(|| U256::from_be_slice(&b[b.len() - 32..])))
+                .unwrap_or(U256::ZERO);
+            Some(mevbot::landing::live_loop::ReceiptInfo {
+                block_number: receipt.block_number.unwrap_or(head),
+                tx_success: receipt.status(),
+                gas_used: receipt.gas_used,
+                effective_gas_price_wei: receipt.effective_gas_price,
+                coinbase_bid_wei: 0,
+                post_eth_wei: post_eth.saturating_to::<u128>(),
+                post_weth_wei: post_weth.saturating_to::<u128>(),
+            })
         });
         if confirmed > 0 || missed > 0 {
             eprintln!("live reconcile blk {head}: confirmed={confirmed} missed={missed} pending={}", tracker.count());
@@ -799,11 +820,12 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         let Some(fc) = final_cache else { continue };
         let next_env = data.next_env(addrs::TITAN_BUILDER);
         let next_bf: u128 = next_env.basefee.to();
-        let next_gp = next_bf + 1_000_000_000u128;
+        // Cheap gas pricing: private Titan bundles pay builders via coinbase transfer, so priority fee defaults to 0.
+        let next_gp = next_bf.saturating_add(priority_fee_wei);
         let mut ctx = PlanContext {
             block_number: head + 1,
             base_fee_wei: next_bf,
-            priority_fee_wei: 1_000_000_000,
+            priority_fee_wei,
             max_flash_weth: U256::from(5_000u128) * U256::from(10u128.pow(18)),
             ..PlanContext::default()
         };
@@ -818,10 +840,10 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         let verifier = BundleVerifier::new(&backend, data.env.spec_id, next_env, &fc, exec_spec, U256::ZERO, addrs::WETH, next_gp)?;
         let Some((idx, vr, _)) = verify_plan_on_evm2(&verifier, &po, next_gp) else { continue };
         let mut route = po.routes[idx];
-        // Compute optimal bid and apply it cleanly to the route
+        // Skill-first cheap MEV bidding: cap builder share at max_bid_bps (default 15%) instead of overpaying.
         let gross_profit_u128 = u128::try_from(route.expected_gross_profit).unwrap_or(0);
         let gas_cost = next_gp.saturating_mul(vr.gas_used as u128);
-        let bid_bps = auction.optimal_bid_bps(gross_profit_u128, gas_cost, 0);
+        let bid_bps = auction.optimal_bid_bps(gross_profit_u128, gas_cost, 0).clamp(min_bid_bps, max_bid_bps);
         route.bid_bps = bid_bps;
         // Re-encode with the optimal bid and re-verify
         let calldata = encode_execute_and_bid(&route);
@@ -843,15 +865,15 @@ fn cmd_live(a: &Args) -> Result<(), String> {
             target_block: head + 1,
             current_head: head,
             base_fee_wei: next_bf,
-            max_fee_per_gas_wei: next_bf.saturating_mul(2) + 1_000_000_000,
-            gas_limit: re_verify.gas_used * 13 / 10,
+            max_fee_per_gas_wei: next_bf.saturating_mul(115) / 100 + priority_fee_wei,
+            gas_limit: re_verify.gas_used * 12 / 10,
         };
         match guard.authorize_send(ts, &intent, &sim) {
             Ok(permit) => {
                 let nonce = rpc.rt.block_on(async { rpc.provider.get_transaction_count(signer.address()).await }).unwrap_or(0);
                 let tx = sign_eip1559(&guard, &signer, &TxParams {
                     chain_id: 1, nonce, gas_limit: intent.gas_limit,
-                    max_fee_per_gas: intent.max_fee_per_gas_wei, max_priority_fee_per_gas: 1_000_000_000,
+                    max_fee_per_gas: intent.max_fee_per_gas_wei, max_priority_fee_per_gas: priority_fee_wei,
                     to: executor_addr.unwrap_or(verifier.executor()), value: U256::ZERO, input: calldata,
                 }).map_err(|e| format!("sign: {e}"))?;
                 let mut req = BundleRequest::new(head + 1);
@@ -996,9 +1018,9 @@ fn cmd_deploy_executor(a: &Args) -> Result<(), String> {
             rpc.provider.estimate_gas(req).await
         })
         .unwrap_or(1_800_000);
-    let gas_limit = (est_gas + est_gas / 5).min(3_000_000);
-    let priority_fee: u128 = 100_000_000; // 0.1 gwei priority tip
-    let max_fee: u128 = basefee.saturating_mul(2).saturating_add(priority_fee);
+    let gas_limit = (est_gas + est_gas / 10).min(3_000_000);
+    let priority_fee: u128 = a.get("priority-fee-wei").and_then(|s| s.parse().ok()).unwrap_or(10_000_000); // 0.01 gwei cheap tip
+    let max_fee: u128 = basefee.saturating_mul(125) / 100 + priority_fee;
 
     if ephemeral {
         println!("note: MEV_KEY unset; simulated with ephemeral deployer address");
