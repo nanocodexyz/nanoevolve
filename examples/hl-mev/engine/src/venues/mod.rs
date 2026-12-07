@@ -1,4 +1,4 @@
-//! Venue math implementations for HyperLiquid MEV: 7 venues + calldata encoding.
+//! Venue math implementations for HyperLiquid MEV: 10 venues (EVM + HyperCore + HIP-1/2/3/4) + calldata encoding.
 pub mod univ2;
 pub mod univ3;
 pub mod algebra;
@@ -6,6 +6,10 @@ pub mod solidly;
 pub mod erc4626;
 pub mod hypercore_spot;
 pub mod hypercore_perp;
+pub mod hip1;
+pub mod hip2;
+pub mod hip3;
+pub mod hip4;
 pub mod encode;
 
 use crate::types::*;
@@ -27,6 +31,9 @@ pub fn quote_pool(data: &PoolData, zero_for_one: bool, amount_in: U256) -> U256 
         PoolData::Erc4626(s) => erc4626::quote(s, zero_for_one, amount_in),
         PoolData::HyperCoreSpot(s) => hypercore_spot::quote(s, zero_for_one, amount_in),
         PoolData::HyperCorePerp(s) => hypercore_perp::quote(s, zero_for_one, amount_in),
+        PoolData::Hip2Hyperliquidity(s) => hip2::quote(s, zero_for_one, amount_in),
+        PoolData::Hip3Perp(s) => hip3::quote(s, zero_for_one, amount_in),
+        PoolData::Hip4Outcome(s) => hip4::quote(s, zero_for_one, amount_in),
     }
 }
 
@@ -39,6 +46,9 @@ pub fn spot_rate(data: &PoolData, zero_for_one: bool) -> f64 {
         PoolData::Erc4626(s) => erc4626::spot_rate(s, zero_for_one),
         PoolData::HyperCoreSpot(s) => hypercore_spot::spot_rate(s, zero_for_one),
         PoolData::HyperCorePerp(s) => hypercore_perp::spot_rate(s, zero_for_one),
+        PoolData::Hip2Hyperliquidity(s) => hip2::spot_rate(s, zero_for_one),
+        PoolData::Hip3Perp(s) => hip3::spot_rate(s, zero_for_one),
+        PoolData::Hip4Outcome(s) => hip4::spot_rate(s, zero_for_one),
     }
 }
 
@@ -76,7 +86,7 @@ pub fn apply_swap_pool(data: &mut PoolData, zero_for_one: bool, amount_in: U256,
             apply_v3_price_move(&mut s.v3, fee, zero_for_one, amount_in);
         }
         PoolData::HyperCoreSpot(s) => {
-            consume_book_levels(
+            consume_book_levels_pub(
                 &mut s.bids,
                 &mut s.bid_count,
                 &mut s.asks,
@@ -91,7 +101,7 @@ pub fn apply_swap_pool(data: &mut PoolData, zero_for_one: bool, amount_in: U256,
             }
         }
         PoolData::HyperCorePerp(s) => {
-            consume_book_levels(
+            consume_book_levels_pub(
                 &mut s.bids,
                 &mut s.bid_count,
                 &mut s.asks,
@@ -104,6 +114,15 @@ pub fn apply_swap_pool(data: &mut PoolData, zero_for_one: bool, amount_in: U256,
             if s.bid_count > 0 && s.ask_count > 0 {
                 s.mark_px_raw = (s.bids[0].px_raw + s.asks[0].px_raw) / 2;
             }
+        }
+        PoolData::Hip2Hyperliquidity(s) => {
+            hip2::apply_swap(s, zero_for_one, amount_in, amount_out);
+        }
+        PoolData::Hip3Perp(s) => {
+            hip3::apply_swap(s, zero_for_one, amount_in, amount_out);
+        }
+        PoolData::Hip4Outcome(s) => {
+            hip4::apply_swap(s, zero_for_one, amount_in, amount_out);
         }
         PoolData::Erc4626(_) => {}
     }
@@ -128,7 +147,7 @@ fn apply_v3_price_move(s: &mut UniV3State, fee_ppm: u32, zero_for_one: bool, amo
     }
 }
 
-fn consume_book_levels(
+pub(crate) fn consume_book_levels_pub(
     bids: &mut [BookLevel; crate::limits::MAX_BOOK_LEVELS],
     bid_count: &mut u16,
     asks: &mut [BookLevel; crate::limits::MAX_BOOK_LEVELS],

@@ -11,7 +11,7 @@ use crate::{
     util::{Rng, clip, now, short},
     worktree::{self, diff_vs_base},
 };
-use serde::{Deserialize, Serialize};
+use crate::json::{FromJson, ObjBuilder, ObjReader, ToJson, Value};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -298,12 +298,12 @@ pub fn apply_verdict(p: &mut Program, v: &guard::Verdict) {
 
 fn save_verdict(cfg: &Config, id: usize, v: &guard::Verdict) -> Result<()> {
     fs::create_dir_all(cfg.work_dir.join("audits"))?;
-    fs::write(cfg.work_dir.join("audits").join(format!("{id}.verdict.json")), serde_json::to_string_pretty(v)?)?;
+    fs::write(cfg.work_dir.join("audits").join(format!("{id}.verdict.json")), crate::json::to_json_string_pretty(v))?;
     Ok(())
 }
 
 fn load_verdict(cfg: &Config, id: usize) -> Option<guard::Verdict> {
-    serde_json::from_str(&fs::read_to_string(cfg.work_dir.join("audits").join(format!("{id}.verdict.json"))).ok()?).ok()
+    crate::json::from_str::<guard::Verdict>(&fs::read_to_string(cfg.work_dir.join("audits").join(format!("{id}.verdict.json"))).ok()?).ok()
 }
 
 /// Records a reviewer's verdict: hack disqualifies, suspect quarantines, clean clears.
@@ -463,7 +463,6 @@ pub fn branch(cfg: &Config, id: usize, name: &str) -> Result<String> {
 
 /// One planned session for an outside orchestrator: run an agent with the prompt at prompt_path in
 /// dir, then call ingest with its final message.
-#[derive(Serialize, Deserialize)]
 pub struct External {
     pub id: usize,
     pub slot: usize,
@@ -474,23 +473,68 @@ pub struct External {
     pub parent: usize,
     pub parent_commit: String,
     pub inspirations: Vec<usize>,
-    #[serde(default)]
     pub opponents: Vec<usize>,
     pub dir: PathBuf,
     pub prompt_path: PathBuf,
-    #[serde(default)]
     pub optimizer: String,
-    #[serde(default)]
     pub strategy: String,
-    #[serde(default)]
     pub harness: String,
-    #[serde(default)]
     pub agent_model: String,
-    #[serde(default)]
     pub thinking: String,
     /// Hashes of the harness when the plan was written, checked again at ingest.
-    #[serde(default)]
     pub integrity: Option<guard::Integrity>,
+}
+
+impl ToJson for External {
+    fn to_json(&self) -> Value {
+        ObjBuilder::new()
+            .field("id", &self.id)
+            .field("slot", &self.slot)
+            .field("island", &self.island)
+            .field("kind", &self.kind)
+            .field("model", &self.model)
+            .field("focus", &self.focus)
+            .field("parent", &self.parent)
+            .field("parent_commit", &self.parent_commit)
+            .field("inspirations", &self.inspirations)
+            .field("opponents", &self.opponents)
+            .field("dir", &self.dir)
+            .field("prompt_path", &self.prompt_path)
+            .field("optimizer", &self.optimizer)
+            .field("strategy", &self.strategy)
+            .field("harness", &self.harness)
+            .field("agent_model", &self.agent_model)
+            .field("thinking", &self.thinking)
+            .field("integrity", &self.integrity)
+            .build()
+    }
+}
+
+impl FromJson for External {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        let mut r = ObjReader::new(v, "external")?;
+        let e = External {
+            id: r.req("id")?,
+            slot: r.req("slot")?,
+            island: r.opt_or("island", 0)?,
+            kind: r.opt_or("kind", String::new())?,
+            model: r.opt_or("model", String::new())?,
+            focus: r.opt_or("focus", String::new())?,
+            parent: r.req("parent")?,
+            parent_commit: r.opt_or("parent_commit", String::new())?,
+            inspirations: r.opt_or("inspirations", Vec::new())?,
+            opponents: r.opt_or("opponents", Vec::new())?,
+            dir: r.req("dir")?,
+            prompt_path: r.req("prompt_path")?,
+            optimizer: r.opt_or("optimizer", String::new())?,
+            strategy: r.opt_or("strategy", String::new())?,
+            harness: r.opt_or("harness", String::new())?,
+            agent_model: r.opt_or("agent_model", String::new())?,
+            thinking: r.opt_or("thinking", String::new())?,
+            integrity: r.opt("integrity")?,
+        };
+        Ok(e)
+    }
 }
 
 fn next_external_id(cfg: &Config, db: &Db) -> Result<usize> {
@@ -556,12 +600,12 @@ fn external_write(cfg: &Config, plan: &Plan, opt: Option<&rotation::Optimizer>) 
         thinking: plan.model.thinking.clone(),
         integrity: Some(evaluate::snapshot(cfg)),
     };
-    fs::write(ext_dir.join(format!("{}.json", plan.id)), serde_json::to_string_pretty(&e)?)?;
+    fs::write(ext_dir.join(format!("{}.json", plan.id)), crate::json::to_json_string_pretty(&e))?;
     Ok(e)
 }
 
 /// Plans one wave of the optimizer rotation on the given slots.
-pub fn rotation_plan(cfg: &Config, task: &str, slots: &[usize]) -> Result<(serde_json::Value, Vec<External>)> {
+pub fn rotation_plan(cfg: &Config, task: &str, slots: &[usize]) -> Result<(Value, Vec<External>)> {
     match rotation_decide(cfg, slots.len())? {
         Err(stop) => Ok((stop, vec![])),
         Ok((opt, fresh, reason)) => rotation_write(cfg, task, slots, opt, fresh, reason),
@@ -570,10 +614,10 @@ pub fn rotation_plan(cfg: &Config, task: &str, slots: &[usize]) -> Result<(serde
 
 /// Plans the next wave with the swarm schedule: its size follows the last wave's gain (and the
 /// rotation's switch, when there is one).
-pub fn wave_plan(cfg: &Config, task: &str) -> Result<(serde_json::Value, Vec<External>)> {
+pub fn wave_plan(cfg: &Config, task: &str) -> Result<(Value, Vec<External>)> {
     let scfg = cfg.swarm.clone().unwrap_or_default();
     let path = cfg.work_dir.join("swarm.json");
-    let mut state: swarm::State = fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let mut state: swarm::State = fs::read_to_string(&path).ok().and_then(|s| crate::json::from_str(&s).ok()).unwrap_or_default();
     let mut db = Db::open(cfg)?;
     ensure_baseline(cfg, &mut db)?;
     let recs: Vec<swarm::Rec> = db.programs.iter().map(|p| swarm::Rec { id: p.id, ok: counts(p), score: p.eval.score }).collect();
@@ -585,8 +629,8 @@ pub fn wave_plan(cfg: &Config, task: &str) -> Result<(serde_json::Value, Vec<Ext
     let switched = matches!(&decided, Some(Ok((_, true, _)))) && !state.waves.is_empty();
     let (size, why) = swarm::next_size(&scfg, &mut state, &recs, switched);
     if size == 0 {
-        fs::write(&path, serde_json::to_string_pretty(&state)?)?;
-        return Ok((serde_json::json!({"decision": "stop", "reason": why}), vec![]));
+        fs::write(&path, crate::json::to_json_string_pretty(&state))?;
+        return Ok((crate::json!({"decision": "stop", "reason": why}), vec![]));
     }
     let slots: Vec<usize> = (0..size).collect();
     let (mut head, plans) = match decided {
@@ -596,24 +640,24 @@ pub fn wave_plan(cfg: &Config, task: &str) -> Result<(serde_json::Value, Vec<Ext
             for &s in &slots {
                 v.push(external_plan(cfg, task, s, cfg.models[s % cfg.models.len()].clone())?);
             }
-            (serde_json::json!({"decision": "run", "optimizer": "", "reason": "no rotation configured"}), v)
+            (crate::json!({"decision": "run", "optimizer": "", "reason": "no rotation configured"}), v)
         }
     };
     let first = plans.iter().map(|e| e.id).min().unwrap_or(0);
     let optimizer = head.get("optimizer").and_then(|x| x.as_str()).unwrap_or("").to_owned();
     swarm::record(&mut state, first, plans.len(), &recs, &optimizer, &why);
-    fs::write(&path, serde_json::to_string_pretty(&state)?)?;
-    head["swarm"] = serde_json::json!({"size": plans.len(), "reason": why});
+    fs::write(&path, crate::json::to_json_string_pretty(&state))?;
+    head["swarm"] = crate::json!({"size": plans.len(), "reason": why});
     Ok((head, plans))
 }
 
-type RotationDecision = std::result::Result<(rotation::Optimizer, bool, String), serde_json::Value>;
+type RotationDecision = std::result::Result<(rotation::Optimizer, bool, String), Value>;
 
 fn rotation_decide(cfg: &Config, wave_slots: usize) -> Result<RotationDecision> {
     let rcfg = cfg.rotation.as_ref().ok_or("the manifest has no rotation section")?;
     let state_path = cfg.work_dir.join("rotation.json");
     let mut state: rotation::State = match fs::read_to_string(&state_path) {
-        Ok(s) => serde_json::from_str(&s)?,
+        Ok(s) => crate::json::from_str::<rotation::State>(&s)?,
         Err(_) => rotation::State::default(),
     };
     let mut db = Db::open(cfg)?;
@@ -621,9 +665,9 @@ fn rotation_decide(cfg: &Config, wave_slots: usize) -> Result<RotationDecision> 
     let recs: Vec<rotation::Rec> =
         db.programs.iter().map(|p| rotation::Rec { id: p.id, optimizer: p.optimizer.clone(), ok: counts(p), score: p.eval.score }).collect();
     let decision = rotation::step(rcfg, &mut state, &recs, wave_slots);
-    fs::write(&state_path, serde_json::to_string_pretty(&state)?)?;
+    fs::write(&state_path, crate::json::to_json_string_pretty(&state))?;
     Ok(match decision {
-        rotation::Decision::Stop { reason } => Err(serde_json::json!({"decision": "stop", "reason": reason})),
+        rotation::Decision::Stop { reason } => Err(crate::json!({"decision": "stop", "reason": reason})),
         rotation::Decision::Run { optimizer, fresh, reason } => Ok((optimizer, fresh, reason)),
     })
 }
@@ -637,7 +681,7 @@ fn rotation_write(
     opt: rotation::Optimizer,
     fresh: bool,
     reason: String,
-) -> Result<(serde_json::Value, Vec<External>)> {
+) -> Result<(Value, Vec<External>)> {
     let db = Db::open(cfg)?;
     let best = db.best().clone();
     let mut ranked: Vec<&Program> = db.ok().filter(|p| p.id != 0 && p.id != best.id).collect();
@@ -697,14 +741,14 @@ fn rotation_write(
         };
         out.push(external_write(cfg, &plan, Some(&opt))?);
     }
-    let head = serde_json::json!({"decision": "run", "optimizer": opt.name, "strategy": format!("{:?}", opt.strategy).to_lowercase(), "fresh": fresh, "reason": reason});
+    let head = crate::json!({"decision": "run", "optimizer": opt.name, "strategy": format!("{:?}", opt.strategy).to_lowercase(), "fresh": fresh, "reason": reason});
     Ok((head, out))
 }
 
 /// Ingests an outside agent's work: commit, guard, evaluate, confirm. Returns the program and whether
 /// the reviewer should read it. An integrity violation is an error, so a driver stops.
 pub fn external_ingest(cfg: &Config, id: usize, msg_file: &Path, secs: f64) -> Result<(Program, bool)> {
-    let e: External = serde_json::from_str(&fs::read_to_string(cfg.work_dir.join("external").join(format!("{id}.json")))?)?;
+    let e: External = crate::json::from_str::<External>(&fs::read_to_string(cfg.work_dir.join("external").join(format!("{id}.json")))?)?;
     if Db::load(cfg.programs_path(), cfg.islands)?.get(id).is_some() {
         return Err(format!("program {id} was already ingested").into());
     }
@@ -737,7 +781,7 @@ pub fn external_ingest(cfg: &Config, id: usize, msg_file: &Path, secs: f64) -> R
         Err(err) => p.eval = Eval::failed("setup", err.to_string()),
     }
     p.finished_unix = now();
-    fs::write(prog_dir.join("program.json"), serde_json::to_string_pretty(&p)?)?;
+    fs::write(prog_dir.join("program.json"), crate::json::to_json_string_pretty(&p))?;
     let mut db = Db::open(cfg)?;
     let best = db.best_except(id);
     db.push(p.clone())?;
@@ -818,7 +862,7 @@ fn rotation_report(cfg: &Config, db: &Db) -> String {
     let Ok(st) = fs::read_to_string(cfg.work_dir.join("rotation.json")) else {
         return String::new();
     };
-    let Ok(state) = serde_json::from_str::<rotation::State>(&st) else {
+    let Ok(state) = crate::json::from_str::<rotation::State>(&st) else {
         return String::new();
     };
     let mut s = String::from("\n## Optimizer rotation\n\n");
@@ -840,7 +884,7 @@ fn swarm_report(cfg: &Config, db: &Db) -> String {
     let Ok(st) = fs::read_to_string(cfg.work_dir.join("swarm.json")) else {
         return String::new();
     };
-    let Ok(state) = serde_json::from_str::<swarm::State>(&st) else {
+    let Ok(state) = crate::json::from_str::<swarm::State>(&st) else {
         return String::new();
     };
     let recs: Vec<swarm::Rec> = db.programs.iter().map(|p| swarm::Rec { id: p.id, ok: counts(p), score: p.eval.score }).collect();

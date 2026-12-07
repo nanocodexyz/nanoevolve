@@ -22,7 +22,7 @@ fn detect_cross_domain(graph: &PoolGraph, edges: &[u16], hop_count: usize) -> bo
         let e = &graph.edges[eidx];
         let pool = graph.pool(e.pool_id);
         match pool.data.kind() {
-            VenueKind::HyperCoreSpot | VenueKind::HyperCorePerp => return true,
+            VenueKind::HyperCoreSpot | VenueKind::HyperCorePerp | VenueKind::Hip2Hyperliquidity | VenueKind::Hip3Perp | VenueKind::Hip4Outcome => return true,
             _ => {}
         }
     }

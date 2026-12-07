@@ -14,6 +14,66 @@ pub enum VenueKind {
     Erc4626 = 4,
     HyperCoreSpot = 5,
     HyperCorePerp = 6,
+    Hip2Hyperliquidity = 7,
+    Hip3Perp = 8,
+    Hip4Outcome = 9,
+}
+
+/// Known Hyperliquid HIP-3 builder-deployed perpetual DEXs on mainnet.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Hip3DexId {
+    #[default]
+    Native = 0,
+    Xyz = 1,
+    Flx = 2,
+    Vntl = 3,
+    Hyna = 4,
+    Km = 5,
+    Abcd = 6,
+    Cash = 7,
+    Para = 8,
+    Mkts = 9,
+    Io = 10,
+}
+
+impl Hip3DexId {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "" | "native" => Some(Self::Native),
+            "xyz" => Some(Self::Xyz),
+            "flx" => Some(Self::Flx),
+            "vntl" => Some(Self::Vntl),
+            "hyna" => Some(Self::Hyna),
+            "km" => Some(Self::Km),
+            "abcd" => Some(Self::Abcd),
+            "cash" => Some(Self::Cash),
+            "para" => Some(Self::Para),
+            "mkts" => Some(Self::Mkts),
+            "io" => Some(Self::Io),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Xyz => "xyz",
+            Self::Flx => "flx",
+            Self::Vntl => "vntl",
+            Self::Hyna => "hyna",
+            Self::Km => "km",
+            Self::Abcd => "abcd",
+            Self::Cash => "cash",
+            Self::Para => "para",
+            Self::Mkts => "mkts",
+            Self::Io => "io",
+        }
+    }
+
+    pub const fn dex_index(self) -> u32 {
+        self as u32
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -172,7 +232,165 @@ impl Default for HyperCorePerpState {
     }
 }
 
-/// Pool state: tagged union of all venue types.
+/// HIP-2 Hyperliquidity deterministic protocol range MM state.
+/// 0.3% (30 bps) geometric grid spacing, 3-second tick updates, deterministic bid/ask inventory.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Hip2HyperliquidityState {
+    pub spot_pair_index: u32,
+    pub token_index: u32,
+    /// Reference price in 1e-6 USD per base token.
+    pub ref_px_raw: u64,
+    /// Geometric grid step in bps (default 30 = 0.3%).
+    pub grid_spacing_bps: u16,
+    /// Deterministic rebalance cadence in seconds (default 3s).
+    pub tick_interval_secs: u16,
+    /// Timestamp of last 3-second grid tick update.
+    pub last_tick_unix: u64,
+    /// Number of active grid levels per side (<= MAX_HIP2_LEVELS).
+    pub n_orders: u16,
+    /// Base token size per grid level in 1e-6 human base units.
+    pub order_sz_raw: u64,
+    /// Remaining base token inventory available on ask ladder (1e-6 human base).
+    pub base_inventory_raw: u64,
+    /// Remaining quote (USDC) inventory available on bid ladder (1e-6 human quote).
+    pub quote_inventory_raw: u64,
+    /// Taker fee in bps.
+    pub taker_fee_bps: u16,
+    pub base_decimals: u8,
+    pub quote_decimals: u8,
+    pub active: bool,
+}
+
+impl Default for Hip2HyperliquidityState {
+    fn default() -> Self {
+        Self {
+            spot_pair_index: 0,
+            token_index: 0,
+            ref_px_raw: 0,
+            grid_spacing_bps: HIP2_DEFAULT_GRID_BPS,
+            tick_interval_secs: HIP2_DEFAULT_TICK_SECS,
+            last_tick_unix: 0,
+            n_orders: 16,
+            order_sz_raw: 1_000_000,
+            base_inventory_raw: 0,
+            quote_inventory_raw: 0,
+            taker_fee_bps: 4,
+            base_decimals: 18,
+            quote_decimals: 6,
+            active: true,
+        }
+    }
+}
+
+/// HIP-3 Builder-Deployed Perpetual market state (zero-alloc flat L2 book + oracle/funding/OI cap).
+#[derive(Clone, Copy, Debug)]
+pub struct Hip3PerpState {
+    pub dex_id: Hip3DexId,
+    /// Global HIP-3 asset index (100_000 + dex_idx * 10_000 + local_idx).
+    pub asset_idx: u32,
+    /// Canonical underlying symbol ID so xyz:AAPL / km:AAPL / io:AAPL and xyz:SP500 / flx:USA500 / mkts:US500 link automatically.
+    pub canonical_id: u32,
+    pub symbol: [u8; 16],
+    pub symbol_len: u8,
+    pub bid_count: u16,
+    pub ask_count: u16,
+    pub bids: [BookLevel; MAX_BOOK_LEVELS],
+    pub asks: [BookLevel; MAX_BOOK_LEVELS],
+    pub taker_fee_bps: u16,
+    /// Mark price in 1e-6 USD.
+    pub mark_px_raw: u64,
+    /// Oracle price in 1e-6 USD.
+    pub oracle_px_raw: u64,
+    /// Hourly funding rate scaled by 1e8 (e.g. 0.00000625 -> 625).
+    pub funding_rate_e8: i32,
+    /// Current open interest in 1e-6 base units.
+    pub oi_raw: u64,
+    /// Streaming OI cap in 1e-6 base units (0 = uncapped).
+    pub oi_cap_raw: u64,
+    /// 24h notional volume in USD cents (1e-2 USD).
+    pub day_ntl_vlm_usd_e2: u64,
+    pub base_decimals: u8,
+    pub quote_decimals: u8,
+    /// Builder-DEX halt / oracle freeze flag.
+    pub halted: bool,
+}
+
+impl Default for Hip3PerpState {
+    fn default() -> Self {
+        Self {
+            dex_id: Hip3DexId::Xyz,
+            asset_idx: HIP3_ASSET_BASE_IDX,
+            canonical_id: 0,
+            symbol: [0u8; 16],
+            symbol_len: 0,
+            bid_count: 0,
+            ask_count: 0,
+            bids: [BookLevel::default(); MAX_BOOK_LEVELS],
+            asks: [BookLevel::default(); MAX_BOOK_LEVELS],
+            taker_fee_bps: 5,
+            mark_px_raw: 0,
+            oracle_px_raw: 0,
+            funding_rate_e8: 0,
+            oi_raw: 0,
+            oi_cap_raw: 0,
+            day_ntl_vlm_usd_e2: 0,
+            base_decimals: 8,
+            quote_decimals: 6,
+            halted: false,
+        }
+    }
+}
+
+/// HIP-4 Outcome / Event market state (Yes L2 book + No L2 book + optional perp barrier).
+#[derive(Clone, Copy, Debug)]
+pub struct Hip4OutcomeState {
+    pub outcome_id: u32,
+    pub expiry_unix: u64,
+    pub quote_decimals: u8,
+    pub taker_fee_bps: u16,
+    pub settled: bool,
+    pub yes_bid_count: u16,
+    pub yes_ask_count: u16,
+    pub yes_bids: [BookLevel; MAX_BOOK_LEVELS],
+    pub yes_asks: [BookLevel; MAX_BOOK_LEVELS],
+    pub no_bid_count: u16,
+    pub no_ask_count: u16,
+    pub no_bids: [BookLevel; MAX_BOOK_LEVELS],
+    pub no_asks: [BookLevel; MAX_BOOK_LEVELS],
+    /// Optional perp barrier linkage (priceTouch, binaryPrice, scalarPrice).
+    pub has_barrier: bool,
+    pub barrier_canonical_id: u32,
+    pub barrier_low_px_raw: u64,
+    pub barrier_high_px_raw: u64,
+    pub is_above_barrier: bool,
+}
+
+impl Default for Hip4OutcomeState {
+    fn default() -> Self {
+        Self {
+            outcome_id: 0,
+            expiry_unix: 0,
+            quote_decimals: 6,
+            taker_fee_bps: 10,
+            settled: false,
+            yes_bid_count: 0,
+            yes_ask_count: 0,
+            yes_bids: [BookLevel::default(); MAX_BOOK_LEVELS],
+            yes_asks: [BookLevel::default(); MAX_BOOK_LEVELS],
+            no_bid_count: 0,
+            no_ask_count: 0,
+            no_bids: [BookLevel::default(); MAX_BOOK_LEVELS],
+            no_asks: [BookLevel::default(); MAX_BOOK_LEVELS],
+            has_barrier: false,
+            barrier_canonical_id: 0,
+            barrier_low_px_raw: 0,
+            barrier_high_px_raw: 0,
+            is_above_barrier: true,
+        }
+    }
+}
+
+/// Pool state: tagged union of all 10 venue types.
 #[derive(Clone, Copy, Debug)]
 pub enum PoolData {
     UniV2(UniV2State),
@@ -182,6 +400,9 @@ pub enum PoolData {
     Erc4626(Erc4626State),
     HyperCoreSpot(HyperCoreSpotState),
     HyperCorePerp(HyperCorePerpState),
+    Hip2Hyperliquidity(Hip2HyperliquidityState),
+    Hip3Perp(Hip3PerpState),
+    Hip4Outcome(Hip4OutcomeState),
 }
 
 impl Default for PoolData {
@@ -200,6 +421,9 @@ impl PoolData {
             Self::Erc4626(_) => VenueKind::Erc4626,
             Self::HyperCoreSpot(_) => VenueKind::HyperCoreSpot,
             Self::HyperCorePerp(_) => VenueKind::HyperCorePerp,
+            Self::Hip2Hyperliquidity(_) => VenueKind::Hip2Hyperliquidity,
+            Self::Hip3Perp(_) => VenueKind::Hip3Perp,
+            Self::Hip4Outcome(_) => VenueKind::Hip4Outcome,
         }
     }
 }
@@ -260,4 +484,19 @@ pub struct PlanOutput {
     pub routes: [PlannedRoute; MAX_CYCLES_PER_PLAN],
     pub total_profit_wei: i128,
     pub plan_time_us: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_data_size_stays_bounded() {
+        // UniV3State dominates (~4160 bytes); new HIP states must not bloat PoolData.
+        let sz = core::mem::size_of::<PoolData>();
+        assert!(sz <= 4608, "PoolData grew too large: {sz} bytes");
+        assert!(core::mem::size_of::<Hip2HyperliquidityState>() <= 256);
+        assert!(core::mem::size_of::<Hip3PerpState>() <= 2048);
+        assert!(core::mem::size_of::<Hip4OutcomeState>() <= 2560);
+    }
 }

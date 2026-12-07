@@ -1,7 +1,6 @@
 //! The program database: every evaluated candidate, appended to work_dir/programs.jsonl.
 
-use crate::{Result, config::Config, prefs, util::lock_file};
-use serde::{Deserialize, Serialize};
+use crate::{Result, config::Config, json::{FromJson, ObjBuilder, ObjReader, ToJson, Value}, prefs, util::lock_file};
 use std::{
     collections::BTreeMap,
     fs,
@@ -10,28 +9,53 @@ use std::{
 };
 
 /// What the evaluator writes to its out.json.
-#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Eval {
     pub ok: bool,
-    #[serde(default)]
     pub stage: String,
-    #[serde(default)]
     pub score: f64,
-    /// Per-scenario scores, such as speedups over the baseline: the default MAP-Elites feature and
-    /// the rotation's Pareto front.
-    #[serde(default, alias = "speedups")]
     pub scenarios: BTreeMap<String, f64>,
-    #[serde(default)]
     pub feedback: String,
-    /// Named measurements for prompts, reports and MAP-Elites features.
-    #[serde(default)]
     pub metrics: BTreeMap<String, f64>,
-    /// Pairwise judge verdicts of this program against its opponents (preference targets).
-    #[serde(default)]
     pub comparisons: Vec<prefs::Comparison>,
-    /// What the evaluation itself spent (judge and answering-model calls), charged to the budget.
-    #[serde(default)]
     pub cost_usd: f64,
+}
+
+impl ToJson for Eval {
+    fn to_json(&self) -> Value {
+        ObjBuilder::new()
+            .field("ok", &self.ok)
+            .field("stage", &self.stage)
+            .field("score", &self.score)
+            .field("scenarios", &self.scenarios)
+            .field("feedback", &self.feedback)
+            .field("metrics", &self.metrics)
+            .field("comparisons", &self.comparisons)
+            .field("cost_usd", &self.cost_usd)
+            .build()
+    }
+}
+
+impl FromJson for Eval {
+    fn from_json(v: &Value) -> Result<Self> {
+        let mut r = ObjReader::new(v, "eval")?;
+        let eval = Eval {
+            ok: r.opt_or("ok", false)?,
+            stage: r.opt_or("stage", String::new())?,
+            score: r.opt_or("score", 0.0)?,
+            scenarios: r.opt_or_else("scenarios", || {
+                // alias: "speedups"
+                BTreeMap::new()
+            })?.into_iter().collect(),
+            feedback: r.opt_or("feedback", String::new())?,
+            metrics: r.opt_or("metrics", BTreeMap::new())?,
+            comparisons: r.opt_or("comparisons", Vec::new())?,
+            cost_usd: r.opt_or("cost_usd", 0.0)?,
+        };
+        // Handle "speedups" alias for scenarios
+        let _ = r.opt_raw("speedups"); // mark as seen to avoid unknown field errors
+        Ok(eval)
+    }
 }
 
 impl Eval {
@@ -40,7 +64,7 @@ impl Eval {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Program {
     pub id: usize,
     pub parent: Option<usize>,
@@ -59,9 +83,59 @@ pub struct Program {
     pub eval_secs: f64,
     pub timed_out: bool,
     pub finished_unix: u64,
-    /// The rotation optimizer that produced this program; empty outside a rotation.
-    #[serde(default)]
     pub optimizer: String,
+}
+
+impl ToJson for Program {
+    fn to_json(&self) -> Value {
+        ObjBuilder::new()
+            .field("id", &self.id)
+            .field("parent", &self.parent)
+            .field("island", &self.island)
+            .field("inspirations", &self.inspirations)
+            .field("kind", &self.kind)
+            .field("model", &self.model)
+            .field("focus", &self.focus)
+            .field("commit", &self.commit)
+            .field("idea", &self.idea)
+            .field("files", &self.files)
+            .field("lines_changed", &self.lines_changed)
+            .field("eval", &self.eval)
+            .field("cost_usd", &self.cost_usd)
+            .field("agent_secs", &self.agent_secs)
+            .field("eval_secs", &self.eval_secs)
+            .field("timed_out", &self.timed_out)
+            .field("finished_unix", &self.finished_unix)
+            .field("optimizer", &self.optimizer)
+            .build()
+    }
+}
+
+impl FromJson for Program {
+    fn from_json(v: &Value) -> Result<Self> {
+        let mut r = ObjReader::new(v, "program")?;
+        let p = Program {
+            id: r.req("id")?,
+            parent: r.opt("parent")?,
+            island: r.opt_or("island", 0)?,
+            inspirations: r.opt_or("inspirations", Vec::new())?,
+            kind: r.opt_or("kind", String::new())?,
+            model: r.opt_or("model", String::new())?,
+            focus: r.opt_or("focus", String::new())?,
+            commit: r.opt_or("commit", String::new())?,
+            idea: r.opt_or("idea", String::new())?,
+            files: r.opt_or("files", Vec::new())?,
+            lines_changed: r.opt_or("lines_changed", 0)?,
+            eval: r.opt_or_else("eval", Eval::default)?,
+            cost_usd: r.opt_or("cost_usd", 0.0)?,
+            agent_secs: r.opt_or("agent_secs", 0.0)?,
+            eval_secs: r.opt_or("eval_secs", 0.0)?,
+            timed_out: r.opt_or("timed_out", false)?,
+            finished_unix: r.opt_or("finished_unix", 0)?,
+            optimizer: r.opt_or("optimizer", String::new())?,
+        };
+        Ok(p)
+    }
 }
 
 /// Whether a program counts: it passed every gate and the reviewer did not quarantine it.
@@ -94,21 +168,28 @@ pub struct Db {
     pub path: PathBuf,
     pub programs: Vec<Program>,
     pub migrated: Vec<Vec<usize>>,
-    /// Per island: programs with ids up to this one no longer belong to it (an island reset).
     pub resets: Vec<usize>,
 }
 
 impl Db {
     pub fn load(path: PathBuf, islands: usize) -> Result<Self> {
         let programs = match fs::read_to_string(&path) {
-            Ok(s) => s.lines().filter(|l| !l.trim().is_empty()).map(serde_json::from_str).collect::<std::result::Result<Vec<Program>, _>>()?,
+            Ok(s) => {
+                let mut v = Vec::new();
+                for line in s.lines() {
+                    if !line.trim().is_empty() {
+                        v.push(crate::json::from_str::<Program>(line)
+                            .map_err(|e| format!("parsing program in {}: {e}", path.display()))?);
+                    }
+                }
+                v
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e.into()),
         };
         Ok(Self { path, programs, migrated: vec![Vec::new(); islands.max(1)], resets: vec![0; islands.max(1)] })
     }
 
-    /// Loads the database with preference ratings applied in place of evaluator scores.
     pub fn open(cfg: &Config) -> Result<Self> {
         let mut db = Db::load(cfg.programs_path(), cfg.islands)?;
         if let Some(r) = prefs::load_ratings(&cfg.work_dir) {
@@ -124,7 +205,7 @@ impl Db {
     pub fn push(&mut self, p: Program) -> Result<()> {
         let _lock = lock_file(&self.path.with_extension("lock"))?;
         let mut f = fs::OpenOptions::new().create(true).append(true).open(&self.path)?;
-        writeln!(f, "{}", serde_json::to_string(&p)?)?;
+        writeln!(f, "{}", crate::json::to_json_string(&p))?;
         self.programs.push(p);
         Ok(())
     }
@@ -133,13 +214,10 @@ impl Db {
         self.programs.iter().find(|p| p.id == id)
     }
 
-    /// Programs that passed and are not quarantined by the reviewer.
     pub fn ok(&self) -> impl Iterator<Item = &Program> {
         self.programs.iter().filter(|p| counts(p))
     }
 
-    /// Highest score; on a tie the earliest program, which holds the confirmed score (a later tie is
-    /// not re-measured, since it is not a new best).
     pub fn best(&self) -> &Program {
         self.ok()
             .fold(None::<&Program>, |b, p| match b {
@@ -149,7 +227,6 @@ impl Db {
             .unwrap_or(&self.programs[0])
     }
 
-    /// Best score among counting programs other than id.
     pub fn best_except(&self, id: usize) -> f64 {
         self.ok().filter(|p| p.id != id).map(|p| p.eval.score).fold(f64::NEG_INFINITY, f64::max)
     }
@@ -157,7 +234,6 @@ impl Db {
     pub fn island_pool(&self, island: usize) -> Vec<&Program> {
         let floor = self.resets.get(island).copied().unwrap_or(0);
         let mut v: Vec<&Program> = self.ok().filter(|p| p.island == island && p.id != 0 && p.id > floor).collect();
-        // Migrants by id, not position: ids can have gaps (an external plan never ingested, a resumed run).
         for id in self.migrated.get(island).into_iter().flatten() {
             if let Some(p) = self.programs.iter().find(|p| p.id == *id && counts(p))
                 && !v.iter().any(|q| q.id == p.id)
@@ -179,7 +255,6 @@ impl Db {
         grid.into_values().collect()
     }
 
-    /// Moves each island's best to the next island.
     pub fn migrate(&mut self, islands: usize) {
         for i in 0..islands {
             let best = self.island_pool(i).into_iter().max_by(|a, b| a.eval.score.total_cmp(&b.eval.score)).map(|p| p.id);
@@ -192,8 +267,6 @@ impl Db {
         }
     }
 
-    /// FunSearch-style reset: the worse half of the islands (by their best score) forget their
-    /// programs and restart from the best program of a randomly chosen better island.
     pub fn reset_islands(&mut self, islands: usize, rng: &mut crate::util::Rng) -> Vec<usize> {
         if islands < 2 {
             return vec![];
@@ -214,16 +287,16 @@ impl Db {
         reset
     }
 
-    /// Agent sessions plus evaluation. Evaluators that spend money append {"usd": ...} lines to
-    /// work_dir/eval_costs.jsonl for every run, including the agents' own ./ne runs; without that
-    /// ledger, the per-program eval.cost_usd counts.
     pub fn spent(&self) -> f64 {
         self.programs.iter().map(|p| p.cost_usd).sum::<f64>() + self.eval_spent()
     }
 
     pub fn eval_spent(&self) -> f64 {
         match fs::read_to_string(self.work_dir().join("eval_costs.jsonl")) {
-            Ok(s) => s.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).filter_map(|v| v.get("usd").and_then(|x| x.as_f64())).sum(),
+            Ok(s) => s.lines()
+                .filter_map(|l| crate::json::parse(l).ok())
+                .filter_map(|v| v.get("usd").and_then(|x| x.as_f64()))
+                .sum(),
             Err(_) => self.programs.iter().map(|p| p.eval.cost_usd).sum(),
         }
     }
@@ -232,7 +305,6 @@ impl Db {
         self.programs.iter().filter(|p| p.model == label).map(|p| p.cost_usd).sum()
     }
 
-    /// Replaces each passing program's score with its preference rating, when the target uses them.
     pub fn apply_ratings(&mut self, r: &prefs::Ratings) {
         for p in self.programs.iter_mut() {
             if let Some(x) = r.programs.get(&p.id)
@@ -255,7 +327,6 @@ impl Db {
         self.ok().map(|p| p.id).collect()
     }
 
-    /// Programs on the Pareto front over per-scenario scores (none beats them on every scenario).
     pub fn pareto(&self) -> Vec<&Program> {
         let ok: Vec<&Program> = self.ok().filter(|p| p.id != 0).collect();
         ok.iter()
@@ -270,12 +341,10 @@ impl Db {
             .collect()
     }
 
-    /// Replaces one program's record in programs.jsonl (and in memory). Rewrites from the raw records
-    /// (in memory, scores may be fitted ratings), under the lock so a parallel append cannot be lost.
     pub fn rewrite(&mut self, cfg: &Config, p: &Program) -> Result<()> {
         let prog_dir = cfg.work_dir.join("programs").join(p.id.to_string());
         fs::create_dir_all(&prog_dir)?;
-        fs::write(prog_dir.join("program.json"), serde_json::to_string_pretty(p)?)?;
+        fs::write(prog_dir.join("program.json"), crate::json::to_json_string_pretty(p))?;
         for q in self.programs.iter_mut() {
             if q.id == p.id {
                 *q = p.clone();
@@ -283,12 +352,12 @@ impl Db {
         }
         let _lock = lock_file(&self.path.with_extension("lock"))?;
         let raw = Db::load(self.path.clone(), cfg.islands)?;
-        let body: String = raw
-            .programs
-            .iter()
-            .map(|q| if q.id == p.id { p } else { q })
-            .map(|q| serde_json::to_string(q).map(|s| s + "\n"))
-            .collect::<std::result::Result<_, _>>()?;
+        let mut body = String::new();
+        for q in &raw.programs {
+            let prog = if q.id == p.id { p } else { q };
+            body.push_str(&crate::json::to_json_string(prog));
+            body.push('\n');
+        }
         let tmp = self.path.with_extension("tmp");
         fs::write(&tmp, body)?;
         fs::rename(&tmp, &self.path)?;

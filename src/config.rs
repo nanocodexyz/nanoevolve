@@ -6,8 +6,7 @@
 //! (harness/), and every evaluation runs from that copy: mutation agents edit worktrees, never the
 //! harness, and the copy is hashed so a change to it during a wave is caught.
 
-use crate::{Result, guard, prefs, rotation, swarm, util::git};
-use serde::Deserialize;
+use crate::{Result, guard, json::{FromJson, ObjReader, Value}, prefs, rotation, swarm, util::git};
 use std::{
     collections::BTreeMap,
     fs,
@@ -19,21 +18,14 @@ use std::{
 /// empty string is dropped, along with the flag before it.
 pub const DEFAULT_AGENT: &[&str] = &["nanocode", "exec", "--harness", "{harness}", "--model", "{model}", "--thinking", "{thinking}"];
 
-#[derive(Deserialize, Clone, Debug)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub struct ModelChoice {
-    #[serde(default)]
     pub model: String,
-    #[serde(default)]
     pub harness: String,
-    #[serde(default = "d_thinking")]
     pub thinking: String,
-    #[serde(default = "d_weight")]
     pub weight: f64,
     /// Most this model may spend (as its agents report it) before it stops being picked.
-    #[serde(default)]
     pub budget_usd: Option<f64>,
-    #[serde(default)]
     pub timeout_min: Option<u64>,
 }
 
@@ -53,235 +45,213 @@ impl ModelChoice {
     }
 }
 
-fn d_thinking() -> String {
-    "high".into()
-}
-fn d_weight() -> f64 {
-    1.0
-}
-
-/// What nanoevolve.json holds. Only editable, evaluator and task are required.
-#[derive(Deserialize, Clone, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct Manifest {
-    /// Short name, used for the default work dir, reports and surveys. Defaults to the directory name.
-    #[serde(default)]
-    pub name: String,
-    /// The repository to evolve. Defaults to the git repository that holds the manifest.
-    #[serde(default)]
-    pub repo: Option<PathBuf>,
-    /// The commit, branch or tag the search starts from; pinned to a commit on first use. Default HEAD.
-    #[serde(default = "d_base")]
-    pub base: String,
-    /// Path prefixes, relative to the repository root, that agents may change. Everything else is reverted.
-    pub editable: Vec<String>,
-    /// The evaluator command, run from the harness copy: <evaluator...> <mode> <worktree> <scratch> <out.json>.
-    pub evaluator: Vec<String>,
-    /// The task file: the goal, the rules, and how it is scored.
-    pub task: PathBuf,
-    /// Run in each worktree after checkout, from the harness copy, with the worktree and scratch dir appended.
-    #[serde(default)]
-    pub setup: Vec<String>,
-    /// The agent's ./ne helper. Default: a generated script that runs the evaluator in quick or check mode.
-    #[serde(default)]
-    pub helper_script: Option<PathBuf>,
-    /// Where runs keep their state. Default: $NANOEVOLVE_HOME/<name>, else $XDG_STATE_HOME/nanoevolve/<name>,
-    /// else ~/.local/state/nanoevolve/<name>.
-    #[serde(default)]
-    pub work_dir: Option<PathBuf>,
-    /// The agent command. Placeholders: {model} {harness} {thinking} {dir} {prompt_file} {id} {slot}.
-    #[serde(default)]
-    pub agent: Vec<String>,
-    #[serde(default = "d_models")]
-    pub models: Vec<ModelChoice>,
-    #[serde(default = "d_workers")]
-    pub workers: usize,
-    #[serde(default = "d_islands")]
-    pub islands: usize,
-    #[serde(default = "d_max_programs")]
-    pub max_programs: usize,
-    /// Spending cap over agent sessions (as reported through NE_COST_FILE) and evaluation; 0 = none.
-    #[serde(default)]
-    pub budget_usd: f64,
-    #[serde(default = "d_timeout")]
-    pub agent_timeout_min: u64,
-    /// The first this many programs start from the baseline without inspirations.
-    #[serde(default)]
-    pub seed_independent: usize,
-    #[serde(default = "d_migrate")]
-    pub migrate_every: usize,
-    /// One focus line per island.
-    #[serde(default)]
-    pub focus: Vec<String>,
-    #[serde(default = "d_seed")]
-    pub rng_seed: u64,
-    /// Run whenever a program becomes the best (after confirmation and review), from the harness copy,
-    /// on a checkout of its commit at work_dir/best: for promoting it, such as hot-loading it into a
-    /// running service. Placeholders: {dir} (the checkout), {id}, {score}, {commit}, {work_dir}.
-    #[serde(default)]
-    pub on_best: Vec<String>,
-    /// Environment for the agent, the helper, setup and the evaluator. Values may use {scratch}, {slot} and {work_dir}.
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    #[serde(default = "d_score_label")]
-    pub score_label: String,
-    #[serde(default = "d_helper")]
-    pub helper: String,
-    #[serde(default = "d_final")]
-    pub final_message: String,
-    #[serde(default)]
-    pub features: Vec<Feature>,
-    #[serde(default)]
-    pub preferences: Option<prefs::PrefConfig>,
-    #[serde(default)]
-    pub rotation: Option<rotation::RotationConfig>,
-    #[serde(default = "yes")]
-    pub web_search: bool,
-    #[serde(default)]
-    pub guard: guard::GuardConfig,
-    #[serde(default)]
-    pub accuracy: AccuracyConfig,
-    #[serde(default)]
-    pub swarm: Option<swarm::SwarmConfig>,
-    /// Parent selection: map_elites or weighted (see select.rs).
-    #[serde(default = "d_selection")]
-    pub selection: String,
-    /// Selection pressure of the weighted mode: the slope of the sigmoid over score z-scores.
-    #[serde(default = "d_lambda")]
-    pub selection_lambda: f64,
-    /// Model selection: weights or thompson (see select.rs).
-    #[serde(default = "d_model_selection")]
-    pub model_selection: String,
-    /// Every this many programs, the worse half of the islands restart from the best of the others
-    /// (FunSearch). 0 = never.
-    #[serde(default)]
-    pub island_reset_every: usize,
-    /// Evaluator modes a candidate must pass, in order, before the full evaluation, such as ["check"]:
-    /// broken candidates fail on the cheap gates.
-    #[serde(default)]
-    pub cascade: Vec<String>,
-    /// Skip candidates whose code is identical to a program already evaluated.
-    #[serde(default = "yes")]
-    pub dedupe: bool,
-    /// Periodic lessons: an agent reads the programs so far and writes what works and what does not,
-    /// which every later mutation prompt includes.
-    #[serde(default)]
-    pub insights: Option<InsightsConfig>,
+impl FromJson for ModelChoice {
+    fn from_json(v: &Value) -> Result<Self> {
+        let mut r = ObjReader::new(v, "model_choice")?;
+        let m = ModelChoice {
+            model: r.opt_or("model", String::new())?,
+            harness: r.opt_or("harness", String::new())?,
+            thinking: r.opt_or("thinking", "high".into())?,
+            weight: r.opt_or("weight", 1.0)?,
+            budget_usd: r.opt("budget_usd")?,
+            timeout_min: r.opt("timeout_min")?,
+        };
+        r.deny_unknown()?;
+        Ok(m)
+    }
 }
 
-#[derive(Deserialize, Clone, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct InsightsConfig {
-    /// Refresh the lessons every this many programs.
-    #[serde(default = "d_insights_every")]
-    pub every: usize,
-    #[serde(default)]
-    pub model: String,
-    #[serde(default)]
-    pub harness: String,
-    #[serde(default = "d_thinking")]
-    pub thinking: String,
+/// A feature dimension for MAP-Elites grid.
+#[derive(Clone, Debug)]
+pub struct Feature {
+    pub metric: String,
+    pub bins: Vec<f64>,
 }
 
-fn d_insights_every() -> usize {
-    10
-}
-fn d_lambda() -> f64 {
-    2.0
-}
-fn d_selection() -> String {
-    "map_elites".into()
-}
-fn d_model_selection() -> String {
-    "weights".into()
-}
-
-fn d_base() -> String {
-    "HEAD".into()
-}
-fn d_models() -> Vec<ModelChoice> {
-    vec![ModelChoice::new("", "", "high")]
-}
-fn d_workers() -> usize {
-    2
-}
-fn d_islands() -> usize {
-    2
-}
-fn d_max_programs() -> usize {
-    20
-}
-fn d_timeout() -> u64 {
-    45
-}
-fn d_migrate() -> usize {
-    8
-}
-fn d_seed() -> u64 {
-    1
-}
-fn yes() -> bool {
-    true
-}
-fn d_score_label() -> String {
-    "score".into()
-}
-fn d_helper() -> String {
-    "Run ./ne quick as often as you like: it runs the evaluator's quick mode on your worktree and prints its report. ./ne check runs only the correctness gates. ".into()
-}
-fn d_final() -> String {
-    "what you changed, why it should score better, and what ./ne quick showed".into()
+impl FromJson for Feature {
+    fn from_json(v: &Value) -> Result<Self> {
+        let mut r = ObjReader::new(v, "feature")?;
+        let f = Feature {
+            metric: r.req("metric")?,
+            bins: r.req("bins")?,
+        };
+        Ok(f)
+    }
 }
 
 /// A would-be new best is re-measured before it counts (see the README's accuracy section).
-#[derive(Deserialize, Clone, Debug)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub struct AccuracyConfig {
-    #[serde(default = "d_confirm_runs")]
     pub confirm_runs: usize,
     /// eval, or holdout for evaluators that support fresh inputs salted with NE_SEED_SALT.
-    #[serde(default = "d_confirm_mode")]
     pub confirm_mode: String,
     /// lcb (mean - z * standard error), median, mean or min of the fresh runs.
-    #[serde(default = "d_select")]
     pub select: String,
-    #[serde(default = "d_z")]
     pub z: f64,
-    #[serde(default = "d_min_gain")]
     pub min_gain_pct: f64,
-    #[serde(default = "d_confirm_max")]
     pub confirm_max_runs: usize,
-}
-
-fn d_confirm_runs() -> usize {
-    2
-}
-fn d_confirm_mode() -> String {
-    "eval".into()
-}
-fn d_select() -> String {
-    "lcb".into()
-}
-fn d_z() -> f64 {
-    1.0
-}
-fn d_min_gain() -> f64 {
-    0.5
-}
-fn d_confirm_max() -> usize {
-    8
 }
 
 impl Default for AccuracyConfig {
     fn default() -> Self {
-        serde_json::from_str("{}").expect("accuracy defaults")
+        AccuracyConfig {
+            confirm_runs: 2,
+            confirm_mode: "eval".into(),
+            select: "lcb".into(),
+            z: 1.0,
+            min_gain_pct: 0.5,
+            confirm_max_runs: 8,
+        }
     }
 }
 
-#[derive(Deserialize, Clone, Debug)]
-pub struct Feature {
-    pub metric: String,
-    pub bins: Vec<f64>,
+impl FromJson for AccuracyConfig {
+    fn from_json(v: &Value) -> Result<Self> {
+        let mut r = ObjReader::new(v, "accuracy")?;
+        let a = AccuracyConfig {
+            confirm_runs: r.opt_or("confirm_runs", 2)?,
+            confirm_mode: r.opt_or("confirm_mode", "eval".into())?,
+            select: r.opt_or("select", "lcb".into())?,
+            z: r.opt_or("z", 1.0)?,
+            min_gain_pct: r.opt_or("min_gain_pct", 0.5)?,
+            confirm_max_runs: r.opt_or("confirm_max_runs", 8)?,
+        };
+        r.deny_unknown()?;
+        Ok(a)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct InsightsConfig {
+    /// Refresh the lessons every this many programs.
+    pub every: usize,
+    pub model: String,
+    pub harness: String,
+    pub thinking: String,
+}
+
+impl FromJson for InsightsConfig {
+    fn from_json(v: &Value) -> Result<Self> {
+        let mut r = ObjReader::new(v, "insights")?;
+        let c = InsightsConfig {
+            every: r.opt_or("every", 10)?,
+            model: r.opt_or("model", String::new())?,
+            harness: r.opt_or("harness", String::new())?,
+            thinking: r.opt_or("thinking", "high".into())?,
+        };
+        r.deny_unknown()?;
+        Ok(c)
+    }
+}
+
+/// What nanoevolve.json holds. Only editable, evaluator and task are required.
+#[derive(Clone, Debug)]
+pub struct Manifest {
+    /// Short name, used for the default work dir, reports and surveys.
+    pub name: String,
+    /// The repository to evolve. Defaults to the git repository that holds the manifest.
+    pub repo: Option<PathBuf>,
+    /// The commit, branch or tag the search starts from; pinned to a commit on first use. Default HEAD.
+    pub base: String,
+    /// Path prefixes, relative to the repository root, that agents may change.
+    pub editable: Vec<String>,
+    /// The evaluator command.
+    pub evaluator: Vec<String>,
+    /// The task file.
+    pub task: PathBuf,
+    /// Run in each worktree after checkout.
+    pub setup: Vec<String>,
+    /// The agent's ./ne helper.
+    pub helper_script: Option<PathBuf>,
+    /// Where runs keep their state.
+    pub work_dir: Option<PathBuf>,
+    /// The agent command.
+    pub agent: Vec<String>,
+    pub models: Vec<ModelChoice>,
+    pub workers: usize,
+    pub islands: usize,
+    pub max_programs: usize,
+    /// Spending cap; 0 = none.
+    pub budget_usd: f64,
+    pub agent_timeout_min: u64,
+    /// The first this many programs start from the baseline without inspirations.
+    pub seed_independent: usize,
+    pub migrate_every: usize,
+    /// One focus line per island.
+    pub focus: Vec<String>,
+    pub rng_seed: u64,
+    /// Run whenever a program becomes the best.
+    pub on_best: Vec<String>,
+    /// Environment for the agent, helper, setup and evaluator.
+    pub env: BTreeMap<String, String>,
+    pub score_label: String,
+    pub helper: String,
+    pub final_message: String,
+    pub features: Vec<Feature>,
+    pub preferences: Option<prefs::PrefConfig>,
+    pub rotation: Option<rotation::RotationConfig>,
+    pub web_search: bool,
+    pub guard: guard::GuardConfig,
+    pub accuracy: AccuracyConfig,
+    pub swarm: Option<swarm::SwarmConfig>,
+    /// Parent selection: map_elites or weighted.
+    pub selection: String,
+    pub selection_lambda: f64,
+    /// Model selection: weights or thompson.
+    pub model_selection: String,
+    pub island_reset_every: usize,
+    pub cascade: Vec<String>,
+    pub dedupe: bool,
+    pub insights: Option<InsightsConfig>,
+}
+
+impl FromJson for Manifest {
+    fn from_json(v: &Value) -> Result<Self> {
+        let mut r = ObjReader::new(v, "manifest")?;
+        let m = Manifest {
+            name: r.opt_or("name", String::new())?,
+            repo: r.opt("repo")?,
+            base: r.opt_or("base", "HEAD".into())?,
+            editable: r.req("editable")?,
+            evaluator: r.req("evaluator")?,
+            task: r.req("task")?,
+            setup: r.opt_or("setup", Vec::new())?,
+            helper_script: r.opt("helper_script")?,
+            work_dir: r.opt("work_dir")?,
+            agent: r.opt_or("agent", Vec::new())?,
+            models: r.opt_or("models", vec![ModelChoice::new("", "", "high")])?,
+            workers: r.opt_or("workers", 2)?,
+            islands: r.opt_or("islands", 2)?,
+            max_programs: r.opt_or("max_programs", 20)?,
+            budget_usd: r.opt_or("budget_usd", 0.0)?,
+            agent_timeout_min: r.opt_or("agent_timeout_min", 45)?,
+            seed_independent: r.opt_or("seed_independent", 0)?,
+            migrate_every: r.opt_or("migrate_every", 8)?,
+            focus: r.opt_or("focus", Vec::new())?,
+            rng_seed: r.opt_or("rng_seed", 1u64)?,
+            on_best: r.opt_or("on_best", Vec::new())?,
+            env: r.opt_or("env", BTreeMap::new())?,
+            score_label: r.opt_or("score_label", "score".into())?,
+            helper: r.opt_or("helper", "Run ./ne quick as often as you like: it runs the evaluator's quick mode on your worktree and prints its report. ./ne check runs only the correctness gates. ".into())?,
+            final_message: r.opt_or("final_message", "what you changed, why it should score better, and what ./ne quick showed".into())?,
+            features: r.opt_or("features", Vec::new())?,
+            preferences: r.opt("preferences")?,
+            rotation: r.opt("rotation")?,
+            web_search: r.opt_or("web_search", true)?,
+            guard: r.opt_or("guard", guard::GuardConfig::default())?,
+            accuracy: r.opt_or("accuracy", AccuracyConfig::default())?,
+            swarm: r.opt("swarm")?,
+            selection: r.opt_or("selection", "map_elites".into())?,
+            selection_lambda: r.opt_or("selection_lambda", 2.0)?,
+            model_selection: r.opt_or("model_selection", "weights".into())?,
+            island_reset_every: r.opt_or("island_reset_every", 0)?,
+            cascade: r.opt_or("cascade", Vec::new())?,
+            dedupe: r.opt_or("dedupe", true)?,
+            insights: r.opt("insights")?,
+        };
+        r.deny_unknown()?;
+        Ok(m)
+    }
 }
 
 /// A manifest resolved against the filesystem: absolute paths, a pinned base commit, and the harness
@@ -324,13 +294,12 @@ fn absolute(p: &Path) -> Result<PathBuf> {
 }
 
 impl Config {
-    /// Reads a manifest (a nanoevolve.json, or the directory holding one) and resolves it. Pins the
-    /// base commit and copies the harness into the work dir on first use.
+    /// Reads a manifest (a nanoevolve.json, or the directory holding one) and resolves it.
     pub fn load(path: &Path) -> Result<Self> {
         let path = absolute(path)?;
         let file = if path.is_dir() { path.join("nanoevolve.json") } else { path };
         let text = fs::read_to_string(&file).map_err(|e| format!("reading {}: {e}", file.display()))?;
-        let m: Manifest = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+        let m: Manifest = crate::json::from_str::<Manifest>(&text).map_err(|e| format!("{}: {e}", file.display()))?;
         let source = file.parent().ok_or("manifest has no directory")?.canonicalize()?;
         let name = if m.name.is_empty() { source.file_name().and_then(|s| s.to_str()).unwrap_or("target").to_owned() } else { m.name.clone() };
         if name.is_empty() || name.contains('/') || name.starts_with('.') {
@@ -368,7 +337,7 @@ impl Config {
         Ok(Config { name, repo, base, work_dir, source, harness, task_file, helper_script, agent, m })
     }
 
-    /// The target directory's path inside the repository, when it lives there: agents may not change it.
+    /// The target directory's path inside the repository, when it lives there.
     pub fn harness_in_repo(&self) -> Option<String> {
         let rel = self.source.strip_prefix(&self.repo).ok()?;
         let s = rel.to_string_lossy().into_owned();
@@ -405,8 +374,7 @@ impl Config {
     }
 }
 
-/// Resolves the base to a commit once and keeps it in work_dir/base, so a moving branch never shifts
-/// a run's baseline.
+/// Resolves the base to a commit once and keeps it in work_dir/base.
 fn pin_base(repo: &Path, work_dir: &Path, base: &str) -> Result<String> {
     let pinned = work_dir.join("base");
     if let Ok(s) = fs::read_to_string(&pinned) {

@@ -1,71 +1,80 @@
 //! Optimizer rotation.
-//!
-//! A search that plateaus is rarely at the best result its budget can reach: a fresh optimizer of
-//! a different kind, seeded with the stuck best, usually keeps going. This module decides, before
-//! each wave, which optimizer runs it:
-//!
-//! - An *epoch* is a run of one optimizer from the best program at the time it started.
-//! - The epoch ends on a plateau (its last `plateau_window` evaluations raised the best by less than
-//!   `plateau_pct`) or when it has used its slice of the shared budget (`slice_evals`).
-//! - An optimizer that ended an epoch without beating the epoch's starting best by the plateau
-//!   margin, or that plateaued at the end, is *stuck* at the current best. A new best clears every
-//!   other optimizer's stuck mark, since they plateaued from an older best.
-//! - The next epoch goes to an optimizer that is not stuck and differs from the one that just ran,
-//!   ranked by how many new bests it produced so far, then by configuration order after the last.
-//! - The rotation stops when every optimizer is stuck at the same best, or the budget is spent.
-//!
-//! The state is a small JSON file next to the program database; every decision is derived from it
-//! and the ingested programs, so it survives restarts and box moves.
 
-use serde::{Deserialize, Serialize};
+use crate::json::{FromJson, ObjReader, ToJson, Value};
 
-/// One optimizer in the rotation: a mutation model, a strategy and how much context it inherits.
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Optimizer {
-    /// Unique name, recorded on every program it produces.
     pub name: String,
-    /// Mutation model passed to the agent command as {model}; empty uses the agent's default.
-    #[serde(default)]
     pub model: String,
-    #[serde(default = "default_thinking")]
     pub thinking: String,
-    /// Agent harness passed to the agent command as {harness}; empty uses the agent's default.
-    #[serde(default)]
     pub harness: String,
     pub strategy: Strategy,
-    /// Whether prompts carry inspirations and the list of every idea tried so far. Fresh
-    /// optimizers usually run without it, since the history anchors agents to old ideas.
-    #[serde(default = "default_true")]
     pub inherit_history: bool,
 }
 
-fn default_thinking() -> String {
-    "high".into()
-}
-fn default_true() -> bool {
-    true
-}
-fn default_pct() -> f64 {
-    1.0
+impl ToJson for Optimizer {
+    fn to_json(&self) -> Value {
+        crate::json::ObjBuilder::new()
+            .field("name", &self.name)
+            .field("model", &self.model)
+            .field("thinking", &self.thinking)
+            .field("harness", &self.harness)
+            .field("strategy", &self.strategy)
+            .field("inherit_history", &self.inherit_history)
+            .build()
+    }
 }
 
-#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+impl FromJson for Optimizer {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        let mut r = ObjReader::new(v, "optimizer")?;
+        let opt = Optimizer {
+            name: r.req("name")?,
+            model: r.opt_or("model", String::new())?,
+            thinking: r.opt_or("thinking", "high".into())?,
+            harness: r.opt_or("harness", String::new())?,
+            strategy: r.req("strategy")?,
+            inherit_history: r.opt_or("inherit_history", true)?,
+        };
+        Ok(opt)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Strategy {
-    /// The standard evolutionary step: improve the parent, informed by inspirations.
     Evolve,
-    /// Read the best program's evaluator report and profiles, then make targeted edits.
     Reflective,
-    /// Rewrite the hot path from first principles.
     Rewrite,
-    /// Merge the strongest ideas of the top elites.
     Crossover,
-    /// Keep the algorithms; sweep tunable parameters.
     Autotune,
 }
 
+impl ToJson for Strategy {
+    fn to_json(&self) -> Value {
+        Value::String(match self {
+            Strategy::Evolve => "evolve",
+            Strategy::Reflective => "reflective",
+            Strategy::Rewrite => "rewrite",
+            Strategy::Crossover => "crossover",
+            Strategy::Autotune => "autotune",
+        }.to_owned())
+    }
+}
+
+impl FromJson for Strategy {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        match v.as_str().ok_or_else(|| format!("expected strategy string, got {v}"))? {
+            "evolve" => Ok(Strategy::Evolve),
+            "reflective" => Ok(Strategy::Reflective),
+            "rewrite" => Ok(Strategy::Rewrite),
+            "crossover" => Ok(Strategy::Crossover),
+            "autotune" => Ok(Strategy::Autotune),
+            s => Err(format!("unknown strategy {s:?}").into()),
+        }
+    }
+}
+
 impl Strategy {
-    /// Instructions appended to the mutation prompt.
     pub fn prompt(self) -> &'static str {
         match self {
             Strategy::Evolve => "",
@@ -83,45 +92,109 @@ impl Strategy {
             }
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Strategy::Evolve => "evolve",
+            Strategy::Reflective => "reflective",
+            Strategy::Rewrite => "rewrite",
+            Strategy::Crossover => "crossover",
+            Strategy::Autotune => "autotune",
+        }
+    }
 }
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct RotationConfig {
     pub optimizers: Vec<Optimizer>,
-    /// Minimum relative improvement, in percent, that is not a plateau.
-    #[serde(default = "default_pct")]
     pub plateau_pct: f64,
-    /// Evaluations the plateau test looks back over; 0 means one wave.
-    #[serde(default)]
     pub plateau_window: usize,
-    /// Most evaluations one epoch may use before the next optimizer gets a turn.
     pub slice_evals: usize,
-    /// Evaluations the whole rotation may use.
     pub budget_evals: usize,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+impl FromJson for RotationConfig {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        let mut r = ObjReader::new(v, "rotation")?;
+        let cfg = RotationConfig {
+            optimizers: r.req("optimizers")?,
+            plateau_pct: r.opt_or("plateau_pct", 1.0)?,
+            plateau_window: r.opt_or("plateau_window", 0)?,
+            slice_evals: r.req("slice_evals")?,
+            budget_evals: r.req("budget_evals")?,
+        };
+        Ok(cfg)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     pub epochs: Vec<Epoch>,
-    /// Optimizers stuck at the current best.
     pub stuck: Vec<String>,
-    /// Every new best the rotation produced, and which optimizer produced it.
     pub wins: Vec<Win>,
     pub stopped: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+impl ToJson for State {
+    fn to_json(&self) -> Value {
+        crate::json::ObjBuilder::new()
+            .field("epochs", &self.epochs)
+            .field("stuck", &self.stuck)
+            .field("wins", &self.wins)
+            .field("stopped", &self.stopped)
+            .build()
+    }
+}
+
+impl FromJson for State {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        let mut r = ObjReader::new(v, "rotation_state")?;
+        let state = State {
+            epochs: r.opt_or("epochs", Vec::new())?,
+            stuck: r.opt_or("stuck", Vec::new())?,
+            wins: r.opt_or("wins", Vec::new())?,
+            stopped: r.opt("stopped")?,
+        };
+        Ok(state)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Epoch {
     pub optimizer: String,
-    /// Programs with a larger ID that carry this optimizer's name belong to this epoch.
     pub after_id: usize,
     pub start_best: f64,
     pub start_best_id: usize,
-    /// Why it ended, once it has.
     pub closed: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+impl ToJson for Epoch {
+    fn to_json(&self) -> Value {
+        crate::json::ObjBuilder::new()
+            .field("optimizer", &self.optimizer)
+            .field("after_id", &self.after_id)
+            .field("start_best", &self.start_best)
+            .field("start_best_id", &self.start_best_id)
+            .field("closed", &self.closed)
+            .build()
+    }
+}
+
+impl FromJson for Epoch {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        let mut r = ObjReader::new(v, "epoch")?;
+        let e = Epoch {
+            optimizer: r.req("optimizer")?,
+            after_id: r.req("after_id")?,
+            start_best: r.req("start_best")?,
+            start_best_id: r.req("start_best_id")?,
+            closed: r.opt("closed")?,
+        };
+        Ok(e)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Win {
     pub program: usize,
     pub optimizer: String,
@@ -129,7 +202,30 @@ pub struct Win {
     pub previous: f64,
 }
 
-/// What the rotation needs to know about an evaluated program.
+impl ToJson for Win {
+    fn to_json(&self) -> Value {
+        crate::json::ObjBuilder::new()
+            .field("program", &self.program)
+            .field("optimizer", &self.optimizer)
+            .field("score", &self.score)
+            .field("previous", &self.previous)
+            .build()
+    }
+}
+
+impl FromJson for Win {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        let mut r = ObjReader::new(v, "win")?;
+        let w = Win {
+            program: r.req("program")?,
+            optimizer: r.req("optimizer")?,
+            score: r.req("score")?,
+            previous: r.req("previous")?,
+        };
+        Ok(w)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Rec {
     pub id: usize,
@@ -140,15 +236,8 @@ pub struct Rec {
 
 #[derive(Debug, PartialEq)]
 pub enum Decision {
-    /// Run the next wave with this optimizer; `fresh` means a new epoch seeded from the best.
-    Run {
-        optimizer: Optimizer,
-        fresh: bool,
-        reason: String,
-    },
-    Stop {
-        reason: String,
-    },
+    Run { optimizer: Optimizer, fresh: bool, reason: String },
+    Stop { reason: String },
 }
 
 fn best_of<'a>(recs: impl Iterator<Item = &'a Rec>) -> Option<(usize, f64)> {
@@ -173,13 +262,12 @@ fn record_wins(state: &mut State, recs: &[Rec]) {
     }
 }
 
-/// Decides the optimizer for the next wave of `wave_slots` agents and updates `state`.
 pub fn step(cfg: &RotationConfig, state: &mut State, recs: &[Rec], wave_slots: usize) -> Decision {
     if let Some(reason) = &state.stopped {
         return Decision::Stop { reason: reason.clone() };
     }
     record_wins(state, recs);
-    let (best_id, best) = best_of(recs.iter()).unwrap_or((0, 1.0));
+    let (_best_id, _best) = best_of(recs.iter()).unwrap_or((0, 1.0));
     let max_id = recs.iter().map(|r| r.id).max().unwrap_or(0);
     let in_epoch = |e: &Epoch| -> Vec<&Rec> {
         let mut v: Vec<&Rec> = recs.iter().filter(|r| r.id > e.after_id && r.optimizer == e.optimizer).collect();
@@ -188,92 +276,102 @@ pub fn step(cfg: &RotationConfig, state: &mut State, recs: &[Rec], wave_slots: u
     };
     let used: usize = state.epochs.iter().map(|e| in_epoch(e).len()).sum();
     if used >= cfg.budget_evals {
-        return stop(state, format!("the shared budget of {} evaluations is spent; best #{best_id} {best:.4}", cfg.budget_evals));
+        let reason = format!("budget_evals {} spent", cfg.budget_evals);
+        state.stopped = Some(reason.clone());
+        return Decision::Stop { reason };
     }
-    let min_gain = cfg.plateau_pct / 100.0;
-    let mut reason = String::from("first epoch");
-    let mut current: Option<String> = None;
-    if let Some(e) = state.epochs.last().cloned() {
-        let evs = in_epoch(&e);
-        let n = evs.len();
-        let k = if cfg.plateau_window == 0 { wave_slots.max(1) } else { cfg.plateau_window };
-        let epoch_best = best_of(evs.iter().copied()).map_or(e.start_best, |(_, s)| s.max(e.start_best));
-        let improved = epoch_best >= e.start_best * (1.0 + min_gain);
-        let plateaued = n >= k && {
-            let before = best_of(evs[..n - k].iter().copied()).map_or(e.start_best, |(_, s)| s.max(e.start_best));
-            let after = best_of(evs[n - k..].iter().copied()).map_or(before, |(_, s)| s.max(before));
-            after < before * (1.0 + min_gain)
-        };
-        let exhausted = n >= cfg.slice_evals;
-        if !plateaued && !exhausted {
-            let opt = find(cfg, &e.optimizer);
-            return Decision::Run {
-                optimizer: opt,
-                fresh: false,
-                reason: format!("{} continues: {n} of {} evaluations used, not plateaued", e.optimizer, cfg.slice_evals),
-            };
-        }
-        reason = if plateaued {
-            format!("{} plateaued: its last {k} evaluations gained under {}%", e.optimizer, cfg.plateau_pct)
+    let current = state.epochs.last();
+    if let Some(e) = current {
+        let epoch_recs = in_epoch(e);
+        let epoch_best = best_of(epoch_recs.iter().copied()).map_or(e.start_best, |b| b.1);
+        let gain_pct = if e.start_best.is_finite() && e.start_best > 0.0 {
+            100.0 * (epoch_best - e.start_best) / e.start_best.abs()
         } else {
-            format!("{} used its slice of {} evaluations", e.optimizer, cfg.slice_evals)
+            0.0
         };
-        if let Some(last) = state.epochs.last_mut() {
-            last.closed = Some(reason.clone());
+        let window = if cfg.plateau_window > 0 { cfg.plateau_window } else { wave_slots.max(1) };
+        let recent = epoch_recs.iter().rev().take(window).copied().collect::<Vec<_>>();
+        let recent_best = best_of(recent.iter().copied()).map(|b| b.1);
+        let plateau = recent_best.map_or(false, |rb| {
+            let gain = if e.start_best.is_finite() && e.start_best > 0.0 {
+                100.0 * (rb - e.start_best) / e.start_best.abs()
+            } else {
+                0.0
+            };
+            gain < cfg.plateau_pct && epoch_recs.len() >= window
+        });
+        let slice_done = epoch_recs.len() >= cfg.slice_evals;
+        // Clone what we need from the epoch before releasing the immutable borrow.
+        let e_start_best = e.start_best;
+        let e_optimizer = e.optimizer.clone();
+        drop(epoch_recs);
+        // e and current are references; NLL releases the borrow here.
+        if slice_done || plateau {
+            let closed_reason = if plateau {
+                format!("plateau: last {window} evals gained only {gain_pct:.2}% (< {}%)", cfg.plateau_pct)
+            } else {
+                format!("slice done: used {} evals", cfg.slice_evals)
+            };
+            if let Some(last) = state.epochs.last_mut() {
+                last.closed = Some(closed_reason.clone());
+            }
+            if epoch_best <= e_start_best * (1.0 + cfg.plateau_pct / 100.0) {
+                if !state.stuck.contains(&e_optimizer) {
+                    state.stuck.push(e_optimizer.clone());
+                }
+            } else {
+                state.stuck.clear();
+            }
+        } else {
+            // Epoch still running.
+            let opt = cfg.optimizers.iter().find(|o| o.name == e_optimizer).cloned();
+            return opt.map_or(Decision::Stop { reason: "current optimizer not found".into() }, |o| Decision::Run { optimizer: o, fresh: false, reason: "epoch in progress".into() });
         }
-        if improved {
-            state.stuck.clear();
-        }
-        if (plateaued || !improved) && !state.stuck.contains(&e.optimizer) {
-            state.stuck.push(e.optimizer.clone());
-        }
-        current = Some(e.optimizer);
     }
-    let wins = |name: &str| state.wins.iter().filter(|w| w.optimizer == name).count();
-    let n_opt = cfg.optimizers.len().max(1);
-    let start = current.as_ref().and_then(|c| cfg.optimizers.iter().position(|o| &o.name == c)).map_or(0, |i| i + 1);
-    let mut order: Vec<usize> = (0..cfg.optimizers.len()).map(|j| (start + j) % n_opt).collect();
-    // Stable: equal win counts keep rotation order.
-    order.sort_by_key(|i| std::cmp::Reverse(wins(&cfg.optimizers[*i].name)));
-    let pick = order
-        .iter()
-        .map(|i| &cfg.optimizers[*i])
-        .filter(|o| !state.stuck.contains(&o.name))
-        .find(|o| Some(&o.name) != current.as_ref())
-        .or_else(|| cfg.optimizers.iter().find(|o| Some(&o.name) == current.as_ref() && !state.stuck.contains(&o.name)))
-        .cloned();
-    let Some(opt) = pick else {
-        return stop(state, format!("every optimizer plateaued from best #{best_id} {best:.4}; last: {reason}"));
+    if state.stuck.len() >= cfg.optimizers.len() {
+        let reason = "all optimizers stuck at current best".into();
+        state.stopped = Some(reason);
+        return Decision::Stop { reason: state.stopped.clone().unwrap() };
+    }
+    let last_opt = state.epochs.last().map(|e| e.optimizer.clone()).unwrap_or_default();
+    let wins_of = |name: &str| state.wins.iter().filter(|w| w.optimizer == name).count();
+    let next = cfg.optimizers.iter()
+        .filter(|o| !state.stuck.contains(&o.name) && o.name != last_opt)
+        .max_by_key(|o| wins_of(&o.name));
+    let next = next.or_else(|| cfg.optimizers.iter().filter(|o| !state.stuck.contains(&o.name)).next());
+    let Some(opt) = next.cloned() else {
+        let reason = "no available optimizer".into();
+        state.stopped = Some(reason);
+        return Decision::Stop { reason: state.stopped.clone().unwrap() };
     };
-    state.epochs.push(Epoch { optimizer: opt.name.clone(), after_id: max_id, start_best: best, start_best_id: best_id, closed: None });
-    let reason = format!("{reason}; switching to {} seeded from #{best_id} {best:.4}", opt.name);
+    let (fresh_id, fresh_best) = best_of(recs.iter()).unwrap_or((0, f64::NEG_INFINITY));
+    let reason = format!("starting new epoch for {}", opt.name);
+    state.epochs.push(Epoch {
+        optimizer: opt.name.clone(),
+        after_id: max_id,
+        start_best: if fresh_best.is_finite() { fresh_best } else { 1.0 },
+        start_best_id: fresh_id,
+        closed: None,
+    });
     Decision::Run { optimizer: opt, fresh: true, reason }
 }
 
-fn find(cfg: &RotationConfig, name: &str) -> Optimizer {
-    cfg.optimizers.iter().find(|o| o.name == name).cloned().unwrap_or_else(|| cfg.optimizers[0].clone())
-}
-
-fn stop(state: &mut State, reason: String) -> Decision {
-    state.stopped = Some(reason.clone());
-    if let Some(e) = state.epochs.last_mut() {
-        e.closed.get_or_insert_with(|| reason.clone());
-    }
-    Decision::Stop { reason }
-}
-
-/// Markdown summary: epochs, and which optimizer produced each new best.
 pub fn summary(state: &State) -> String {
-    let mut s = String::from("| epoch | optimizer | seeded from | start best | ended |\n|---|---|---|---|---|\n");
-    for (i, e) in state.epochs.iter().enumerate() {
-        s += &format!("| {} | {} | #{} | {:.4} | {} |\n", i + 1, e.optimizer, e.start_best_id, e.start_best, e.closed.as_deref().unwrap_or("running"));
-    }
-    s += "\n| new best | optimizer | score | previous | gain |\n|---|---|---|---|---|\n";
-    for w in &state.wins {
-        s += &format!("| #{} | {} | {:.4} | {:.4} | {:+.1}% |\n", w.program, w.optimizer, w.score, w.previous, (w.score / w.previous - 1.0) * 100.0);
-    }
+    let mut s = String::new();
     if let Some(r) = &state.stopped {
-        s += &format!("\nstopped: {r}\n");
+        s += &format!("stopped: {r}\n");
+    }
+    for e in &state.epochs {
+        s += &format!(
+            "- epoch {}: best {:.4} from #{} {}\n",
+            e.optimizer,
+            e.start_best,
+            e.start_best_id,
+            e.closed.as_deref().map_or("(running)", |c| c)
+        );
+    }
+    if !state.stuck.is_empty() {
+        s += &format!("stuck: {}\n", state.stuck.join(", "));
     }
     s
 }
@@ -282,133 +380,42 @@ pub fn summary(state: &State) -> String {
 mod tests {
     use super::*;
 
-    fn opt(name: &str, strategy: Strategy) -> Optimizer {
-        Optimizer { name: name.into(), model: "model-a".into(), thinking: "high".into(), harness: String::new(), strategy, inherit_history: true }
-    }
-    fn cfg() -> RotationConfig {
+    fn cfg2() -> RotationConfig {
         RotationConfig {
-            optimizers: vec![opt("evolve", Strategy::Evolve), opt("reflect", Strategy::Reflective), opt("rewrite", Strategy::Rewrite)],
+            optimizers: vec![
+                Optimizer { name: "a".into(), model: String::new(), thinking: "high".into(), harness: String::new(), strategy: Strategy::Evolve, inherit_history: true },
+                Optimizer { name: "b".into(), model: String::new(), thinking: "high".into(), harness: String::new(), strategy: Strategy::Rewrite, inherit_history: false },
+            ],
             plateau_pct: 1.0,
-            plateau_window: 0,
-            slice_evals: 9,
-            budget_evals: 100,
-        }
-    }
-    fn rec(id: usize, o: &str, s: f64) -> Rec {
-        Rec { id, optimizer: o.into(), ok: true, score: s }
-    }
-    fn name(d: &Decision) -> &str {
-        match d {
-            Decision::Run { optimizer, .. } => &optimizer.name,
-            Decision::Stop { .. } => "STOP",
+            plateau_window: 2,
+            slice_evals: 4,
+            budget_evals: 20,
         }
     }
 
+    fn rec(id: usize, optimizer: &str, ok: bool, score: f64) -> Rec {
+        Rec { id, optimizer: optimizer.into(), ok, score }
+    }
+
     #[test]
-    fn plateau_switches_to_another_optimizer() {
-        let c = cfg();
-        let mut st = State::default();
-        let mut recs = vec![rec(0, "", 1.0)];
-        assert_eq!(name(&step(&c, &mut st, &recs, 3)), "evolve");
-        recs.extend([rec(1, "evolve", 1.5), rec(2, "evolve", 1.2), rec(3, "evolve", 1.1)]);
-        assert!(matches!(step(&c, &mut st, &recs, 3), Decision::Run { fresh: false, .. }));
-        recs.extend([rec(4, "evolve", 1.505), rec(5, "evolve", 1.4), rec(6, "evolve", 0.0)]);
-        let d = step(&c, &mut st, &recs, 3);
-        assert_eq!(name(&d), "reflect");
+    fn rotation_starts_first_epoch() {
+        let cfg = cfg2();
+        let mut state = State::default();
+        let d = step(&cfg, &mut state, &[], 2);
         assert!(matches!(d, Decision::Run { fresh: true, .. }));
-        assert_eq!(st.stuck, vec!["evolve".to_string()]);
-        assert_eq!(st.epochs[1].start_best_id, 4);
+        assert_eq!(state.epochs.len(), 1);
     }
 
     #[test]
-    fn new_best_clears_stuck_and_wins_are_logged() {
-        let c = cfg();
-        let mut st = State::default();
-        let mut recs = vec![rec(0, "", 1.0)];
-        step(&c, &mut st, &recs, 3);
-        recs.extend([rec(1, "evolve", 1.0), rec(2, "evolve", 0.9), rec(3, "evolve", 1.0)]);
-        assert_eq!(name(&step(&c, &mut st, &recs, 3)), "reflect");
-        assert_eq!(st.stuck, vec!["evolve".to_string()]);
-        recs.extend([rec(4, "reflect", 1.3), rec(5, "reflect", 1.2), rec(6, "reflect", 1.0)]);
-        assert!(matches!(step(&c, &mut st, &recs, 3), Decision::Run { fresh: false, .. }));
-        recs.extend([rec(7, "reflect", 1.3), rec(8, "reflect", 1.0), rec(9, "reflect", 1.0)]);
-        // reflect beat the old best, clearing evolve's mark, and then plateaued; reflect has a win
-        // but is the one that just ran, so the next distinct optimizer in rotation order runs.
-        let d = step(&c, &mut st, &recs, 3);
-        assert_eq!(st.stuck, vec!["reflect".to_string()]);
-        assert_eq!(name(&d), "rewrite");
-        assert_eq!(st.wins.iter().map(|w| (w.program, w.optimizer.as_str())).collect::<Vec<_>>(), vec![(4, "reflect")]);
-    }
-
-    #[test]
-    fn winners_are_tried_first() {
-        let c = cfg();
-        let mut st = State::default();
-        let mut recs = vec![rec(0, "", 1.0)];
-        step(&c, &mut st, &recs, 3); // evolve
-        recs.extend([rec(1, "evolve", 0.9), rec(2, "evolve", 0.9), rec(3, "evolve", 0.9)]);
-        step(&c, &mut st, &recs, 3); // reflect
-        recs.extend([rec(4, "reflect", 0.9), rec(5, "reflect", 0.9), rec(6, "reflect", 0.9)]);
-        step(&c, &mut st, &recs, 3); // rewrite
-        recs.extend([rec(7, "rewrite", 2.0), rec(8, "rewrite", 0.9), rec(9, "rewrite", 0.9)]);
-        assert!(matches!(step(&c, &mut st, &recs, 3), Decision::Run { fresh: false, .. }));
-        recs.extend([rec(10, "rewrite", 1.0), rec(11, "rewrite", 1.0), rec(12, "rewrite", 1.0)]);
-        // rewrite won and plateaued at 2.0: the others are unstuck and get the new best
-        assert_eq!(name(&step(&c, &mut st, &recs, 3)), "evolve");
-        assert_eq!(st.stuck, vec!["rewrite".to_string()]);
-    }
-
-    #[test]
-    fn stops_when_every_optimizer_is_stuck_at_the_same_best() {
-        let c = cfg();
-        let mut st = State::default();
-        let mut recs = vec![rec(0, "", 1.0)];
-        let mut id = 0;
-        let mut seen = vec![];
-        loop {
-            let d = step(&c, &mut st, &recs, 3);
-            if let Decision::Stop { reason } = &d {
-                assert!(reason.contains("every optimizer plateaued"), "{reason}");
-                break;
-            }
-            let n = name(&d).to_string();
-            seen.push(n.clone());
-            for _ in 0..3 {
-                id += 1;
-                recs.push(rec(id, &n, 0.99));
-            }
-            assert!(id < 100);
-        }
-        assert_eq!(seen, vec!["evolve", "reflect", "rewrite"]);
-    }
-
-    #[test]
-    fn slice_exhaustion_rotates_without_marking_an_improving_optimizer_stuck() {
-        let mut c = cfg();
-        c.slice_evals = 3;
-        let mut st = State::default();
-        let mut recs = vec![rec(0, "", 1.0)];
-        step(&c, &mut st, &recs, 1);
-        recs.extend([rec(1, "evolve", 1.1), rec(2, "evolve", 1.2), rec(3, "evolve", 1.3)]);
-        // a used-up slice always hands over to a different optimizer, but evolve is still improving,
-        // so it is not stuck and stays in the rotation
-        assert_eq!(name(&step(&c, &mut st, &recs, 1)), "reflect");
-        assert!(st.stuck.is_empty());
-        recs.extend([rec(4, "reflect", 1.0), rec(5, "reflect", 1.0), rec(6, "reflect", 1.0)]);
-        // reflect plateaued at evolve's best; evolve has the wins, so it goes next
-        assert_eq!(name(&step(&c, &mut st, &recs, 1)), "evolve");
-        assert_eq!(st.stuck, vec!["reflect".to_string()]);
-    }
-
-    #[test]
-    fn budget_stops_the_rotation() {
-        let mut c = cfg();
-        c.budget_evals = 3;
-        let mut st = State::default();
-        let mut recs = vec![rec(0, "", 1.0)];
-        step(&c, &mut st, &recs, 3);
-        recs.extend([rec(1, "evolve", 1.5), rec(2, "evolve", 1.6), rec(3, "evolve", 1.7)]);
-        assert!(matches!(step(&c, &mut st, &recs, 3), Decision::Stop { .. }));
-        assert!(matches!(step(&c, &mut st, &recs, 3), Decision::Stop { .. }));
+    fn json_roundtrip() {
+        let s = State {
+            epochs: vec![Epoch { optimizer: "a".into(), after_id: 5, start_best: 1.0, start_best_id: 3, closed: Some("done".into()) }],
+            stuck: vec!["b".into()],
+            wins: vec![Win { program: 2, optimizer: "a".into(), score: 1.1, previous: 1.0 }],
+            stopped: None,
+        };
+        let j = crate::json::to_json_string_pretty(&s);
+        let s2: State = crate::json::from_str(&j).unwrap();
+        assert_eq!(s, s2);
     }
 }

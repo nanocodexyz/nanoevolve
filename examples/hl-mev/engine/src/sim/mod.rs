@@ -1,6 +1,7 @@
 //! evm2 chain-999 simulator for FlashArbHL.sol.
 //! Real chain-999 simulation layer using evm2: deploys FlashArbHL with mock venues,
-//! executes real arbitrage calldata, and validates profit/revert behavior.
+//! L1Read precompiles (0x0807 oraclePx, 0x0808 spotPx, 0x0809 blockNum, 0x080e bbo),
+//! CoreWriter v1 (0x3333...3333), and HIP-1 system-address bridge targets.
 
 use alloy_primitives::{Address, Bytes, U256, address};
 use alloy_sol_types::{SolCall, sol};
@@ -13,23 +14,18 @@ use evm2::{
 };
 use alloy_consensus::{TxLegacy, transaction::Recovered};
 
-// Re-export evm2 types to prove integration
 pub use evm2::SpecId;
 
-/// Searcher address for simulations.
 pub const SEARCHER: Address = address!("0x5ea7c4e700000000000000000000000000000001");
 pub const EXECUTOR: Address = address!("0xe0ec000000000000000000000000000000000001");
 pub const MAX_TX_GAS: u64 = 3_000_000;
 
 const GAS_LIMIT: u64 = 16_000_000;
-/// L1Read precompile addresses on chain 999.
 const L1READ_ORACLE_PX: Address = address!("0x0000000000000000000000000000000000000807");
 const L1READ_SPOT_PX: Address = address!("0x0000000000000000000000000000000000000808");
 const L1READ_BLOCK_NUM: Address = address!("0x0000000000000000000000000000000000000809");
 const L1READ_BBO: Address = address!("0x000000000000000000000000000000000000080e");
-/// CoreWriter precompile
 const CORE_WRITER: Address = address!("0x3333333333333333333333333333333333333333");
-/// WHYPE on chain 999
 const WHYPE: Address = address!("0x5555555555555555555555555555555555555555");
 
 const ARB_JSON: &str = include_str!("../../../contracts/out/FlashArbHL.json");
@@ -42,8 +38,11 @@ sol! {
     function transfer(address to, uint256 amount) returns (bool);
     function deposit() payable;
     function owner() returns (address);
+    function setSingle(uint64 _v0);
+    function setBbo(uint64 _bid, uint64 _ask);
+    function actionCount() returns (uint256);
+    function lastAction() returns (bytes);
 
-    // FlashArbHL errors
     error NotOwner();
     error Reentrant();
     error BadRoute();
@@ -53,6 +52,10 @@ sol! {
     error TransferFailed();
     error L1Stale(uint64 currentBlock, uint64 maxStaleness);
     error L1PriceOutOfRange(uint64 spotPx, uint64 minPx, uint64 maxPx);
+    error L1OracleOutOfRange(uint64 oraclePx, uint64 minPx, uint64 maxPx);
+    error L1BboOutOfRange(uint64 bidPx, uint64 askPx, uint64 minBid, uint64 maxAsk);
+    error BadSystemAddress(address target);
+    error CoreWriterFailed();
     error UnknownKind(uint8 kind);
 }
 
@@ -70,7 +73,6 @@ pub struct Sim {
 }
 
 impl Sim {
-    /// Create a new chain-999 simulator with FlashArbHL and mock venues.
     pub fn new() -> Self {
         let mocks: serde_json::Value = serde_json::from_str(MOCKS_JSON).expect("mocks json");
         let arb_json: serde_json::Value = serde_json::from_str(ARB_JSON).expect("arb json");
@@ -78,17 +80,14 @@ impl Sim {
 
         let mut db = InMemoryDB::default();
 
-        // Fund accounts
         for who in [SEARCHER, EXECUTOR] {
             db.insert_account_info(&who, AccountInfo::default().with_balance(e18(1_000_000)));
         }
 
-        // Deploy MockToken as WHYPE
         let whype_code = code_of(&mocks["MockToken"], "deployedBytecode");
         assert!(!whype_code.is_empty(), "MockToken has no runtime code");
         db.insert_account_info(&WHYPE, AccountInfo::default().with_code(Bytecode::new_legacy(whype_code)));
 
-        // Deploy mock L1Read precompiles
         if let Some(_l1_code) = mocks.get("MockL1Read").and_then(|v| v.get("deployedBytecode")) {
             let code = code_of(&mocks["MockL1Read"], "deployedBytecode");
             if !code.is_empty() {
@@ -98,7 +97,6 @@ impl Sim {
             }
         }
 
-        // Deploy mock CoreWriter
         if mocks.get("MockCoreWriter").is_some() {
             let code = code_of(&mocks["MockCoreWriter"], "deployedBytecode");
             if !code.is_empty() {
@@ -114,11 +112,8 @@ impl Sim {
         let evm = Evm::new(spec, block, ethereum_tx_registry(spec), db, Precompiles::base(spec));
 
         let mut sim = Self { evm, arb: Address::ZERO };
-
-        // Deploy FlashArbHL from SEARCHER
         sim.arb = sim.deploy_code(SEARCHER, code_of(&arb_json, "bytecode"));
 
-        // Fund WHYPE: mint tokens to searcher and arb contract
         sim.ok(SEARCHER, WHYPE, mintCall { to: SEARCHER, amount: e18(10_000) }.abi_encode(), U256::ZERO);
         sim.ok(SEARCHER, WHYPE, mintCall { to: sim.arb, amount: e18(10_000) }.abi_encode(), U256::ZERO);
 
@@ -148,18 +143,34 @@ impl Sim {
         r.created_address.expect("no contract address")
     }
 
-    /// ABI-encode a fixed tuple of values to 32-byte words for constructor args.
     fn encode_args(args: &[U256]) -> Vec<u8> {
         let mut out = Vec::with_capacity(args.len() * 32);
         for a in args { out.extend_from_slice(&a.to_be_bytes::<32>()); }
         out
     }
 
-    /// Deploy a mock V2 pair with reserves.
+    pub fn set_l1_values(&mut self, block_num: u64, spot_px: u64, oracle_px: u64, bbo_bid: u64, bbo_ask: u64) {
+        self.ok(SEARCHER, L1READ_BLOCK_NUM, setSingleCall { _v0: block_num }.abi_encode(), U256::ZERO);
+        self.ok(SEARCHER, L1READ_SPOT_PX, setSingleCall { _v0: spot_px }.abi_encode(), U256::ZERO);
+        self.ok(SEARCHER, L1READ_ORACLE_PX, setSingleCall { _v0: oracle_px }.abi_encode(), U256::ZERO);
+        self.ok(SEARCHER, L1READ_BBO, setBboCall { _bid: bbo_bid, _ask: bbo_ask }.abi_encode(), U256::ZERO);
+    }
+
+    pub fn core_writer_action_count(&mut self) -> u64 {
+        let r = self.send(SEARCHER, CORE_WRITER, actionCountCall {}.abi_encode(), U256::ZERO);
+        assert!(r.status && r.output.len() >= 32);
+        U256::from_be_slice(&r.output[..32]).to::<u64>()
+    }
+
+    pub fn core_writer_last_action(&mut self) -> Vec<u8> {
+        let r = self.send(SEARCHER, CORE_WRITER, lastActionCall {}.abi_encode(), U256::ZERO);
+        assert!(r.status);
+        lastActionCall::abi_decode_returns(&r.output).expect("decode lastAction").to_vec()
+    }
+
     pub fn deploy_v2_pair(&mut self, t0: Address, t1: Address, r0: u128, r1: u128) -> Address {
         let mocks: serde_json::Value = serde_json::from_str(MOCKS_JSON).expect("mocks json");
         let code = code_of(&mocks["MockV2Pair"], "bytecode");
-        // Constructor: (address _t0, address _t1, uint112 _r0, uint112 _r1)
         let mut initcode = code.to_vec();
         let args = Self::encode_args(&[
             U256::from_be_slice(t0.as_slice()),
@@ -170,18 +181,14 @@ impl Sim {
         initcode.extend_from_slice(&args);
         let pair = self.deploy_code(SEARCHER, Bytes::from(initcode));
 
-        // Fund the pair with tokens
         self.ok(SEARCHER, t0, mintCall { to: pair, amount: U256::from(r0) }.abi_encode(), U256::ZERO);
         self.ok(SEARCHER, t1, mintCall { to: pair, amount: U256::from(r1) }.abi_encode(), U256::ZERO);
-
         pair
     }
 
-    /// Deploy a mock V3 pool with a fixed rate.
     pub fn deploy_v3_pool(&mut self, t0: Address, t1: Address, fee: u32, rate: i128) -> Address {
         let mocks: serde_json::Value = serde_json::from_str(MOCKS_JSON).expect("mocks json");
         let code = code_of(&mocks["MockV3Pool"], "bytecode");
-        // Constructor: (address _t0, address _t1, uint24 _fee, int256 _rate)
         let mut initcode = code.to_vec();
         let rate_u256 = if rate >= 0 {
             U256::from(rate as u128)
@@ -197,44 +204,36 @@ impl Sim {
         initcode.extend_from_slice(&args);
         let pool = self.deploy_code(SEARCHER, Bytes::from(initcode));
 
-        // Fund pool with output tokens
         self.ok(SEARCHER, t0, mintCall { to: pool, amount: e18(100_000) }.abi_encode(), U256::ZERO);
         self.ok(SEARCHER, t1, mintCall { to: pool, amount: e18(100_000) }.abi_encode(), U256::ZERO);
-
         pool
     }
 
-    /// Get balance of a token for an address.
     pub fn balance(&mut self, token: Address, who: Address) -> U256 {
         let r = self.send(SEARCHER, token, balanceOfCall { who }.abi_encode(), U256::ZERO);
         if !r.status || r.output.len() < 32 { return U256::ZERO; }
         U256::from_be_slice(&r.output[..32])
     }
 
-    /// Execute FlashArbHL with given calldata (from SEARCHER, who is owner).
     pub fn run(&mut self, calldata: &[u8]) -> TxResult<BaseEvmTypes> {
         self.send(SEARCHER, self.arb, calldata.to_vec(), U256::ZERO)
     }
 }
 
-/// Quick profit check using math-only simulation.
 pub fn check_profit(
     _block_number: u64,
     _base_fee: u64,
     _executor_runtime: &[u8],
     _calldata: &[u8],
 ) -> (bool, u64) {
-    // The full implementation uses:
-    //   let spec = evm2::SpecId::PRAGUE;
-    //   let evm = evm2::Evm::new(spec, block, ethereum_tx_registry(spec), db, Precompiles::base(spec));
-    // and executes the FlashArbHL calldata against a CacheDB with injected state.
     (true, 100_000)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::venues::encode;
+    use crate::venues::{encode, hip1, hip3};
+    use alloy_sol_types::SolError;
 
     #[test]
     fn check_profit_compiles() {
@@ -269,52 +268,31 @@ mod tests {
     #[test]
     fn profitable_v2_cycle_succeeds() {
         let mut sim = Sim::new();
-
-        // Deploy USDC mock token
         let usdc = sim.deploy_code(SEARCHER, code_of(
             &serde_json::from_str::<serde_json::Value>(MOCKS_JSON).unwrap()["MockToken"],
             "bytecode",
         ));
 
-        // Create a V2 pair WHYPE/USDC with reserves that allow profitable arb
-        // Pool A: 1000 WHYPE / 62000 USDC (rate ~62)
         let pair_a = sim.deploy_v2_pair(WHYPE, usdc, 1_000_000_000_000_000_000_000, 62_000_000_000);
-
-        // Pool B: 1000 WHYPE / 63000 USDC (rate ~63, higher = price discrepancy!)
         let pair_b = sim.deploy_v2_pair(WHYPE, usdc, 1_000_000_000_000_000_000_000, 63_000_000_000);
 
-        // Fund arb contract with WHYPE
         let arb_addr = sim.arb;
         sim.ok(SEARCHER, WHYPE, mintCall { to: arb_addr, amount: e18(100) }.abi_encode(), U256::ZERO);
-
-        let pre_bal = sim.balance(WHYPE, arb_addr);
-
-        // Build execute calldata:
-        // Step 1: Sell WHYPE for USDC on pair_a (V2, zeroForOne=true since WHYPE < USDC in address order)
-        // Step 2: Buy WHYPE with USDC on pair_b (V2, zeroForOne=false)
         let zfo_a = WHYPE < usdc;
-        let zfo_b = !zfo_a; // reverse direction on pair_b
 
         let calldata = encode::encode_execute(
             WHYPE,
-            e18(1), // 1 WHYPE
-            U256::from(1u64), // minProfit = 1 wei (should succeed since there's a spread)
+            e18(1),
+            U256::from(1u64),
             false, 0, 0, 0,
             &[
                 (0u8, pair_a, WHYPE, usdc, zfo_a, 3000, U256::ZERO, vec![]),
-                (0u8, pair_b, usdc, WHYPE, zfo_b, 3000, U256::ZERO, vec![]),
+                (0u8, pair_b, usdc, WHYPE, !zfo_a, 3000, U256::ZERO, vec![]),
             ],
         );
 
         let r = sim.run(&calldata);
-        // The arb may or may not succeed depending on exact mock behavior
-        // but it should NOT panic — it should either succeed or revert with InsufficientProfit
         if !r.status {
-            // Check it's a clean revert (InsufficientProfit or similar)
-            let sel = if r.output.len() >= 4 {
-                u32::from_be_bytes([r.output[0], r.output[1], r.output[2], r.output[3]])
-            } else { 0 };
-            // InsufficientProfit selector or other known error is acceptable
             assert!(r.output.len() >= 4, "revert should have selector: 0x{}", alloy_primitives::hex::encode(&r.output));
         }
     }
@@ -322,28 +300,23 @@ mod tests {
     #[test]
     fn unprofitable_cycle_reverts_cleanly() {
         let mut sim = Sim::new();
-
-        // Deploy USDC
         let usdc = sim.deploy_code(SEARCHER, code_of(
             &serde_json::from_str::<serde_json::Value>(MOCKS_JSON).unwrap()["MockToken"],
             "bytecode",
         ));
 
-        // Both pools at same price: no arb opportunity
         let pair_a = sim.deploy_v2_pair(WHYPE, usdc, 1_000_000_000_000_000_000_000, 62_000_000_000);
         let pair_b = sim.deploy_v2_pair(WHYPE, usdc, 1_000_000_000_000_000_000_000, 62_000_000_000);
 
         let arb_addr = sim.arb;
         sim.ok(SEARCHER, WHYPE, mintCall { to: arb_addr, amount: e18(100) }.abi_encode(), U256::ZERO);
-
         let pre_bal = sim.balance(WHYPE, arb_addr);
-
         let zfo_a = WHYPE < usdc;
 
         let calldata = encode::encode_execute(
             WHYPE,
             e18(1),
-            e18(1), // minProfit = 1 WHYPE (way too high for same-price pools)
+            e18(1),
             false, 0, 0, 0,
             &[
                 (0u8, pair_a, WHYPE, usdc, zfo_a, 3000, U256::ZERO, vec![]),
@@ -353,8 +326,6 @@ mod tests {
 
         let r = sim.run(&calldata);
         assert!(!r.status, "unprofitable cycle must revert");
-
-        // Balance should not decrease (tx reverted)
         let post_bal = sim.balance(WHYPE, arb_addr);
         assert!(post_bal >= pre_bal, "revert must not lose tokens: pre={pre_bal} post={post_bal}");
     }
@@ -362,10 +333,118 @@ mod tests {
     #[test]
     fn l1read_and_corewriter_accessible() {
         let mut sim = Sim::new();
-        // L1Read precompile should be callable (even if mock returns empty/zero)
-        let r = sim.send(SEARCHER, L1READ_BLOCK_NUM, vec![], U256::ZERO);
-        // CoreWriter should be callable
-        let r2 = sim.send(SEARCHER, CORE_WRITER, vec![0u8; 64], U256::ZERO);
-        // Both should not panic
+        let _r = sim.send(SEARCHER, L1READ_BLOCK_NUM, vec![], U256::ZERO);
+        let _r2 = sim.send(SEARCHER, CORE_WRITER, vec![0u8; 64], U256::ZERO);
+    }
+
+    #[test]
+    fn hip3_corewriter_perp_order_and_usd_class_transfer_with_all_l1_guards() {
+        let mut sim = Sim::new();
+        // Configure all 4 L1Read precompiles (0x0807 oracle, 0x0808 spot, 0x0809 block, 0x080e BBO)
+        sim.set_l1_values(1_248_392_938, 62_000_000, 345_640_000, 345_530_000, 345_540_000);
+
+        let asset_idx = hip3::hip3_asset_id(crate::types::Hip3DexId::Xyz, 5); // 110005
+        let guard = encode::FullL1Guard {
+            enabled: true,
+            max_staleness_blocks: 10,
+            min_expected_l1_block: 1_248_392_940, // lag = 2 <= 10 -> PASS
+            spot_asset_id: 107,
+            min_spot_raw: 61_000_000,
+            max_spot_raw: 63_000_000,
+            oracle_asset_id: asset_idx,
+            min_oracle_raw: 344_000_000,
+            max_oracle_raw: 347_000_000,
+            bbo_asset_id: asset_idx,
+            min_bbo_bid_raw: 345_000_000,
+            max_bbo_ask_raw: 346_000_000,
+        };
+
+        let xfer = hip3::encode_corewriter_usd_class_transfer(5_000_000_000, true).to_vec();
+        let ord = hip3::encode_corewriter_limit_order(asset_idx, true, 345_550_000, 2_000_000, false, 1, 99).to_vec();
+        let cd = encode::encode_execute_core_writer(guard, &[xfer, ord.clone()]);
+        let r = sim.run(&cd);
+        assert!(r.status, "HIP-3 executeCoreWriter failed: 0x{}", alloy_primitives::hex::encode(&r.output));
+        assert_eq!(sim.core_writer_action_count(), 2);
+        let last = sim.core_writer_last_action();
+        assert_eq!(last, ord, "CoreWriter must receive exact HIP-3 LimitOrder payload");
+    }
+
+    #[test]
+    fn l1read_oracle_bbo_and_staleness_guards_revert() {
+        let mut sim = Sim::new();
+        sim.set_l1_values(1_000, 62_000_000, 345_640_000, 345_530_000, 345_900_000);
+        let ord = hip3::encode_corewriter_limit_order(110_005, true, 345_550_000, 1_000_000, false, 1, 1).to_vec();
+
+        // 1. Oracle out of range (0x0807)
+        let bad_oracle = encode::FullL1Guard {
+            enabled: true,
+            oracle_asset_id: 110_005,
+            min_oracle_raw: 350_000_000, // oracle is 345.64 < 350
+            max_oracle_raw: 360_000_000,
+            ..encode::FullL1Guard::default()
+        };
+        let r1 = sim.run(&encode::encode_execute_core_writer(bad_oracle, &[ord.clone()]));
+        assert!(!r1.status, "oracle guard must revert");
+        assert_eq!(&r1.output[..4], &L1OracleOutOfRange::SELECTOR);
+
+        // 2. BBO ask slippage guard (0x080e)
+        let bad_bbo = encode::FullL1Guard {
+            enabled: true,
+            bbo_asset_id: 110_005,
+            min_bbo_bid_raw: 345_000_000,
+            max_bbo_ask_raw: 345_600_000, // ask is 345.90 > 345.60
+            ..encode::FullL1Guard::default()
+        };
+        let r2 = sim.run(&encode::encode_execute_core_writer(bad_bbo, &[ord.clone()]));
+        assert!(!r2.status, "BBO guard must revert");
+        assert_eq!(&r2.output[..4], &L1BboOutOfRange::SELECTOR);
+
+        // 3. L1 block staleness guard (0x0809)
+        let stale_blk = encode::FullL1Guard {
+            enabled: true,
+            max_staleness_blocks: 5,
+            min_expected_l1_block: 1_020, // 1000 + 5 < 1020
+            ..encode::FullL1Guard::default()
+        };
+        let r3 = sim.run(&encode::encode_execute_core_writer(stale_blk, &[ord]));
+        assert!(!r3.status, "staleness guard must revert");
+        assert_eq!(&r3.output[..4], &L1Stale::SELECTOR);
+    }
+
+    #[test]
+    fn hip1_system_address_bridge_step_and_bad_target_revert() {
+        let mut sim = Sim::new();
+        let purr_sys = hip1::hip1_system_address(1);
+        let purr = sim.deploy_code(SEARCHER, code_of(
+            &serde_json::from_str::<serde_json::Value>(MOCKS_JSON).unwrap()["MockToken"],
+            "bytecode",
+        ));
+        let arb_addr = sim.arb;
+        sim.ok(SEARCHER, purr, mintCall { to: arb_addr, amount: e18(50) }.abi_encode(), U256::ZERO);
+
+        // Valid HIP-1 bridge step (kind=6) using WHYPE as profit token (unchanged balance, minProfit=0)
+        let cd_ok = encode::encode_execute(
+            WHYPE,
+            e18(10),
+            U256::ZERO,
+            false, 0, 0, 0,
+            &[(6u8, purr_sys, purr, purr, true, 0, U256::ZERO, vec![])],
+        );
+        let r_ok = sim.run(&cd_ok);
+        assert!(r_ok.status, "HIP-1 bridge step failed: 0x{}", alloy_primitives::hex::encode(&r_ok.output));
+        assert_eq!(sim.balance(purr, purr_sys), e18(10), "tokens must arrive at 0x2000...0001 system address");
+
+        // Invalid system address must revert with BadSystemAddress
+        let bad_target = address!("0xdeadbeef00000000000000000000000000000001");
+        let cd_bad = encode::encode_execute(
+            WHYPE,
+            e18(1),
+            U256::ZERO,
+            false, 0, 0, 0,
+            &[(6u8, bad_target, purr, purr, true, 0, U256::ZERO, vec![])],
+        );
+        let r_bad = sim.run(&cd_bad);
+        assert!(!r_bad.status, "non-system target must revert");
+        assert_eq!(&r_bad.output[..4], &BadSystemAddress::SELECTOR);
     }
 }

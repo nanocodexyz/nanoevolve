@@ -129,9 +129,13 @@ fn consider<M: VenueMath>(
     }
     // Exact concavity bound on spot pass: profit(50 WETH) <= 50 * (exp(-cost) - 1).
     // For 0 < x <= 0.05, x * (1 + 0.55 * x) >= exp(x) - 1 without calling libm::exp.
-    if is_spot && cost >= -0.05 {
-        let x = -cost;
-        let ub50 = 50.0 * x * (1.0 + 0.55 * x);
+    if is_spot {
+        let ub50 = if cost >= -0.05 {
+            let x = -cost;
+            50.0 * x * (1.0 + 0.55 * x)
+        } else {
+            50.0 * ((-cost).exp() - 1.0)
+        };
         if !arena_cands.accepts(-ub50) {
             return false;
         }

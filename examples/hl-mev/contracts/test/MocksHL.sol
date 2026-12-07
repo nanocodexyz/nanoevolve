@@ -68,16 +68,10 @@ contract MockV2Pair {
     function swap(uint256 amount0Out, uint256 amount1Out, address to, bytes calldata) external {
         require(amount0Out > 0 || amount1Out > 0, "zero");
         require(amount0Out < reserve0 && amount1Out < reserve1, "insufficient");
-        // Transfer out
         if (amount0Out > 0) MockToken(token0).transfer(to, amount0Out);
         if (amount1Out > 0) MockToken(token1).transfer(to, amount1Out);
-        // Update reserves from balances
         reserve0 = uint112(MockToken(token0).balanceOf(address(this)));
         reserve1 = uint112(MockToken(token1).balanceOf(address(this)));
-        // k check
-        uint256 balance0Adj = uint256(reserve0) * 1000 - (amount0Out > 0 ? 0 : (uint256(reserve0) - uint256(reserve0)));
-        uint256 balance1Adj = uint256(reserve1) * 1000;
-        // Simplified: just check reserves updated
     }
 
     function setReserves(uint112 _r0, uint112 _r1) external {
@@ -91,7 +85,7 @@ contract MockV3Pool {
     address public token0;
     address public token1;
     uint24 public fee;
-    int256 public mockRate; // token1 out per 1e18 token0 in (scaled by 1e18)
+    int256 public mockRate;
 
     constructor(address _t0, address _t1, uint24 _fee, int256 _rate) {
         token0 = _t0;
@@ -119,21 +113,10 @@ contract MockV3Pool {
             amount0 = -int256(amtOut);
             amount1 = int256(amtIn);
         }
-        // Callback to get tokens
-        address tokenIn = abi.decode(data, (address));
-        if (zeroForOne) {
-            // callback: uniswapV3SwapCallback or algebraSwapCallback
-            (bool ok,) = msg.sender.call(
-                abi.encodeWithSignature("uniswapV3SwapCallback(int256,int256,bytes)", amount0, amount1, data)
-            );
-            require(ok, "callback");
-        } else {
-            (bool ok,) = msg.sender.call(
-                abi.encodeWithSignature("uniswapV3SwapCallback(int256,int256,bytes)", amount0, amount1, data)
-            );
-            require(ok, "callback");
-        }
-        // Send output
+        (bool ok,) = msg.sender.call(
+            abi.encodeWithSignature("uniswapV3SwapCallback(int256,int256,bytes)", amount0, amount1, data)
+        );
+        require(ok, "callback");
         MockToken(zeroForOne ? token1 : token0).transfer(recipient, amtOut);
     }
 }
@@ -208,7 +191,7 @@ contract MockSolidlyPair {
     }
 }
 
-/// ERC-4626 vault mock (1:1 rate).
+/// ERC-4626 vault mock.
 contract MockVault4626 {
     address public asset;
     uint256 public totalAssets;
@@ -217,8 +200,6 @@ contract MockVault4626 {
 
     constructor(address _asset) {
         asset = _asset;
-        totalAssets = 0;
-        totalSupply = 0;
     }
 
     function deposit(uint256 assets, address receiver) external returns (uint256 shares) {
@@ -239,38 +220,56 @@ contract MockVault4626 {
     }
 }
 
-/// L1Read precompile stub — returns configurable values.
+/// L1Read precompile stub — supports single uint64 (0x0807/0x0808/0x0809) and (uint64,uint64) BBO (0x080e).
 contract MockL1Read {
-    uint64 public blockNumber;
-    uint64 public spotPx;
-    uint64 public oraclePx;
-    uint64 public bboBid;
-    uint64 public bboAsk;
+    uint8  public mode; // 0 = single uint64, 1 = (uint64 bid, uint64 ask)
+    uint64 public val0;
+    uint64 public val1;
 
-    function setValues(uint64 _block, uint64 _spot, uint64 _oracle, uint64 _bid, uint64 _ask) external {
-        blockNumber = _block;
-        spotPx = _spot;
-        oraclePx = _oracle;
-        bboBid = _bid;
-        bboAsk = _ask;
+    function setSingle(uint64 _v0) external {
+        mode = 0;
+        val0 = _v0;
+        val1 = 0;
+    }
+
+    function setBbo(uint64 _bid, uint64 _ask) external {
+        mode = 1;
+        val0 = _bid;
+        val1 = _ask;
     }
 
     fallback() external {
-        // Return based on the precompile address being called
-        // The evm2 harness injects this at 0x0807-0x080e
-        bytes32 val = bytes32(uint256(spotPx));
+        uint8 m = mode;
+        uint256 a = uint256(val0);
+        uint256 b = uint256(val1);
         assembly {
-            mstore(0, val)
-            return(0, 32)
+            mstore(0x00, a)
+            if eq(m, 1) {
+                mstore(0x20, b)
+                return(0x00, 0x40)
+            }
+            return(0x00, 0x20)
         }
     }
 }
 
-/// CoreWriter stub — accepts any call, records it.
+/// CoreWriter v1 stub — records raw actions for evm2 test assertions.
 contract MockCoreWriter {
     event CoreAction(bytes data);
 
+    uint256 public actionCount;
+    bytes   public lastAction;
+
+    function sendRawAction(bytes calldata data) external {
+        require(data.length >= 4 && uint8(data[0]) == 1, "bad version");
+        actionCount += 1;
+        lastAction = data;
+        emit CoreAction(data);
+    }
+
     fallback() external payable {
+        actionCount += 1;
+        lastAction = msg.data;
         emit CoreAction(msg.data);
     }
 

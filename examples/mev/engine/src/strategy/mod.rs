@@ -237,7 +237,7 @@ impl CandidateCycle {
 
 /// Bounded candidate buffer: signature de-duplication plus a max-heap (by cost) over slot indices so the
 /// worst candidate is replaced in O(log N). Slot order is arbitrary until the search phase ends.
-const SEEN_TABLE_SIZE: usize = 4096;
+const SEEN_TABLE_SIZE: usize = 16384;
 const SEEN_MASK: usize = SEEN_TABLE_SIZE - 1;
 
 pub struct CandidateSet {
@@ -335,13 +335,9 @@ impl CandidateSet {
     }
 
     /// Returns true when inserted (or replaced a worse candidate).
+    /// Signature dedup is handled upstream by check_and_mark_seen; insert trusts it.
     pub fn insert(&mut self, cand: CandidateCycle) -> bool {
         assert!(self.len <= self.limit && self.limit <= MAX_CANDIDATES);
-        for i in 0..self.len {
-            if self.sigs[i] == cand.sig {
-                return false;
-            }
-        }
         if self.len < self.limit {
             let slot = self.len;
             self.items[slot] = cand;

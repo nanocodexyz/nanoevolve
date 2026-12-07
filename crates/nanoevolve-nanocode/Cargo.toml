@@ -1,0 +1,44 @@
+[workspace]
+
+[package]
+name = "nanoevolve-nanocode"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+description = "In-process nanocode Rust library backend for nanoevolve (zero subprocess spawning, multi-turn steering, checkpoint forking, exact ReportedTurnUsage cost tracking)"
+
+[lib]
+name = "nanoevolve_nanocode"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nanoevolve-nc"
+path = "src/main.rs"
+
+[features]
+default = []
+nanoevolve-core = ["dep:nanoevolve"]
+
+[dependencies]
+nanoevolve = { path = "../..", optional = true }
+# Local sibling checkout of nanocodexyz/nanocode for zero-overhead builds.
+# For standalone builds outside a sibling checkout, replace the path entries with:
+#   nanocode = { git = "https://github.com/nanocodexyz/nanocode", package = "nanocode", default-features = false }
+#   nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", package = "nanocode-executor" }
+#   nanocode-durability = { git = "https://github.com/nanocodexyz/nanocode", package = "nanocode-durability" }
+#   nanocode-types = { git = "https://github.com/nanocodexyz/nanocode", package = "nanocode-types" }
+nanocode = { path = "../../../nanocode/crates/nanocode", default-features = false }
+nanocode-executor = { path = "../../../nanocode/crates/core/executor" }
+nanocode-durability = { path = "../../../nanocode/crates/runtime/durability" }
+nanocode-types = { path = "../../../nanocode/crates/core/types" }
+serde_json = "1"
+
+[dev-dependencies]
+nanocode-agent-core = { path = "../../../nanocode/crates/core/agent" }
+
+[patch.crates-io]
+serde = { path = "../../../nanocode/crates/patches/serde" }
+serde_core = { path = "../../../nanocode/crates/patches/serde_core" }
+serde_derive = { path = "../../../nanocode/crates/core/serde-derive" }
+serde_json = { path = "../../../nanocode/crates/patches/serde_json" }

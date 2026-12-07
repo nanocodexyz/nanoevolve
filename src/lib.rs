@@ -4,12 +4,16 @@
 //! and an evaluator, kept next to the code it optimizes; agents are commands (nanocode by default).
 
 pub mod agent;
+pub mod bandit;
 pub mod config;
 pub mod db;
+pub mod dst;
 pub mod engine;
 pub mod evaluate;
 pub mod guard;
 pub mod init;
+pub mod json;
+pub mod pool;
 pub mod prefs;
 pub mod rotation;
 pub mod run;

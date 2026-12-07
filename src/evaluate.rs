@@ -54,7 +54,7 @@ fn evaluate_once(cfg: &Config, mode: &str, dir: &Path, slot: usize, out: &Path, 
         .output();
     let killed = matches!(&run, Ok(o) if !out.exists() && o.status.signal().is_some());
     let eval = match run {
-        Ok(o) if out.exists() => match fs::read_to_string(out).ok().and_then(|s| serde_json::from_str::<Eval>(&s).ok()) {
+        Ok(o) if out.exists() => match fs::read_to_string(out).ok().and_then(|s| crate::json::from_str::<Eval>(&s).ok()) {
             Some(e) => e,
             None => Eval::failed("evaluator", format!("evaluator wrote unreadable output; stderr: {}", clip(&String::from_utf8_lossy(&o.stderr), 2000))),
         },
@@ -103,7 +103,7 @@ fn integrity_check(cfg: &Config, before: Option<&guard::Integrity>, when: &str) 
 
 /// Relative measured noise from calibrate, so targets need not have a baseline score of one.
 fn noise_sd(cfg: &Config) -> Option<f64> {
-    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(cfg.work_dir.join("noise.json")).ok()?).ok()?;
+    let v = crate::json::from_str::<crate::json::Value>(&fs::read_to_string(cfg.work_dir.join("noise.json")).ok()?).ok()?;
     relative_sd(v.get("mean")?.as_f64()?, v.get("sd")?.as_f64()?)
 }
 
@@ -129,12 +129,12 @@ pub fn select_score(acc: &AccuracyConfig, xs: &[f64]) -> f64 {
 }
 
 fn load_runs(cfg: &Config, id: usize) -> Vec<f64> {
-    fs::read_to_string(cfg.work_dir.join("runs").join(format!("{id}.json"))).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    fs::read_to_string(cfg.work_dir.join("runs").join(format!("{id}.json"))).ok().and_then(|s| crate::json::from_str(&s).ok()).unwrap_or_default()
 }
 
 fn save_runs(cfg: &Config, id: usize, runs: &[f64]) {
     let _ = fs::create_dir_all(cfg.work_dir.join("runs"));
-    let _ = fs::write(cfg.work_dir.join("runs").join(format!("{id}.json")), serde_json::to_string(runs).unwrap_or_default());
+    let _ = fs::write(cfg.work_dir.join("runs").join(format!("{id}.json")), crate::json::to_json_string(runs));
 }
 
 fn record_runs(acc: &AccuracyConfig, eval: &mut Eval, first: Option<f64>, fresh: &[f64]) -> f64 {
@@ -267,7 +267,7 @@ pub fn confirm(cfg: &Config, best: f64, eval: &mut Eval, dir: &Path, slot: usize
 
 /// A/A test: evaluates the baseline n times and records the score's spread in noise.json, which sets
 /// the smallest gain that counts as a new best.
-pub fn calibrate(cfg: &Config, n: usize) -> Result<serde_json::Value> {
+pub fn calibrate(cfg: &Config, n: usize) -> Result<crate::json::Value> {
     let slot = RESERVED_SLOT + 1;
     let dir = cfg.work_dir.join("slots").join("calibrate");
     worktree::prepare(cfg, &dir, slot, &cfg.base)?;
@@ -282,8 +282,8 @@ pub fn calibrate(cfg: &Config, n: usize) -> Result<serde_json::Value> {
     }
     let (m, sd) = mean_sd(&scores);
     let relative = relative_sd(m, sd).ok_or("cannot calibrate relative noise around a zero or non-finite score")?;
-    let v = serde_json::json!({"runs": scores, "mean": m, "sd": sd, "relative_sd": relative, "min_gain_pct": cfg.accuracy.min_gain_pct.max(200.0 * relative)});
-    fs::write(cfg.work_dir.join("noise.json"), serde_json::to_string_pretty(&v)?)?;
+    let v = crate::json!({"runs": scores, "mean": m, "sd": sd, "relative_sd": relative, "min_gain_pct": cfg.accuracy.min_gain_pct.max(200.0 * relative)});
+    fs::write(cfg.work_dir.join("noise.json"), crate::json::to_json_string_pretty(&v))?;
     Ok(v)
 }
 

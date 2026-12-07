@@ -20,6 +20,17 @@ pub const MAX_TICKS_PER_POOL: usize = 128;
 pub const MAX_REORG_DEPTH: usize = 8;
 pub const MAX_EVM_VERIFY: usize = 4;
 
+// HIP-1 / HIP-2 / HIP-3 / HIP-4 explicit compile-time hard bounds.
+pub const MAX_HIP1_TOKENS: usize = 64;
+pub const MAX_HIP2_LEVELS: usize = 32;
+pub const HIP2_DEFAULT_GRID_BPS: u16 = 30; // 0.3% geometric grid spacing
+pub const HIP2_DEFAULT_TICK_SECS: u16 = 3; // 3-second tick updates
+pub const MAX_HIP3_DEXS: usize = 16;
+pub const HIP3_ASSET_BASE_IDX: u32 = 100_000;
+pub const HIP3_DEX_STRIDE: u32 = 10_000;
+pub const MAX_HIP_SIGNALS: usize = 64;
+pub const HIP4_PARITY_ONE_RAW: u64 = 1_000_000; // $1.00 in 1e-6 fixed-point
+
 /// HyperEVM chain 999 well-known addresses.
 pub mod addrs {
     use alloy_primitives::{Address, address};
@@ -29,6 +40,7 @@ pub mod addrs {
     pub const UBTC: Address = address!("0x9fdbda0a5e284c32744d2f17ee5c74b284993463");
     pub const UETH: Address = address!("0xbe6727b535545c67d5caa73dea54865b92cf7907");
     pub const CORE_WRITER: Address = address!("0x3333333333333333333333333333333333333333");
+    pub const HYPE_SYSTEM_ADDR: Address = address!("0x2222222222222222222222222222222222222222");
     pub const L1READ_ORACLE_PX: Address = address!("0x0000000000000000000000000000000000000807");
     pub const L1READ_SPOT_PX: Address = address!("0x0000000000000000000000000000000000000808");
     pub const L1READ_BLOCK_NUM: Address = address!("0x0000000000000000000000000000000000000809");

@@ -159,16 +159,27 @@ fn crypto_a_eff(amp: U256, n: usize) -> f64 {
     f64::from(amp) / (CRYPTO_A_MULTIPLIER * (n as f64).powi(n as i32))
 }
 
+#[inline]
+fn u256_f64(x: U256) -> f64 {
+    const P64: f64 = 18_446_744_073_709_551_616.0;
+    let l = x.as_limbs();
+    (l[3] as f64) * (P64 * P64 * P64) + (l[2] as f64) * (P64 * P64) + (l[1] as f64) * P64 + (l[0] as f64)
+}
+
 fn crypto_xp(s: &CurveCryptoState, n: usize) -> Option<[f64; MAX_CURVE_COINS]> {
     let mut xp = [0.0f64; MAX_CURVE_COINS];
     for k in 0..n {
-        let v = mul_div(s.balances[k] * s.precisions[k], s.price_scales[k], E18)?;
-        xp[k] = f64::from(v);
+        let v = u256_f64(s.balances[k]) * u256_f64(s.precisions[k]) * (u256_f64(s.price_scales[k]) * 1e-18);
+        if !v.is_finite() {
+            return None;
+        }
+        xp[k] = v;
     }
     Some(xp)
 }
 
 /// Invariant residual with D normalised to 1: F = K S + P - K - (1/N)^N.
+#[inline]
 fn crypto_f(x: &[f64; MAX_CURVE_COINS], n: usize, a_eff: f64, g: f64) -> f64 {
     let mut p = 1.0f64;
     let mut sum = 0.0f64;
@@ -183,22 +194,60 @@ fn crypto_f(x: &[f64; MAX_CURVE_COINS], n: usize, a_eff: f64, g: f64) -> f64 {
     k * sum + p - k - (1.0 / nf).powi(n as i32)
 }
 
-/// Solves D for the xp balances by bisection on the (monotone) residual: 64 iterations.
+/// Evaluate F(y) and dF/dy for coin j given p_other = prod_{k!=j} x_k and s_other = sum_{k!=j} x_k.
+#[inline]
+fn crypto_f_df(y: f64, p_other: f64, s_other: f64, nn: f64, inv_nn: f64, ag2: f64, g1: f64) -> (f64, f64) {
+    let p = p_other * y;
+    let k0 = nn * p;
+    let g1k0 = g1 - k0;
+    let k = ag2 * k0 / (g1k0 * g1k0);
+    let s = s_other + y;
+    let f = k * (s - 1.0) + p - inv_nn;
+    let dk_dy = if y > 0.0 { (k / y) * (g1 + k0) / g1k0 } else { 0.0 };
+    let df = k + dk_dy * (s - 1.0) + p_other;
+    (f, df)
+}
+
+/// Solves D for the xp balances by safeguarded secant/bisection on the monotone residual.
 fn crypto_solve_d(xp: &[f64; MAX_CURVE_COINS], n: usize, a_eff: f64, g: f64) -> f64 {
     let mut sum = 0.0;
     for v in xp.iter().take(n) {
         sum += *v;
     }
+    if !(sum > 0.0) {
+        return 0.0;
+    }
     let (mut lo, mut hi) = (sum * 0.01, sum * 1.5);
     let mut x = [0.0f64; MAX_CURVE_COINS];
-    for _ in 0..MAX_NEWTON_ITERS + 64 {
-        let mid = 0.5 * (lo + hi);
+    let eval = |d_val: f64, x_buf: &mut [f64; MAX_CURVE_COINS]| -> f64 {
+        let inv_d = 1.0 / d_val;
         for k in 0..n {
-            x[k] = xp[k] / mid;
+            x_buf[k] = xp[k] * inv_d;
         }
-        // For D too small relative to the balances the residual is positive; flip direction on sign.
-        let f = crypto_f(&x, n, a_eff, g);
-        if f > 0.0 { lo = mid } else { hi = mid }
+        crypto_f(x_buf, n, a_eff, g)
+    };
+    let mut flo = eval(lo, &mut x);
+    let mut fhi = eval(hi, &mut x);
+    for _ in 0..MAX_NEWTON_ITERS + 64 {
+        if (hi - lo) <= 1e-14 * hi {
+            break;
+        }
+        let mut mid = 0.5 * (lo + hi);
+        let denom = flo - fhi;
+        if flo > 0.0 && fhi < 0.0 && denom.abs() > 1e-30 {
+            let sec = lo + (hi - lo) * (flo / denom);
+            if sec > lo + 0.05 * (hi - lo) && sec < hi - 0.05 * (hi - lo) {
+                mid = sec;
+            }
+        }
+        let f = eval(mid, &mut x);
+        if f > 0.0 {
+            lo = mid;
+            flo = f;
+        } else {
+            hi = mid;
+            fhi = f;
+        }
     }
     0.5 * (lo + hi)
 }
@@ -210,37 +259,94 @@ pub fn crypto_quote(s: &CurveCryptoState, i: usize, j: usize, dx: U256) -> U256 
     }
     let Some(xp) = crypto_xp(s, n) else { return U256::ZERO };
     let a_eff = crypto_a_eff(s.amp, n);
-    let g = f64::from(s.gamma) / 1e18;
-    let d = f64::from(s.d);
-    let Some(dx_xp) = mul_div(dx * s.precisions[i], s.price_scales[i], E18) else { return U256::ZERO };
-    let mut x = [0.0f64; MAX_CURVE_COINS];
-    for k in 0..n {
-        x[k] = xp[k] / d;
-    }
-    x[i] += f64::from(dx_xp) / d;
-    // F is increasing in y = x_j and F(y_old) > 0 after coin i grew: bracket the root below y_old by
-    // halving, then bisect (bounded, monotone, immune to the invariant's extreme local curvature).
-    let y_old = xp[j] / d;
-    let mut hi = y_old;
-    let mut lo = y_old * 0.5;
-    let mut bracketed = false;
-    for _ in 0..MAX_NEWTON_ITERS {
-        x[j] = lo;
-        if crypto_f(&x, n, a_eff, g) < 0.0 {
-            bracketed = true;
-            break;
-        }
-        hi = lo;
-        lo *= 0.5;
-    }
-    x[j] = hi;
-    if !bracketed || crypto_f(&x, n, a_eff, g) < 0.0 {
+    let g = u256_f64(s.gamma) * 1e-18;
+    let d = u256_f64(s.d);
+    if !(d > 0.0) {
         return U256::ZERO;
     }
+    let inv_d = 1.0 / d;
+    let dx_xp = u256_f64(dx) * u256_f64(s.precisions[i]) * (u256_f64(s.price_scales[i]) * 1e-18);
+    if !dx_xp.is_finite() || !(dx_xp > 0.0) {
+        return U256::ZERO;
+    }
+    let mut p_other = 1.0f64;
+    let mut s_other = 0.0f64;
+    for k in 0..n {
+        if k == j {
+            continue;
+        }
+        let xk = if k == i { (xp[i] + dx_xp) * inv_d } else { xp[k] * inv_d };
+        p_other *= xk;
+        s_other += xk;
+    }
+    let nf = n as f64;
+    let nn = nf.powi(n as i32);
+    let inv_nn = 1.0 / nn;
+    let ag2 = a_eff * g * g;
+    let g1 = g + 1.0;
+
+    let y_old = xp[j] * inv_d;
+    if !(y_old > 0.0) {
+        return U256::ZERO;
+    }
+    let (f_hi, df_hi) = crypto_f_df(y_old, p_other, s_other, nn, inv_nn, ag2, g1);
+    if f_hi < 0.0 {
+        return U256::ZERO;
+    }
+    // Safeguarded analytical Newton-Raphson on F(y) = 0 in (0, y_old]; falls back to bisection whenever
+    // Newton steps outside the current bracket, converging to 1e-13 in ~5 iterations instead of 64+.
+    let mut hi = y_old;
+    let mut lo = 0.0f64;
+    let mut y = if df_hi > 0.0 && df_hi.is_finite() {
+        let y1 = y_old - f_hi / df_hi;
+        if y1 > 0.0 && y1 < y_old { y1 } else { y_old * (xp[i] / (xp[i] + dx_xp)).max(1e-12) }
+    } else {
+        y_old * (xp[i] / (xp[i] + dx_xp)).max(1e-12)
+    };
+    let tol = 1e-13 * y_old.max(1e-12);
     for _ in 0..MAX_NEWTON_ITERS {
-        let mid = 0.5 * (lo + hi);
-        x[j] = mid;
-        if crypto_f(&x, n, a_eff, g) < 0.0 { lo = mid } else { hi = mid }
+        let (f, df) = crypto_f_df(y, p_other, s_other, nn, inv_nn, ag2, g1);
+        if !f.is_finite() {
+            if lo > 0.0 {
+                y = 0.5 * (lo + hi);
+            } else {
+                y *= 0.5;
+            }
+            continue;
+        }
+        if f < 0.0 {
+            if y > lo { lo = y; }
+        } else if y < hi {
+            hi = y;
+        }
+        if lo > 0.0 && (hi - lo) <= tol {
+            break;
+        }
+        let next = if df > 0.0 && df.is_finite() { y - f / df } else { -1.0 };
+        if f >= 0.0 && next > 0.0 && (y - next).abs() <= tol && f <= 1e-11 {
+            hi = y;
+            break;
+        }
+        if lo > 0.0 {
+            if next > lo && next < hi {
+                y = next;
+            } else {
+                y = 0.5 * (lo + hi);
+            }
+        } else if next > 0.0 && next < hi {
+            y = next;
+        } else {
+            y = 0.5 * hi;
+        }
+        if !(y > 0.0) {
+            return U256::ZERO;
+        }
+    }
+    if lo <= 0.0 {
+        let (f_chk, _) = crypto_f_df(hi, p_other, s_other, nn, inv_nn, ag2, g1);
+        if !f_chk.is_finite() || f_chk > 1e-9 || hi >= y_old {
+            return U256::ZERO;
+        }
     }
     // Round against the trader by the f64 noise floor of the invariant residual.
     let y = hi + 2e-13;
@@ -249,7 +355,7 @@ pub fn crypto_quote(s: &CurveCryptoState, i: usize, j: usize, dx: U256) -> U256 
     }
     let dy_xp = (y_old - y) * d;
     // Back to raw coin-j units: / (price_scale_j * precision_j / 1e18).
-    let scale = f64::from(s.price_scales[j]) / 1e18 * f64::from(s.precisions[j]);
+    let scale = (u256_f64(s.price_scales[j]) * 1e-18) * u256_f64(s.precisions[j]);
     let mut dy = dy_xp / scale;
     dy *= 1.0 - s.fee_1e10 as f64 / E10 as f64;
     dy *= 1.0 - F64_HAIRCUT;

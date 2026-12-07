@@ -6,8 +6,9 @@
 //! - comparisons.jsonl: judge verdicts the evaluator returned ({a, b, item, p_a, source, reason}).
 //! - preferences.jsonl: human labels ingested from answered surveys ({a, b, item, winner, rater, ...}).
 //! - ratings.json: the latest fit, which the orchestrator reads as each program's score.
-//! - surveys/pending/<id>.json, surveys/answered/<id>.json, surveys/done/<id>.json: see SURVEYS.md.
-use serde::{Deserialize, Serialize};
+//! - surveys/pending/<id>.json, surveys/answered/<id>.json, surveys/done/<id>.json.
+
+use crate::json::{FromJson, ObjBuilder, ObjReader, ToJson, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -17,114 +18,180 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct PrefConfig {
-    /// Write a survey round after every this many finished programs (0: only on demand).
-    #[serde(default = "d_every")]
     pub every: usize,
-    /// Pairs per round.
-    #[serde(default = "d_per_round")]
     pub per_round: usize,
-    /// Never keep more than this many surveys pending.
-    #[serde(default = "d_max_pending")]
     pub max_pending: usize,
-    /// How many of the best programs a round considers besides the incumbent and the baseline.
-    #[serde(default = "d_top")]
     pub top: usize,
-    /// Who should answer: roles, teams or names for whatever delivers surveys to resolve.
-    #[serde(default)]
     pub audience: Vec<String>,
-    /// The question shown to raters; {item} is replaced by the item's prompt (such as the visitor's question).
-    #[serde(default = "d_question")]
     pub question: String,
-    /// One or two sentences of context shown above the options.
-    #[serde(default)]
     pub context: String,
-    #[serde(default = "d_expires")]
     pub expires_hours: u64,
-    /// Weight of one human label relative to one judge verdict of a perfectly reliable judge.
-    #[serde(default = "d_human_weight")]
     pub human_weight: f64,
-    /// Prior judge-human agreement and its pseudo-count, before any human labels exist.
-    #[serde(default = "d_prior_agree")]
     pub judge_prior_agree: f64,
-    #[serde(default = "d_prior_n")]
     pub judge_prior_n: f64,
 }
-fn d_every() -> usize {
-    3
-}
-fn d_per_round() -> usize {
-    3
-}
-fn d_max_pending() -> usize {
-    9
-}
-fn d_top() -> usize {
-    3
-}
-fn d_question() -> String {
-    "Which answer would you rather see for: {item}".into()
-}
-fn d_expires() -> u64 {
-    48
-}
-fn d_human_weight() -> f64 {
-    3.0
-}
-fn d_prior_agree() -> f64 {
-    0.75
-}
-fn d_prior_n() -> f64 {
-    4.0
+
+impl Default for PrefConfig {
+    fn default() -> Self {
+        PrefConfig {
+            every: 3,
+            per_round: 3,
+            max_pending: 9,
+            top: 3,
+            audience: Vec::new(),
+            question: "Which answer would you rather see for: {item}".into(),
+            context: String::new(),
+            expires_hours: 48,
+            human_weight: 3.0,
+            judge_prior_agree: 0.75,
+            judge_prior_n: 4.0,
+        }
+    }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+impl FromJson for PrefConfig {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        let mut r = ObjReader::new(v, "pref_config")?;
+        let cfg = PrefConfig {
+            every: r.opt_or("every", 3)?,
+            per_round: r.opt_or("per_round", 3)?,
+            max_pending: r.opt_or("max_pending", 9)?,
+            top: r.opt_or("top", 3)?,
+            audience: r.opt_or("audience", Vec::new())?,
+            question: r.opt_or("question", "Which answer would you rather see for: {item}".into())?,
+            context: r.opt_or("context", String::new())?,
+            expires_hours: r.opt_or("expires_hours", 48u64)?,
+            human_weight: r.opt_or("human_weight", 3.0)?,
+            judge_prior_agree: r.opt_or("judge_prior_agree", 0.75)?,
+            judge_prior_n: r.opt_or("judge_prior_n", 4.0)?,
+        };
+        Ok(cfg)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Comparison {
     pub a: usize,
     pub b: usize,
     pub item: String,
-    /// Probability that a is better than b, averaged over both presentation orders.
     pub p_a: f64,
-    #[serde(default)]
     pub source: String,
-    #[serde(default)]
     pub model: String,
-    #[serde(default)]
     pub reason: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+impl ToJson for Comparison {
+    fn to_json(&self) -> Value {
+        ObjBuilder::new()
+            .field("a", &self.a)
+            .field("b", &self.b)
+            .field("item", &self.item)
+            .field("p_a", &self.p_a)
+            .field("source", &self.source)
+            .field("model", &self.model)
+            .field("reason", &self.reason)
+            .build()
+    }
+}
+
+impl FromJson for Comparison {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        let mut r = ObjReader::new(v, "comparison")?;
+        let c = Comparison {
+            a: r.req("a")?,
+            b: r.req("b")?,
+            item: r.req("item")?,
+            p_a: r.req("p_a")?,
+            source: r.opt_or("source", String::new())?,
+            model: r.opt_or("model", String::new())?,
+            reason: r.opt_or("reason", String::new())?,
+        };
+        Ok(c)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Preference {
     pub a: usize,
     pub b: usize,
     pub item: String,
-    /// "a", "b", "tie" or "both_bad", relative to a and b above (not to the order a rater saw).
-    /// "both_bad" counts as a tie in the fit and is kept as a signal that neither answer is good.
     pub winner: String,
-    #[serde(default)]
     pub rater: String,
-    #[serde(default)]
     pub survey: String,
-    #[serde(default)]
     pub comment: String,
-    #[serde(default)]
     pub unix: u64,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+impl ToJson for Preference {
+    fn to_json(&self) -> Value {
+        ObjBuilder::new()
+            .field("a", &self.a)
+            .field("b", &self.b)
+            .field("item", &self.item)
+            .field("winner", &self.winner)
+            .field("rater", &self.rater)
+            .field("survey", &self.survey)
+            .field("comment", &self.comment)
+            .field("unix", &self.unix)
+            .build()
+    }
+}
+
+impl FromJson for Preference {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        let mut r = ObjReader::new(v, "preference")?;
+        let p = Preference {
+            a: r.req("a")?,
+            b: r.req("b")?,
+            item: r.req("item")?,
+            winner: r.req("winner")?,
+            rater: r.opt_or("rater", String::new())?,
+            survey: r.opt_or("survey", String::new())?,
+            comment: r.opt_or("comment", String::new())?,
+            unix: r.opt_or("unix", 0u64)?,
+        };
+        Ok(p)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Rating {
-    /// Bradley-Terry probability of beating the baseline, from judge and human games together.
     pub rating: f64,
-    /// Mean judge probability of beating the baseline over its items, or -1 if never judged against it.
     pub judge_vs_base: f64,
-    /// Bradley-Terry probability of beating the baseline from human labels alone, or -1 without any.
     pub human_rating: f64,
     pub human_labels: usize,
     pub judge_items: usize,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+impl ToJson for Rating {
+    fn to_json(&self) -> Value {
+        ObjBuilder::new()
+            .field("rating", &self.rating)
+            .field("judge_vs_base", &self.judge_vs_base)
+            .field("human_rating", &self.human_rating)
+            .field("human_labels", &self.human_labels)
+            .field("judge_items", &self.judge_items)
+            .build()
+    }
+}
+
+impl FromJson for Rating {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        let mut r = ObjReader::new(v, "rating")?;
+        let rt = Rating {
+            rating: r.opt_or("rating", 0.5)?,
+            judge_vs_base: r.opt_or("judge_vs_base", -1.0)?,
+            human_rating: r.opt_or("human_rating", -1.0)?,
+            human_labels: r.opt_or("human_labels", 0)?,
+            judge_items: r.opt_or("judge_items", 0)?,
+        };
+        Ok(rt)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Agreement {
     pub labeled: usize,
     pub agree: f64,
@@ -132,23 +199,71 @@ pub struct Agreement {
     pub judge_weight: f64,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+impl ToJson for Agreement {
+    fn to_json(&self) -> Value {
+        ObjBuilder::new()
+            .field("labeled", &self.labeled)
+            .field("agree", &self.agree)
+            .field("alpha", &self.alpha)
+            .field("judge_weight", &self.judge_weight)
+            .build()
+    }
+}
+
+impl FromJson for Agreement {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        let mut r = ObjReader::new(v, "agreement")?;
+        let a = Agreement {
+            labeled: r.opt_or("labeled", 0)?,
+            agree: r.opt_or("agree", 0.0)?,
+            alpha: r.opt_or("alpha", 0.0)?,
+            judge_weight: r.opt_or("judge_weight", 0.0)?,
+        };
+        Ok(a)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Ratings {
     pub agreement: Agreement,
     pub programs: BTreeMap<usize, Rating>,
 }
 
-fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &Path) -> Vec<T> {
-    fs::read_to_string(path).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+impl ToJson for Ratings {
+    fn to_json(&self) -> Value {
+        ObjBuilder::new()
+            .field("agreement", &self.agreement)
+            .field("programs", &self.programs)
+            .build()
+    }
 }
 
-pub fn append_jsonl<T: Serialize>(path: &Path, rows: &[T]) -> Result<()> {
+impl FromJson for Ratings {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        let mut r = ObjReader::new(v, "ratings")?;
+        let rt = Ratings {
+            agreement: r.opt_or("agreement", Agreement::default())?,
+            programs: r.opt_or("programs", BTreeMap::new())?,
+        };
+        Ok(rt)
+    }
+}
+
+fn read_jsonl<T: FromJson>(path: &Path) -> Vec<T> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| crate::json::from_str(l).ok())
+        .collect()
+}
+
+pub fn append_jsonl<T: ToJson>(path: &Path, rows: &[T]) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
     let mut f = fs::OpenOptions::new().create(true).append(true).open(path)?;
     for r in rows {
-        writeln!(f, "{}", serde_json::to_string(r)?)?;
+        writeln!(f, "{}", crate::json::to_json_string(r))?;
     }
     Ok(())
 }
@@ -160,16 +275,17 @@ fn write_atomic(path: &Path, body: &str) -> Result<()> {
     Ok(())
 }
 
-/// Programs whose own evaluation judged them against `id` as an opponent.
 pub fn judged_against(work: &Path, id: usize) -> Vec<usize> {
-    let mut by: Vec<usize> = read_jsonl::<Comparison>(&work.join("comparisons.jsonl")).iter().filter(|c| c.b == id && c.a != id).map(|c| c.a).collect();
+    let mut by: Vec<usize> = read_jsonl::<Comparison>(&work.join("comparisons.jsonl"))
+        .iter()
+        .filter(|c| c.b == id && c.a != id)
+        .map(|c| c.a)
+        .collect();
     by.sort_unstable();
     by.dedup();
     by
 }
 
-/// Human data about `id`'s answers: labels in preferences.jsonl plus surveys still pending or answered
-/// but not yet ingested. A re-evaluation would leave all of it describing answers that are gone.
 pub fn human_data_about(work: &Path, id: usize) -> usize {
     let labels = preferences(work).iter().filter(|p| p.a == id || p.b == id).count();
     let mut surveys = 0;
@@ -181,7 +297,7 @@ pub fn human_data_about(work: &Path, id: usize) -> usize {
             let Ok(s) = fs::read_to_string(e.path()) else {
                 continue;
             };
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) else {
+            let Ok(v) = crate::json::parse(&s) else {
                 continue;
             };
             let h = &v["hidden"];
@@ -193,22 +309,20 @@ pub fn human_data_about(work: &Path, id: usize) -> usize {
     labels + surveys
 }
 
-/// Drops the verdicts from `id`'s own evaluation (rows with `id` as the candidate), such as before a
-/// re-evaluation replaces its answers. Callers refuse this for a program others were judged against.
 pub fn drop_comparisons(work: &Path, id: usize) -> Result<usize> {
     let path = work.join("comparisons.jsonl");
     let all = read_jsonl::<Comparison>(&path);
     let kept: Vec<&Comparison> = all.iter().filter(|c| c.a != id).collect();
     let dropped = all.len() - kept.len();
     if dropped > 0 {
-        let body = kept.iter().map(|c| serde_json::to_string(c).map(|s| s + "\n")).collect::<std::result::Result<String, _>>()?;
+        let body: String = kept.iter().map(|c| crate::json::to_json_string(*c) + "
+").collect();
         write_atomic(&path, &body)?;
     }
     Ok(dropped)
 }
 
 pub fn comparisons(work: &Path) -> Vec<Comparison> {
-    // The latest verdict per (a, b, item) wins, so a re-judged pair replaces its old verdict.
     let mut latest: BTreeMap<(usize, usize, String), Comparison> = BTreeMap::new();
     for c in read_jsonl::<Comparison>(&work.join("comparisons.jsonl")) {
         let (a, b, p) = if c.a <= c.b { (c.a, c.b, c.p_a) } else { (c.b, c.a, 1.0 - c.p_a) };
@@ -221,7 +335,6 @@ pub fn preferences(work: &Path) -> Vec<Preference> {
     read_jsonl(&work.join("preferences.jsonl"))
 }
 
-/// p in [0,1] that a beat b in a human label.
 fn human_p(p: &Preference) -> f64 {
     match p.winner.as_str() {
         "a" => 1.0,
@@ -234,9 +347,6 @@ fn normalized(a: usize, b: usize, p: f64) -> (usize, usize, f64) {
     if a <= b { (a, b, p) } else { (b, a, 1.0 - p) }
 }
 
-/// Bradley-Terry by minorization-maximization over soft, weighted games. Each program also plays one
-/// virtual drawn game against the baseline (id 0) so that every strength stays finite. Returns each
-/// program's probability of beating the baseline.
 fn bradley_terry(ids: &[usize], games: &[(usize, usize, f64, f64)]) -> BTreeMap<usize, f64> {
     let idx: BTreeMap<usize, usize> = ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
     let n = ids.len();
@@ -289,13 +399,10 @@ fn bradley_terry(ids: &[usize], games: &[(usize, usize, f64, f64)]) -> BTreeMap<
     ids.iter().enumerate().map(|(i, id)| (*id, pi[i] / (pi[i] + p0))).collect()
 }
 
-/// Fits ratings for the given programs (those that passed their gates, baseline included) from every
-/// judge verdict and human label, and writes work_dir/ratings.json.
 pub fn refit(work: &Path, cfg: &PrefConfig, ok_ids: &[usize]) -> Result<Ratings> {
     let judged = comparisons(work);
     let humans = preferences(work);
     let jmap: BTreeMap<(usize, usize, String), f64> = judged.iter().map(|c| ((c.a, c.b, c.item.clone()), c.p_a)).collect();
-    // Judge-human agreement on the pairs people labeled, with a prior so the judge counts before any labels.
     let (mut labeled, mut agree) = (0usize, 0.0f64);
     for h in &humans {
         let (a, b, hp) = normalized(h.a, h.b, human_p(h));
@@ -346,28 +453,102 @@ pub fn refit(work: &Path, cfg: &PrefConfig, ok_ids: &[usize]) -> Result<Ratings>
         );
     }
     let r = Ratings { agreement: Agreement { labeled, agree, alpha, judge_weight }, programs };
-    write_atomic(&work.join("ratings.json"), &serde_json::to_string_pretty(&r)?)?;
+    write_atomic(&work.join("ratings.json"), &crate::json::to_json_string_pretty(&r))?;
     Ok(r)
 }
 
 pub fn load_ratings(work: &Path) -> Option<Ratings> {
-    serde_json::from_str(&fs::read_to_string(work.join("ratings.json")).ok()?).ok()
+    crate::json::from_str::<Ratings>(&fs::read_to_string(work.join("ratings.json")).ok()?).ok()
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Shown {
     pub text: String,
-    #[serde(default)]
     pub images: Vec<PathBuf>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+impl ToJson for Shown {
+    fn to_json(&self) -> Value {
+        ObjBuilder::new()
+            .field("text", &self.text)
+            .field("images", &self.images)
+            .build()
+    }
+}
+
+impl FromJson for Shown {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        let mut r = ObjReader::new(v, "shown")?;
+        let s = Shown {
+            text: r.opt_or("text", String::new())?,
+            images: r.opt_or("images", Vec::new())?,
+        };
+        Ok(s)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct SurveyOption {
     pub id: String,
     pub label: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+impl ToJson for SurveyOption {
+    fn to_json(&self) -> Value {
+        ObjBuilder::new()
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .build()
+    }
+}
+
+impl FromJson for SurveyOption {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        let mut r = ObjReader::new(v, "survey_option")?;
+        let o = SurveyOption {
+            id: r.req("id")?,
+            label: r.req("label")?,
+        };
+        Ok(o)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Hidden {
+    pub a_program: usize,
+    pub b_program: usize,
+    pub judge_p_a: f64,
+    pub priority: f64,
+    pub reason: String,
+}
+
+impl ToJson for Hidden {
+    fn to_json(&self) -> Value {
+        ObjBuilder::new()
+            .field("a_program", &self.a_program)
+            .field("b_program", &self.b_program)
+            .field("judge_p_a", &self.judge_p_a)
+            .field("priority", &self.priority)
+            .field("reason", &self.reason)
+            .build()
+    }
+}
+
+impl FromJson for Hidden {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        let mut r = ObjReader::new(v, "hidden")?;
+        let h = Hidden {
+            a_program: r.req("a_program")?,
+            b_program: r.req("b_program")?,
+            judge_p_a: r.req("judge_p_a")?,
+            priority: r.opt_or("priority", 0.0)?,
+            reason: r.opt_or("reason", String::new())?,
+        };
+        Ok(h)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Survey {
     pub version: u32,
     pub id: String,
@@ -383,54 +564,126 @@ pub struct Survey {
     pub item_prompt: String,
     pub options: Vec<SurveyOption>,
     pub allow_comment: bool,
-    /// What the rater sees as option "a" and option "b". The order is randomized per survey.
     pub shown: BTreeMap<String, Shown>,
-    /// Which program each shown option is. Transports must not show this to raters.
     pub hidden: Hidden,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct Hidden {
-    pub a_program: usize,
-    pub b_program: usize,
-    pub judge_p_a: f64,
-    pub priority: f64,
-    pub reason: String,
+impl ToJson for Survey {
+    fn to_json(&self) -> Value {
+        ObjBuilder::new()
+            .field("version", &self.version)
+            .field("id", &self.id)
+            .field("run", &self.run)
+            .field("target", &self.target)
+            .field("created_unix", &self.created_unix)
+            .field("expires_unix", &self.expires_unix)
+            .field("audience", &self.audience)
+            .field("kind", &self.kind)
+            .field("question", &self.question)
+            .field("context", &self.context)
+            .field("item", &self.item)
+            .field("item_prompt", &self.item_prompt)
+            .field("options", &self.options)
+            .field("allow_comment", &self.allow_comment)
+            .field("shown", &self.shown)
+            .field("hidden", &self.hidden)
+            .build()
+    }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+impl FromJson for Survey {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        let mut r = ObjReader::new(v, "survey")?;
+        let s = Survey {
+            version: r.opt_or("version", 1u32)?,
+            id: r.req("id")?,
+            run: r.opt_or("run", String::new())?,
+            target: r.opt_or("target", String::new())?,
+            created_unix: r.opt_or("created_unix", 0u64)?,
+            expires_unix: r.opt_or("expires_unix", 0u64)?,
+            audience: r.opt_or("audience", Vec::new())?,
+            kind: r.opt_or("kind", "pairwise".into())?,
+            question: r.opt_or("question", String::new())?,
+            context: r.opt_or("context", String::new())?,
+            item: r.opt_or("item", String::new())?,
+            item_prompt: r.opt_or("item_prompt", String::new())?,
+            options: r.opt_or("options", Vec::new())?,
+            allow_comment: r.opt_or("allow_comment", true)?,
+            shown: r.opt_or("shown", BTreeMap::new())?,
+            hidden: r.req("hidden")?,
+        };
+        Ok(s)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Answer {
-    #[serde(default)]
     pub id: String,
-    /// "a", "b", "tie", "both_bad" or "skip", in the shown order.
     pub choice: String,
-    #[serde(default)]
     pub rater: String,
-    #[serde(default)]
     pub comment: String,
-    #[serde(default, deserialize_with = "unix_secs")]
+    /// Unix timestamp in seconds (accepts fractional from JS).
     pub answered_unix: u64,
 }
 
-/// Accepts whole or fractional Unix seconds, so an answer written from a JavaScript timestamp parses.
-fn unix_secs<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u64, D::Error> {
-    let v = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
-    Ok(v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)).unwrap_or(0))
+impl ToJson for Answer {
+    fn to_json(&self) -> Value {
+        ObjBuilder::new()
+            .field("id", &self.id)
+            .field("choice", &self.choice)
+            .field("rater", &self.rater)
+            .field("comment", &self.comment)
+            .field("answered_unix", &self.answered_unix)
+            .build()
+    }
 }
 
-/// An item as the evaluator saved it in programs/<id>/items.json.
-#[derive(Deserialize, Clone, Debug, Default)]
+impl FromJson for Answer {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        let mut r = ObjReader::new(v, "answer")?;
+        // answered_unix: accepts both integer and fractional (JS) timestamps.
+        let answered_unix = if let Some(raw) = r.opt_raw("answered_unix") {
+            raw.as_u64()
+                .or_else(|| raw.as_f64().map(|f| f.max(0.0) as u64))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let a = Answer {
+            id: r.opt_or("id", String::new())?,
+            choice: r.opt_or("choice", String::new())?,
+            rater: r.opt_or("rater", String::new())?,
+            comment: r.opt_or("comment", String::new())?,
+            answered_unix,
+        };
+        Ok(a)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 struct SavedItem {
-    #[serde(default)]
     prompt: String,
-    #[serde(default)]
     text: String,
-    #[serde(default)]
     image: Option<PathBuf>,
 }
 
+impl FromJson for SavedItem {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        let mut r = ObjReader::new(v, "saved_item")?;
+        let s = SavedItem {
+            prompt: r.opt_or("prompt", String::new())?,
+            text: r.opt_or("text", String::new())?,
+            image: r.opt("image")?,
+        };
+        Ok(s)
+    }
+}
+
 fn saved_items(work: &Path, id: usize) -> BTreeMap<String, SavedItem> {
-    fs::read_to_string(work.join("programs").join(id.to_string()).join("items.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    fs::read_to_string(work.join("programs").join(id.to_string()).join("items.json"))
+        .ok()
+        .and_then(|s| crate::json::from_str::<BTreeMap<String, SavedItem>>(&s).ok())
+        .unwrap_or_default()
 }
 
 fn survey_dirs(work: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
@@ -446,9 +699,9 @@ fn surveys_in(dir: &Path) -> Vec<Survey> {
     let mut v = Vec::new();
     for e in fs::read_dir(dir).into_iter().flatten().flatten() {
         if let Ok(s) = fs::read_to_string(e.path()) {
-            if let Ok(x) = serde_json::from_str::<Survey>(&s) {
+            if let Ok(x) = crate::json::from_str::<Survey>(&s) {
                 v.push(x);
-            } else if let Ok(d) = serde_json::from_str::<Done>(&s) {
+            } else if let Ok(d) = crate::json::from_str::<Done>(&s) {
                 v.push(d.survey);
             }
         }
@@ -456,11 +709,33 @@ fn surveys_in(dir: &Path) -> Vec<Survey> {
     v
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 struct Done {
     survey: Survey,
     answer: Answer,
     preference: Option<Preference>,
+}
+
+impl ToJson for Done {
+    fn to_json(&self) -> Value {
+        ObjBuilder::new()
+            .field("survey", &self.survey)
+            .field("answer", &self.answer)
+            .field("preference", &self.preference)
+            .build()
+    }
+}
+
+impl FromJson for Done {
+    fn from_json(v: &Value) -> crate::Result<Self> {
+        let mut r = ObjReader::new(v, "done")?;
+        let d = Done {
+            survey: r.req("survey")?,
+            answer: r.opt_or("answer", Answer::default())?,
+            preference: r.opt("preference")?,
+        };
+        Ok(d)
+    }
 }
 
 fn hash(s: &str) -> u64 {
@@ -472,8 +747,6 @@ fn hash(s: &str) -> u64 {
     h
 }
 
-/// Chooses up to per_round pairs and writes them to surveys/pending. ok_ids holds programs that
-/// passed their gates; ratings is the current fit; incumbent is the current best program.
 pub fn plan_surveys(work: &Path, cfg: &PrefConfig, target: &str, ratings: &Ratings, incumbent: usize, now: u64) -> Result<Vec<Survey>> {
     let (pending_dir, _, done_dir) = survey_dirs(work)?;
     let pending = surveys_in(&pending_dir);
@@ -506,8 +779,6 @@ pub fn plan_surveys(work: &Path, cfg: &PrefConfig, target: &str, ratings: &Ratin
             continue;
         }
         let u = 1.0 - (2.0 * c.p_a - 1.0).abs();
-        // Disagreement: people already labeled this program pair on other items and preferred the side
-        // the judge ranks lower.
         let hs: Vec<f64> = humans.iter().filter(|h| h.a.min(h.b) == c.a && h.a.max(h.b) == c.b).map(|h| normalized(h.a, h.b, human_p(h)).2).collect();
         let d = if !hs.is_empty() {
             let hm = hs.iter().sum::<f64>() / hs.len() as f64;
@@ -531,7 +802,6 @@ pub fn plan_surveys(work: &Path, cfg: &PrefConfig, target: &str, ratings: &Ratin
         } else {
             "top candidate against the incumbent"
         };
-        // Confidence of the judge, used to pick one calibration pair per round.
         scored.push((priority, 1.0 - u, reason.into(), c));
     }
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -552,8 +822,6 @@ pub fn plan_surveys(work: &Path, cfg: &PrefConfig, target: &str, ratings: &Ratin
         chosen.push((*p, reason.clone(), c.clone()));
     }
     if explore {
-        // One calibration pair: the most relevant pair where the judge is confident, so judge-human
-        // agreement is measured on confident verdicts too, not only on coin flips.
         if let Some((p, _, _, c)) = scored
             .iter()
             .filter(|x| x.1 > 0.5 && !chosen.iter().any(|y| y.2.a == x.3.a && y.2.b == x.3.b && y.2.item == x.3.item))
@@ -602,14 +870,12 @@ pub fn plan_surveys(work: &Path, cfg: &PrefConfig, target: &str, ratings: &Ratin
             shown,
             hidden: Hidden { a_program: ida, b_program: idb, judge_p_a: pa, priority, reason },
         };
-        write_atomic(&pending_dir.join(format!("{id}.json")), &serde_json::to_string_pretty(&s)?)?;
+        write_atomic(&pending_dir.join(format!("{id}.json")), &crate::json::to_json_string_pretty(&s))?;
         out.push(s);
     }
     Ok(out)
 }
 
-/// Reads surveys/answered/*.json, appends each answer to preferences.jsonl in program terms, and moves
-/// the survey with its answer to surveys/done/. Expired pending surveys move to done without a label.
 pub fn ingest(work: &Path, now: u64) -> Result<Vec<Preference>> {
     let (pending_dir, answered_dir, done_dir) = survey_dirs(work)?;
     let mut prefs = Vec::new();
@@ -618,23 +884,21 @@ pub fn ingest(work: &Path, now: u64) -> Result<Vec<Preference>> {
         if path.extension().and_then(|x| x.to_str()) != Some("json") {
             continue;
         }
-        let answer = match serde_json::from_str::<Answer>(&fs::read_to_string(&path)?) {
+        let answer = match crate::json::from_str::<Answer>(&fs::read_to_string(&path)?) {
             Ok(a) => a,
             Err(err) => {
                 eprintln!("nanoevolve: skipping unreadable answer {}: {err}", path.display());
                 continue;
             }
         };
-        // answered/<id>.json, or answered/<id>.<rater>.json when several people answer one survey.
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_owned();
         let id = if answer.id.is_empty() { stem.split('.').next().unwrap_or("").to_owned() } else { answer.id.clone() };
         let pending_path = pending_dir.join(format!("{id}.json"));
         let done_path = done_dir.join(format!("{id}.json"));
-        // A later rater's answer finds the survey in done/, where the first answer moved it.
         let survey = fs::read_to_string(&pending_path)
             .ok()
-            .and_then(|s| serde_json::from_str::<Survey>(&s).ok())
-            .or_else(|| fs::read_to_string(&done_path).ok().and_then(|s| serde_json::from_str::<Done>(&s).ok()).map(|d| d.survey));
+            .and_then(|s| crate::json::from_str::<Survey>(&s).ok())
+            .or_else(|| fs::read_to_string(&done_path).ok().and_then(|s| crate::json::from_str::<Done>(&s).ok()).map(|d| d.survey));
         let Some(survey) = survey else { continue };
         let winner = match answer.choice.as_str() {
             "a" => Some("a"),
@@ -667,15 +931,19 @@ pub fn ingest(work: &Path, now: u64) -> Result<Vec<Preference>> {
             done_path.clone()
         };
         let done = Done { survey, answer, preference };
-        write_atomic(&target, &serde_json::to_string_pretty(&done)?)?;
+        write_atomic(&target, &crate::json::to_json_string_pretty(&done))?;
         let _ = fs::remove_file(&pending_path);
         let _ = fs::remove_file(&path);
     }
     for s in surveys_in(&pending_dir) {
         if s.expires_unix > 0 && s.expires_unix < now {
             let id = s.id.clone();
-            let done = Done { survey: s, answer: Answer { id: id.clone(), choice: "expired".into(), ..Default::default() }, preference: None };
-            write_atomic(&done_dir.join(format!("{id}.json")), &serde_json::to_string_pretty(&done)?)?;
+            let done = Done {
+                survey: s,
+                answer: Answer { id: id.clone(), choice: "expired".into(), ..Default::default() },
+                preference: None,
+            };
+            write_atomic(&done_dir.join(format!("{id}.json")), &crate::json::to_json_string_pretty(&done))?;
             let _ = fs::remove_file(pending_dir.join(format!("{id}.json")));
         }
     }
@@ -686,7 +954,6 @@ pub fn pending_count(work: &Path) -> usize {
     fs::read_dir(work.join("surveys").join("pending")).map(|d| d.flatten().count()).unwrap_or(0)
 }
 
-/// Recent human labels with comments, for mutation prompts (reflective evolution on human feedback).
 pub fn recent_feedback(work: &Path, limit: usize) -> Vec<Preference> {
     let mut v = preferences(work);
     v.sort_by_key(|p| std::cmp::Reverse(p.unix));
@@ -706,12 +973,11 @@ mod tests {
     }
 
     fn cfg() -> PrefConfig {
-        serde_json::from_str("{}").unwrap()
+        crate::json::from_str("{}").unwrap()
     }
 
     #[test]
     fn bradley_terry_orders_and_anchors_the_baseline() {
-        // 2 beats 1 beats 0, softly.
         let games = vec![(1, 0, 0.7, 1.0), (2, 0, 0.9, 1.0), (2, 1, 0.75, 1.0)];
         let r = bradley_terry(&[0, 1, 2], &games);
         assert!((r[&0] - 0.5).abs() < 1e-9);
@@ -762,11 +1028,17 @@ mod tests {
         for id in [0usize, 1, 2] {
             let d = w.join("programs").join(id.to_string());
             fs::create_dir_all(&d).unwrap();
-            let items: BTreeMap<String, serde_json::Value> = ["q1", "q2", "q3", "q4"]
-                .iter()
-                .map(|q| (q.to_string(), serde_json::json!({"prompt": format!("question {q}"), "text": format!("answer of {id} to {q}")})))
-                .collect();
-            fs::write(d.join("items.json"), serde_json::to_string(&items).unwrap()).unwrap();
+            // Write items.json using our json module
+            let mut items_map = std::collections::BTreeMap::new();
+            for q in &["q1", "q2", "q3", "q4"] {
+                let item_val = crate::json!({
+                    "prompt": format!("question {q}"),
+                    "text": format!("answer of {id} to {q}")
+                });
+                items_map.insert(q.to_string(), item_val);
+            }
+            let items_json = crate::json::to_string(&crate::json::Value::Object(items_map));
+            fs::write(d.join("items.json"), items_json).unwrap();
         }
         let rows = vec![
             Comparison { a: 1, b: 0, item: "q1".into(), p_a: 0.52, ..Default::default() },
@@ -778,28 +1050,23 @@ mod tests {
         let r = refit(&w, &cfg(), &[0, 1, 2]).unwrap();
         let s = plan_surveys(&w, &cfg(), "t", &r, 1, 1000).unwrap();
         assert_eq!(s.len(), 3, "{s:?}");
-        // The most uncertain pair with the incumbent comes first; one calibration pair is kept.
         assert!(s.iter().any(|x| x.item == "q4"));
         assert!(s.iter().any(|x| x.hidden.reason.starts_with("calibration")));
-        // A second round does not repeat pending pairs.
         assert!(
             plan_surveys(&w, &cfg(), "t", &r, 1, 1001)
                 .unwrap()
                 .iter()
                 .all(|x| !s.iter().any(|y| y.item == x.item && y.hidden.a_program == x.hidden.a_program && y.hidden.b_program == x.hidden.b_program))
         );
-        // Answer the q4 survey with the shown "a" option and ingest.
         let q4 = s.iter().find(|x| x.item == "q4").unwrap();
         let a = Answer { id: q4.id.clone(), choice: "a".into(), rater: "tester".into(), comment: "shorter".into(), answered_unix: 5 };
-        fs::write(w.join("surveys/answered").join(format!("{}.json", q4.id)), serde_json::to_string(&a).unwrap()).unwrap();
+        fs::write(w.join("surveys/answered").join(format!("{}.json", q4.id)), crate::json::to_json_string(&a)).unwrap();
         let got = ingest(&w, 2000).unwrap();
         assert_eq!(got.len(), 1);
         let winner_program = if got[0].winner == "a" { got[0].a } else { got[0].b };
         assert_eq!(winner_program, q4.hidden.a_program, "the label names the program shown as a");
         assert!(w.join("surveys/done").join(format!("{}.json", q4.id)).exists());
         assert!(!w.join("surveys/pending").join(format!("{}.json", q4.id)).exists());
-        // A second rater answers the same survey (file per rater), with both_bad.
-        // Written as SURVEYS.md tells the driving agent: no "id" key, and a fractional timestamp.
         let b = r#"{"choice": "both_bad", "rater": "second", "comment": "", "answered_unix": 1796170000.5}"#;
         fs::write(w.join("surveys/answered").join(format!("{}.m2.json", q4.id)), b).unwrap();
         let got2 = ingest(&w, 2001).unwrap();
@@ -807,7 +1074,6 @@ mod tests {
         assert_eq!(got2[0].winner, "both_bad");
         assert!(w.join("surveys/done").join(format!("{}.2.json", q4.id)).exists());
         assert!(refit(&w, &cfg(), &[0, 1, 2]).is_ok());
-        // Expiry moves the rest to done without labels.
         ingest(&w, 10_000_000).unwrap();
         assert_eq!(pending_count(&w), 0);
         assert_eq!(preferences(&w).len(), 2);

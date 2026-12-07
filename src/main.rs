@@ -69,6 +69,13 @@ fn cli() -> Result<()> {
             );
             return Ok(());
         }
+        "dst" => {
+            let seeds: usize = argv.get(2).and_then(|s| s.parse().ok()).unwrap_or(25);
+            let ticks: usize = argv.get(3).and_then(|s| s.parse().ok()).unwrap_or(500);
+            let digest = nanoevolve::dst::run(seeds, ticks);
+            println!("{}", nanoevolve::dst::format_digest(digest));
+            return Ok(());
+        }
         _ => {}
     }
     let cfg = Arc::new(Config::load(Path::new(first))?);
@@ -81,14 +88,14 @@ fn cli() -> Result<()> {
             let mut db = Db::open(&cfg)?;
             engine::ensure_baseline(&cfg, &mut db)?;
             let b = &db.programs[0];
-            println!("{}", serde_json::json!({"ok": b.eval.ok, "stage": b.eval.stage, "score": b.eval.score, "commit": cfg.base}));
+            println!("{}", nanoevolve::json!({"ok": b.eval.ok, "stage": b.eval.stage, "score": b.eval.score, "commit": cfg.base}));
         }
         "report" => print!("{}", engine::report(&cfg, &Db::open(&cfg)?)),
         "branch" => {
             let id: usize = arg(&argv, 3, "program id")?;
             let name: String = arg(&argv, 4, "branch name")?;
             let commit = engine::branch(&cfg, id, &name)?;
-            println!("{}", serde_json::json!({"branch": name, "commit": commit}));
+            println!("{}", nanoevolve::json!({"branch": name, "commit": commit}));
         }
         "calibrate" => {
             let n: usize = argv.get(3).and_then(|s| s.parse().ok()).unwrap_or(5);
@@ -96,7 +103,7 @@ fn cli() -> Result<()> {
         }
         "reeval" => {
             let p = engine::reeval(&cfg, arg(&argv, 3, "program id")?)?;
-            println!("{}", serde_json::json!({"id": p.id, "ok": p.eval.ok, "stage": p.eval.stage, "score": p.eval.score, "metrics": p.eval.metrics}));
+            println!("{}", nanoevolve::json!({"id": p.id, "ok": p.eval.ok, "stage": p.eval.stage, "score": p.eval.score, "metrics": p.eval.metrics}));
         }
         "refresh-harness" => {
             config::copy_harness(&cfg.source, &cfg.harness)?;
@@ -112,7 +119,7 @@ fn cli() -> Result<()> {
                 Some(m) => ModelChoice::new(m, argv.get(5).map(String::as_str).unwrap_or(""), argv.get(6).map(String::as_str).unwrap_or("high")),
                 None => cfg.models[slot % cfg.models.len()].clone(),
             };
-            println!("{}", serde_json::to_string(&engine::external_plan(&cfg, &task()?, slot, model)?)?);
+            println!("{}", nanoevolve::json::to_json_string(&engine::external_plan(&cfg, &task()?, slot, model)?));
         }
         "wave" | "rotate" => {
             let (head, plans) = if cmd == "wave" {
@@ -123,7 +130,7 @@ fn cli() -> Result<()> {
             };
             println!("{head}");
             for e in plans {
-                println!("{}", serde_json::to_string(&e)?);
+                println!("{}", nanoevolve::json::to_json_string(&e));
             }
         }
         "ingest" => {
@@ -134,7 +141,7 @@ fn cli() -> Result<()> {
             let audit_prompt = if audit { Some(engine::audit_plan(&cfg, &Db::load(cfg.programs_path(), cfg.islands)?, p.id)?) } else { None };
             println!(
                 "{}",
-                serde_json::json!({"id": p.id, "ok": p.eval.ok, "stage": p.eval.stage, "score": p.eval.score, "scenarios": p.eval.scenarios, "lines": p.lines_changed,
+                nanoevolve::json!({"id": p.id, "ok": p.eval.ok, "stage": p.eval.stage, "score": p.eval.score, "scenarios": p.eval.scenarios, "lines": p.lines_changed,
                     "confirmed_runs": p.eval.metrics.get("score_runs"), "audit": audit, "audit_prompt": audit_prompt,
                     "audit_model": audit.then(|| cfg.guard.audit_model.clone()), "audit_harness": audit.then(|| cfg.guard.audit_harness.clone())})
             );
@@ -143,7 +150,7 @@ fn cli() -> Result<()> {
             let id: usize = arg(&argv, 3, "program id")?;
             println!(
                 "{}",
-                serde_json::json!({"id": id, "prompt": engine::audit_plan(&cfg, &Db::load(cfg.programs_path(), cfg.islands)?, id)?, "model": cfg.guard.audit_model, "harness": cfg.guard.audit_harness})
+                nanoevolve::json!({"id": id, "prompt": engine::audit_plan(&cfg, &Db::load(cfg.programs_path(), cfg.islands)?, id)?, "model": cfg.guard.audit_model, "harness": cfg.guard.audit_harness})
             );
         }
         "audit" => {
@@ -159,14 +166,14 @@ fn cli() -> Result<()> {
                 v.model = m.clone();
             }
             let p = engine::audit_record(&cfg, id, &v)?;
-            println!("{}", serde_json::json!({"id": id, "verdict": v.verdict, "ok": p.eval.ok, "counts": counts(&p), "reasons": v.reasons}));
+            println!("{}", nanoevolve::json!({"id": id, "verdict": v.verdict, "ok": p.eval.ok, "counts": counts(&p), "reasons": v.reasons}));
         }
         "insights" => println!("{}", engine::run_insights(&cfg)?),
         "insights-plan" => {
             let path = cfg.work_dir.join("insights").join("prompt.md");
             fs::create_dir_all(path.parent().ok_or("no parent")?)?;
             fs::write(&path, engine::insights_prompt(&cfg, &Db::open(&cfg)?))?;
-            println!("{}", serde_json::json!({"prompt": path, "lessons": engine::insights_path(&cfg)}));
+            println!("{}", nanoevolve::json!({"prompt": path, "lessons": engine::insights_path(&cfg)}));
         }
         "refit" => {
             let mut db = Db::open(&cfg)?;
@@ -181,7 +188,7 @@ fn cli() -> Result<()> {
             for s in engine::write_surveys(&cfg, &db, &r)? {
                 println!(
                     "{}",
-                    serde_json::json!({"id": s.id, "path": cfg.work_dir.join("surveys/pending").join(format!("{}.json", s.id)), "a": s.hidden.a_program, "b": s.hidden.b_program, "item": s.item, "reason": s.hidden.reason})
+                    nanoevolve::json!({"id": s.id, "path": cfg.work_dir.join("surveys/pending").join(format!("{}.json", s.id)), "a": s.hidden.a_program, "b": s.hidden.b_program, "item": s.item, "reason": s.hidden.reason})
                 );
             }
         }

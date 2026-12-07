@@ -1,11 +1,17 @@
 //! Full end-to-end Deterministic Simulation Testing for HyperLiquid MEV.
-//! Seeded PRNG driving synthetic + fault-injected HyperEVM/HyperCore worlds.
+//! Seeded PRNG driving synthetic + fault-injected HyperEVM/HyperCore + HIP-1/2/3/4 worlds:
+//! - HIP-1 registry + Dutch auction gas decay
+//! - HIP-2 3-second geometric grid shifts & inventory depletion
+//! - HIP-3 oracle lags, funding spikes, OI cap saturation, builder-DEX halts
+//! - HIP-4 outcome parity breaks, perp barrier crossings, and expiries/settlements
 
 use super::prng::{Fnv64, Prng};
 use crate::graph::PoolGraph;
 use crate::limits::*;
 use crate::strategy::{SearchArena, StrategyParams, fast_math::HybridMath};
 use crate::types::*;
+use crate::venues::{hip1, hip2, hip3, hip4};
+use alloy_primitives::{Address, U256};
 
 /// DST configuration.
 #[derive(Clone, Debug)]
@@ -20,6 +26,11 @@ pub struct DstConfig {
     pub reorg_bps: u32,
     pub loss_cap_trip_bps: u32,
     pub kill_switch_bps: u32,
+    pub hip3_halt_bps: u32,
+    pub hip3_oracle_lag_bps: u32,
+    pub hip3_funding_spike_bps: u32,
+    pub hip4_parity_break_bps: u32,
+    pub hip4_expiry_bps: u32,
 }
 
 impl Default for DstConfig {
@@ -35,6 +46,11 @@ impl Default for DstConfig {
             reorg_bps: 50,
             loss_cap_trip_bps: 100,
             kill_switch_bps: 50,
+            hip3_halt_bps: 150,
+            hip3_oracle_lag_bps: 400,
+            hip3_funding_spike_bps: 250,
+            hip4_parity_break_bps: 350,
+            hip4_expiry_bps: 100,
         }
     }
 }
@@ -46,6 +62,12 @@ pub struct DstReport {
     pub ticks: usize,
     pub opportunities_found: u64,
     pub plans_executed: u64,
+    pub hip2_grid_shifts: u64,
+    pub hip3_signals: u64,
+    pub hip3_halts: u64,
+    pub hip4_parity_arbs: u64,
+    pub hip4_barrier_signals: u64,
+    pub hip4_expiries: u64,
     pub rpc_timeouts: u64,
     pub l1_stale_events: u64,
     pub core_writer_drops: u64,
@@ -58,11 +80,15 @@ pub struct DstReport {
     pub digest: u64,
 }
 
-/// Simulated world state.
+/// Simulated world state across HyperEVM + HyperCore + HIP-1/2/3/4.
 struct SimWorld {
     rng: Prng,
     graph: Box<PoolGraph>,
     arena: Box<SearchArena>,
+    hip1_reg: hip1::Hip1Registry,
+    auction: hip1::DeployAuctionState,
+    hip3_signals: hip3::Hip3SignalSet,
+    hip4_signals: hip4::Hip4SignalSet,
     params: StrategyParams,
     block: BlockContext,
     killed: bool,
@@ -75,9 +101,19 @@ impl SimWorld {
         let mut rng = Prng::new(seed);
         let mut graph = PoolGraph::new_boxed();
         let arena = SearchArena::new_boxed();
+        let hip1_reg = hip1::Hip1Registry::with_mainnet_defaults();
+        let start_ts = 1_796_613_000u64;
+        let auction = hip1::DeployAuctionState {
+            start_time_unix: start_ts,
+            duration_secs: 111_600,
+            start_gas_e6: 1_000_000_000,
+            current_gas_e6: 650_000_000,
+            end_gas_e6: 100_000_000,
+            has_end_gas: true,
+        };
 
-        // Build a synthetic market with 8 tokens and 12 pools
-        let tokens: [(alloy_primitives::Address, u8, &[u8]); 8] = [
+        // Core EVM + HyperCore tokens
+        let tokens: [(Address, u8, &[u8]); 8] = [
             (addrs::WHYPE, 18, b"WHYPE"),
             (addrs::USDC, 6, b"USDC"),
             (addrs::USDT0, 6, b"USDT0"),
@@ -93,6 +129,13 @@ impl SimWorld {
             tids[i] = graph.add_token(*addr, *dec, sym);
         }
 
+        // Canonical HIP-3 & HIP-4 tokens
+        let tid_aapl = graph.add_token(hip3::canonical_underlying_address("AAPL"), 8, b"AAPL");
+        let tid_sp500 = graph.add_token(hip3::canonical_underlying_address("SP500"), 8, b"SP500");
+        let tid_xrp = graph.add_token(hip3::canonical_underlying_address("XRP"), 8, b"XRP");
+        let tid_out_hype = graph.add_token(hip4::hip4_outcome_address(53892), 6, b"OUT53892");
+        let tid_out_btc = graph.add_token(hip4::hip4_outcome_address(61950), 6, b"OUT61950");
+
         // Add V2 pools
         let v2_pools = [
             (0, 1, 3000u32, 1_000_000_000_000_000_000_000u128, 62_000_000_000u128),
@@ -101,9 +144,8 @@ impl SimWorld {
             (0, 3, 3000, 100_000_000_000_000_000_000, 4_700_000_000),
             (0, 4, 3000, 200_000_000_000_000_000_000, 293_600_000_000_000_000_000),
         ];
-
         for (t0, t1, fee, r0, r1) in v2_pools {
-            let addr = alloy_primitives::Address::with_last_byte((graph.pool_count + 1) as u8);
+            let addr = Address::with_last_byte((graph.pool_count + 1) as u8);
             graph.add_pool(PoolEntry {
                 address: addr,
                 token0: tids[t0],
@@ -118,15 +160,14 @@ impl SimWorld {
             (0, 2, 500, 624894935285667904708365, 221026212034073806),
             (0, 4, 3000, 1210000000000000000000000u128, 50000000000000000000u128),
         ];
-
         for (t0, t1, fee, sqrt_px, liq) in v3_pools {
-            let addr = alloy_primitives::Address::with_last_byte((graph.pool_count + 1) as u8);
+            let addr = Address::with_last_byte((graph.pool_count + 1) as u8);
             graph.add_pool(PoolEntry {
                 address: addr,
                 token0: tids[t0],
                 token1: tids[t1],
                 data: PoolData::UniV3(UniV3State {
-                    sqrt_price_x96: alloy_primitives::U256::from(sqrt_px),
+                    sqrt_price_x96: U256::from(sqrt_px),
                     liquidity: liq,
                     tick: -235027,
                     fee_ppm: fee,
@@ -137,14 +178,14 @@ impl SimWorld {
             });
         }
 
-        // Add an Algebra pool
+        // Algebra pool
         graph.add_pool(PoolEntry {
-            address: alloy_primitives::Address::with_last_byte((graph.pool_count + 1) as u8),
+            address: Address::with_last_byte((graph.pool_count + 1) as u8),
             token0: tids[0],
             token1: tids[1],
             data: PoolData::AlgebraV3(AlgebraV3State {
                 v3: UniV3State {
-                    sqrt_price_x96: alloy_primitives::U256::from(624607383579466980352684u128),
+                    sqrt_price_x96: U256::from(624607383579466980352684u128),
                     liquidity: 3000000000000000000,
                     tick: -235027,
                     fee_ppm: 500,
@@ -156,9 +197,9 @@ impl SimWorld {
             }),
         });
 
-        // Add a Solidly pool
+        // Solidly pool
         graph.add_pool(PoolEntry {
-            address: alloy_primitives::Address::with_last_byte((graph.pool_count + 1) as u8),
+            address: Address::with_last_byte((graph.pool_count + 1) as u8),
             token0: tids[1],
             token1: tids[2],
             data: PoolData::Solidly(SolidlyState {
@@ -171,7 +212,7 @@ impl SimWorld {
             }),
         });
 
-        // Add a HyperCore spot book
+        // HyperCore spot book (@107 HYPE/USDC)
         let mut spot = HyperCoreSpotState::default();
         spot.pair_index = 107;
         spot.taker_fee_bps = 10;
@@ -190,23 +231,160 @@ impl SimWorld {
             };
         }
         graph.add_pool(PoolEntry {
-            address: alloy_primitives::Address::with_last_byte((graph.pool_count + 1) as u8),
+            address: Address::with_last_byte((graph.pool_count + 1) as u8),
             token0: tids[0],
             token1: tids[1],
             data: PoolData::HyperCoreSpot(spot),
         });
 
-        // Refresh all edge rates
+        // HIP-2 Hyperliquidity grid (WHYPE/USDC 0.3% geometric grid, 3s tick cadence)
+        graph.add_pool(PoolEntry {
+            address: Address::with_last_byte((graph.pool_count + 1) as u8),
+            token0: tids[0],
+            token1: tids[1],
+            data: PoolData::Hip2Hyperliquidity(Hip2HyperliquidityState {
+                spot_pair_index: 107,
+                token_index: hip1::HYPE_TOKEN_INDEX,
+                ref_px_raw: 62_000_000,
+                grid_spacing_bps: HIP2_DEFAULT_GRID_BPS,
+                tick_interval_secs: HIP2_DEFAULT_TICK_SECS,
+                last_tick_unix: start_ts,
+                n_orders: 16,
+                order_sz_raw: 25_000_000,
+                base_inventory_raw: 400_000_000,
+                quote_inventory_raw: 25_000_000_000,
+                taker_fee_bps: 4,
+                base_decimals: 18,
+                quote_decimals: 6,
+                active: true,
+            }),
+        });
+
+        // HIP-3 Builder-Deployed Perps (linked via canonical_id & shared TokenId)
+        let hip3_specs: [(Hip3DexId, u32, &str, TokenId, u64, u64); 5] = [
+            (Hip3DexId::Xyz, 1, "xyz:AAPL", tid_aapl, 345_500_000, 100_000_000),
+            (Hip3DexId::Io, 1, "io:AAPL", tid_aapl, 345_700_000, 80_000_000),
+            (Hip3DexId::Xyz, 2, "xyz:SP500", tid_sp500, 7_270_000_000, 50_000_000),
+            (Hip3DexId::Flx, 2, "flx:USA500", tid_sp500, 7_280_000_000, 40_000_000),
+            (Hip3DexId::Hyna, 3, "hyna:XRP", tid_xrp, 1_365_000, 500_000_000),
+        ];
+        for (dex, local_idx, sym, tok, px, oi_cap) in hip3_specs {
+            let mut st = Hip3PerpState::default();
+            st.dex_id = dex;
+            st.asset_idx = hip3::hip3_asset_id(dex, local_idx);
+            hip3::set_hip3_symbol(&mut st, sym);
+            st.mark_px_raw = px;
+            st.oracle_px_raw = px;
+            st.funding_rate_e8 = 625;
+            st.oi_raw = oi_cap / 2;
+            st.oi_cap_raw = oi_cap;
+            st.taker_fee_bps = 5;
+            st.bid_count = 3;
+            st.ask_count = 3;
+            for k in 0..3 {
+                let step = (px / 2000).max(1) * (k as u64 + 1);
+                st.bids[k] = BookLevel { px_raw: px.saturating_sub(step), sz_raw: 15_000_000 };
+                st.asks[k] = BookLevel { px_raw: px.saturating_add(step), sz_raw: 15_000_000 };
+            }
+            graph.add_pool(PoolEntry {
+                address: Address::with_last_byte((graph.pool_count + 1) as u8),
+                token0: tok,
+                token1: tids[1],
+                data: PoolData::Hip3Perp(st),
+            });
+        }
+
+        // Native HyperCorePerp for XRP & BTC (enables HIP-3 vs native basis AND HIP-4 barrier checks)
+        for (tok, px, dec) in [(tid_xrp, 1_360_000u64, 8u8), (tids[3], 48_500_000_000u64, 8u8)] {
+            let mut p = HyperCorePerpState::default();
+            p.base_decimals = dec;
+            p.quote_decimals = 6;
+            p.taker_fee_bps = 4;
+            p.mark_px_raw = px;
+            p.oracle_px_raw = px;
+            p.bid_count = 3;
+            p.ask_count = 3;
+            for k in 0..3 {
+                let step = (px / 2000).max(1) * (k as u64 + 1);
+                p.bids[k] = BookLevel { px_raw: px.saturating_sub(step), sz_raw: 25_000_000 };
+                p.asks[k] = BookLevel { px_raw: px.saturating_add(step), sz_raw: 25_000_000 };
+            }
+            graph.add_pool(PoolEntry {
+                address: Address::with_last_byte((graph.pool_count + 1) as u8),
+                token0: tok,
+                token1: tids[1],
+                data: PoolData::HyperCorePerp(p),
+            });
+        }
+
+        // HIP-4 Outcomes: binary HYPE priceTouch + scalar BTC [48000, 49000]
+        let mut out1 = Hip4OutcomeState::default();
+        out1.outcome_id = 53892;
+        out1.expiry_unix = start_ts + 400; // Expires inside longer runs
+        out1.taker_fee_bps = 10;
+        out1.has_barrier = true;
+        out1.barrier_canonical_id = hip3::canonical_symbol_id("HYPE");
+        out1.barrier_low_px_raw = 80_000_000;
+        out1.yes_bid_count = 2;
+        out1.yes_ask_count = 2;
+        out1.no_bid_count = 2;
+        out1.no_ask_count = 2;
+        out1.yes_bids[0] = BookLevel { px_raw: 314_000, sz_raw: 50_000_000 };
+        out1.yes_bids[1] = BookLevel { px_raw: 310_000, sz_raw: 80_000_000 };
+        out1.yes_asks[0] = BookLevel { px_raw: 319_000, sz_raw: 50_000_000 };
+        out1.yes_asks[1] = BookLevel { px_raw: 325_000, sz_raw: 80_000_000 };
+        out1.no_bids[0] = BookLevel { px_raw: 681_000, sz_raw: 50_000_000 };
+        out1.no_bids[1] = BookLevel { px_raw: 675_000, sz_raw: 80_000_000 };
+        out1.no_asks[0] = BookLevel { px_raw: 686_000, sz_raw: 50_000_000 };
+        out1.no_asks[1] = BookLevel { px_raw: 690_000, sz_raw: 80_000_000 };
+        graph.add_pool(PoolEntry {
+            address: Address::with_last_byte((graph.pool_count + 1) as u8),
+            token0: tid_out_hype,
+            token1: tids[1],
+            data: PoolData::Hip4Outcome(out1),
+        });
+
+        let mut out2 = Hip4OutcomeState::default();
+        out2.outcome_id = 61950;
+        out2.expiry_unix = start_ts + 7200;
+        out2.taker_fee_bps = 10;
+        out2.has_barrier = true;
+        out2.barrier_canonical_id = hip3::canonical_symbol_id("BTC");
+        out2.barrier_low_px_raw = 48_000_000_000;
+        out2.barrier_high_px_raw = 49_000_000_000;
+        out2.yes_bid_count = 2;
+        out2.yes_ask_count = 2;
+        out2.no_bid_count = 2;
+        out2.no_ask_count = 2;
+        out2.yes_bids[0] = BookLevel { px_raw: 495_000, sz_raw: 40_000_000 };
+        out2.yes_bids[1] = BookLevel { px_raw: 490_000, sz_raw: 60_000_000 };
+        out2.yes_asks[0] = BookLevel { px_raw: 505_000, sz_raw: 40_000_000 };
+        out2.yes_asks[1] = BookLevel { px_raw: 510_000, sz_raw: 60_000_000 };
+        out2.no_bids[0] = BookLevel { px_raw: 495_000, sz_raw: 40_000_000 };
+        out2.no_bids[1] = BookLevel { px_raw: 490_000, sz_raw: 60_000_000 };
+        out2.no_asks[0] = BookLevel { px_raw: 505_000, sz_raw: 40_000_000 };
+        out2.no_asks[1] = BookLevel { px_raw: 510_000, sz_raw: 60_000_000 };
+        graph.add_pool(PoolEntry {
+            address: Address::with_last_byte((graph.pool_count + 1) as u8),
+            token0: tid_out_btc,
+            token1: tids[1],
+            data: PoolData::Hip4Outcome(out2),
+        });
+
         HybridMath::refresh_all_edges(&mut graph);
 
         Self {
             rng,
             graph,
             arena,
+            hip1_reg,
+            auction,
+            hip3_signals: hip3::Hip3SignalSet::new(),
+            hip4_signals: hip4::Hip4SignalSet::new(),
             params: StrategyParams::default(),
             block: BlockContext {
                 number: 53228206,
-                timestamp: 1796613000,
+                timestamp: start_ts,
                 base_fee_wei: 100_000_000,
                 gas_limit: SMALL_BLOCK_GAS,
                 is_big_block: false,
@@ -232,6 +410,12 @@ pub fn run_dst_seed(seed: u64, cfg: &DstConfig) -> DstReport {
         ticks: cfg.ticks,
         opportunities_found: 0,
         plans_executed: 0,
+        hip2_grid_shifts: 0,
+        hip3_signals: 0,
+        hip3_halts: 0,
+        hip4_parity_arbs: 0,
+        hip4_barrier_signals: 0,
+        hip4_expiries: 0,
         rpc_timeouts: 0,
         l1_stale_events: 0,
         core_writer_drops: 0,
@@ -245,7 +429,6 @@ pub fn run_dst_seed(seed: u64, cfg: &DstConfig) -> DstReport {
     };
 
     for tick in 0..cfg.ticks {
-        // Advance block
         world.block.number += 1;
         world.block.timestamp += 1;
 
@@ -253,12 +436,11 @@ pub fn run_dst_seed(seed: u64, cfg: &DstConfig) -> DstReport {
         if world.rng.chance(cfg.rpc_timeout_bps) {
             report.rpc_timeouts += 1;
             world.state_hash.write_u8(1);
-            continue; // Skip this tick (RPC timeout)
+            continue;
         }
 
         if world.rng.chance(cfg.l1_stale_bps) {
             report.l1_stale_events += 1;
-            // Don't advance L1 block (staleness)
             world.state_hash.write_u8(2);
         } else {
             world.block.l1.block_number += 1;
@@ -273,7 +455,7 @@ pub fn run_dst_seed(seed: u64, cfg: &DstConfig) -> DstReport {
 
         if world.rng.chance(cfg.pga_spike_bps) {
             report.pga_spikes += 1;
-            world.block.base_fee_wei = 100_000_000 * (10 + world.rng.next_below(90)) as u64;
+            world.block.base_fee_wei = 100_000_000 * (10 + world.rng.next_below(90));
             world.state_hash.write_u8(4);
         } else {
             world.block.base_fee_wei = 100_000_000;
@@ -281,7 +463,7 @@ pub fn run_dst_seed(seed: u64, cfg: &DstConfig) -> DstReport {
 
         if world.rng.chance(cfg.reorg_bps) {
             report.reorgs += 1;
-            let depth = 1 + world.rng.next_below(MAX_REORG_DEPTH as u64) as u64;
+            let depth = 1 + world.rng.next_below(MAX_REORG_DEPTH as u64);
             world.block.number = world.block.number.saturating_sub(depth);
             world.state_hash.write_u8(5);
         }
@@ -298,8 +480,125 @@ pub fn run_dst_seed(seed: u64, cfg: &DstConfig) -> DstReport {
             world.state_hash.write_u8(7);
         }
 
-        // Randomly perturb pool reserves (simulating swaps)
+        // HIP-1 Dutch auction decay invariant check
+        let proj_gas = world.auction.projected_gas_e6(world.block.timestamp);
+        if proj_gas > world.auction.start_gas_e6 {
+            report.invariant_violations += 1;
+        }
+        world.state_hash.write_u64(proj_gas);
+
+        // Fuzz pools across ALL venues (EVM + HyperCore + HIP-2 + HIP-3 + HIP-4)
         let n_pools = world.graph.pool_count;
+        let now_ts = world.block.timestamp;
+        for pi in 0..n_pools {
+            let pid = PoolId(pi as u16);
+            let Some(pool) = world.graph.pools[pi] else { continue };
+            let mut data = pool.data;
+            let mut changed = false;
+
+            match &mut data {
+                PoolData::Hip2Hyperliquidity(s) => {
+                    // Deterministic 3-second tick grid shifts
+                    let jitter = world.rng.next_below(400_000) as i64 - 200_000;
+                    let target_ref = (s.ref_px_raw as i64 + jitter).clamp(50_000_000, 80_000_000) as u64;
+                    if hip2::advance_tick(s, now_ts, target_ref) {
+                        report.hip2_grid_shifts += 1;
+                        changed = true;
+                    }
+                    // Verify strict geometric grid monotonicity invariant
+                    let b0 = hip2::bid_level_px_raw(s, 0);
+                    let a0 = hip2::ask_level_px_raw(s, 0);
+                    if !(b0 < s.ref_px_raw && s.ref_px_raw < a0) {
+                        report.invariant_violations += 1;
+                    }
+                }
+                PoolData::Hip3Perp(s) => {
+                    // Builder-DEX halt injection
+                    if world.rng.chance(cfg.hip3_halt_bps) {
+                        s.halted = !s.halted;
+                        if s.halted {
+                            report.hip3_halts += 1;
+                        }
+                        changed = true;
+                    }
+                    // Oracle lag / mark drift
+                    if !s.halted && world.rng.chance(cfg.hip3_oracle_lag_bps) {
+                        let bps_move = world.rng.next_below(160) as i64 - 80; // +/- 80 bps
+                        let new_mark = ((s.mark_px_raw as i128 * (10_000 + bps_move as i128)) / 10_000).max(10_000) as u64;
+                        s.mark_px_raw = new_mark;
+                        let half_spread = (new_mark / 2000).max(1);
+                        for k in 0..(s.bid_count as usize).min(MAX_BOOK_LEVELS) {
+                            s.bids[k].px_raw = new_mark.saturating_sub(half_spread * (k as u64 + 1)).max(1);
+                        }
+                        for k in 0..(s.ask_count as usize).min(MAX_BOOK_LEVELS) {
+                            s.asks[k].px_raw = new_mark.saturating_add(half_spread * (k as u64 + 1));
+                        }
+                        changed = true;
+                    }
+                    // Funding rate spikes
+                    if !s.halted && world.rng.chance(cfg.hip3_funding_spike_bps) {
+                        s.funding_rate_e8 = (world.rng.next_below(120_000) as i32) - 60_000;
+                        changed = true;
+                    }
+                    // Verify halted DEX quotes strictly zero
+                    if s.halted {
+                        if !hip3::quote(s, true, U256::from(1_000_000_000u64)).is_zero()
+                            || hip3::spot_rate(s, true) != 0.0
+                        {
+                            report.invariant_violations += 1;
+                        }
+                    }
+                    if s.oi_cap_raw > 0 && s.oi_raw > s.oi_cap_raw {
+                        report.invariant_violations += 1;
+                    }
+                }
+                PoolData::Hip4Outcome(s) => {
+                    // Expiry / settlement check
+                    if !s.settled && ((s.expiry_unix > 0 && now_ts >= s.expiry_unix) || world.rng.chance(cfg.hip4_expiry_bps)) {
+                        s.settled = true;
+                        report.hip4_expiries += 1;
+                        changed = true;
+                    } else if s.settled && world.rng.chance(200) && (s.expiry_unix == 0 || now_ts < s.expiry_unix) {
+                        // Re-list new epoch outcome
+                        s.settled = false;
+                        changed = true;
+                    }
+                    // Parity break injection (ask_yes + ask_no < 1.00 or bid_yes + bid_no > 1.00)
+                    if !s.settled && world.rng.chance(cfg.hip4_parity_break_bps) {
+                        if world.rng.chance(5000) {
+                            // BuyCompleteSet break
+                            s.yes_asks[0].px_raw = 460_000;
+                            s.no_asks[0].px_raw = 500_000;
+                            s.yes_bids[0].px_raw = 450_000;
+                            s.no_bids[0].px_raw = 490_000;
+                        } else {
+                            // SellCompleteSet break
+                            s.yes_bids[0].px_raw = 530_000;
+                            s.no_bids[0].px_raw = 510_000;
+                            s.yes_asks[0].px_raw = 540_000;
+                            s.no_asks[0].px_raw = 520_000;
+                        }
+                        changed = true;
+                    }
+                    // Verify settled/expired outcome NEVER quotes > 0 or emits parity arb
+                    if s.settled || (s.expiry_unix > 0 && now_ts >= s.expiry_unix) {
+                        if hip4::check_complete_set_parity(s, now_ts).is_some() {
+                            report.invariant_violations += 1;
+                        }
+                        if s.settled && !hip4::quote(s, true, U256::from(1_000_000u64)).is_zero() {
+                            report.invariant_violations += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            if changed {
+                world.graph.update_state(pid, data);
+            }
+        }
+
+        // Randomly perturb one EVM / HyperCore pool reserve (existing chaos)
         if n_pools > 0 {
             let pool_idx = world.rng.next_below(n_pools as u64) as usize;
             let pid = PoolId(pool_idx as u16);
@@ -324,8 +623,13 @@ pub fn run_dst_seed(seed: u64, cfg: &DstConfig) -> DstReport {
                         s.dynamic_fee_ppm = 500 + world.rng.next_below(5000) as u32;
                     }
                     PoolData::HyperCoreSpot(s) => {
-                        let delta = world.rng.next_below(100_000) as u64;
+                        let delta = world.rng.next_below(100_000);
                         s.mid_px_raw = s.mid_px_raw.saturating_add(delta).saturating_sub(50_000);
+                    }
+                    PoolData::HyperCorePerp(s) => {
+                        let bps = world.rng.next_below(200) as i64 - 100;
+                        let nm = ((s.mark_px_raw as i128 * (10_000 + bps as i128)) / 10_000).max(10_000) as u64;
+                        s.mark_px_raw = nm;
                     }
                     _ => {}
                 }
@@ -333,7 +637,7 @@ pub fn run_dst_seed(seed: u64, cfg: &DstConfig) -> DstReport {
             }
         }
 
-        // Refresh edges and plan
+        // Refresh edges & run zero-alloc graph planner + HIP-3/HIP-4 scanners
         HybridMath::refresh_all_edges(&mut world.graph);
 
         if !world.killed {
@@ -351,19 +655,39 @@ pub fn run_dst_seed(seed: u64, cfg: &DstConfig) -> DstReport {
                 report.plans_executed += 1;
             }
 
-            // Hash the output for determinism (skip plan_time_us: Instant is non-deterministic)
-            world.state_hash.write_u64(output.route_count as u64);
+            // Invariant: no planned route may touch a halted HIP-3 DEX or settled HIP-4 outcome
             for ri in 0..output.route_count {
                 let r = &output.routes[ri];
+                for hi in 0..r.hop_count {
+                    let e = &world.graph.edges[r.edges[hi] as usize];
+                    match &world.graph.pool(e.pool_id).data {
+                        PoolData::Hip3Perp(s) if s.halted => report.invariant_violations += 1,
+                        PoolData::Hip4Outcome(s) if s.settled => report.invariant_violations += 1,
+                        _ => {}
+                    }
+                }
                 world.state_hash.write_u64(r.hop_count as u64);
                 world.state_hash.write_u64(r.gas_estimate);
             }
+            world.state_hash.write_u64(output.route_count as u64);
+
+            // Run zero-alloc HIP-3 & HIP-4 scanners
+            hip3::scan_hip3_opportunities(&world.graph, 5.0, 25.0, 2500.0, &mut world.hip3_signals);
+            hip4::scan_hip4_opportunities(&world.graph, now_ts, 500.0, &mut world.hip4_signals);
+
+            report.hip3_signals += world.hip3_signals.count as u64;
+            report.hip4_parity_arbs += world.hip4_signals.parity_count as u64;
+            report.hip4_barrier_signals += world.hip4_signals.barrier_count as u64;
+            world.state_hash.write_u64(world.hip3_signals.count as u64);
+            world.state_hash.write_u64(world.hip4_signals.parity_count as u64);
+            world.state_hash.write_u64(world.hip4_signals.barrier_count as u64);
         }
 
-        // Check invariants
+        // Core TigerStyle structural invariants
         assert!(world.graph.token_count <= MAX_TOKENS, "token count overflow");
         assert!(world.graph.pool_count <= MAX_POOLS, "pool count overflow");
         assert!(world.graph.edge_count <= MAX_EDGES, "edge count overflow");
+        assert!(world.hip1_reg.count <= MAX_HIP1_TOKENS, "HIP-1 registry overflow");
         for i in 0..world.graph.token_count {
             assert!((world.graph.adj_len[i] as usize) <= MAX_ADJ_PER_TOKEN, "adj overflow");
         }
@@ -372,12 +696,17 @@ pub fn run_dst_seed(seed: u64, cfg: &DstConfig) -> DstReport {
         world.state_hash.write_u64(tick as u64);
     }
 
-    // Final digest includes PRNG state and accumulated hash
     let mut final_hash = Fnv64::new();
     final_hash.write_u64(world.rng.digest());
     final_hash.write_u64(world.state_hash.finish());
     final_hash.write_u64(report.opportunities_found);
     final_hash.write_u64(report.plans_executed);
+    final_hash.write_u64(report.hip2_grid_shifts);
+    final_hash.write_u64(report.hip3_signals);
+    final_hash.write_u64(report.hip3_halts);
+    final_hash.write_u64(report.hip4_parity_arbs);
+    final_hash.write_u64(report.hip4_barrier_signals);
+    final_hash.write_u64(report.hip4_expiries);
     final_hash.write_u64(report.rpc_timeouts);
     final_hash.write_u64(report.l1_stale_events);
     final_hash.write_u64(report.core_writer_drops);
@@ -425,13 +754,25 @@ mod tests {
     }
 
     #[test]
-    fn dst_full_suite() {
-        let cfg = DstConfig { seeds: 5, ticks: 100, ..DstConfig::default() };
+    fn dst_full_suite_covers_all_hips_zero_violations() {
+        let cfg = DstConfig { seeds: 5, ticks: 120, ..DstConfig::default() };
         let (reports, digest) = run_dst(&cfg);
         assert_eq!(reports.len(), 5);
         assert_ne!(digest, 0);
+        let mut total_hip2 = 0;
+        let mut total_hip3 = 0;
+        let mut total_halts = 0;
+        let mut total_hip4_parity = 0;
         for r in &reports {
             assert_eq!(r.invariant_violations, 0);
+            total_hip2 += r.hip2_grid_shifts;
+            total_hip3 += r.hip3_signals;
+            total_halts += r.hip3_halts;
+            total_hip4_parity += r.hip4_parity_arbs;
         }
+        assert!(total_hip2 > 0, "DST must exercise HIP-2 3s grid shifts");
+        assert!(total_hip3 > 0, "DST must exercise HIP-3 signals");
+        assert!(total_halts > 0, "DST must exercise HIP-3 halts");
+        assert!(total_hip4_parity > 0, "DST must exercise HIP-4 parity breaks");
     }
 }

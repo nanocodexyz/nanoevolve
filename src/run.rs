@@ -59,7 +59,7 @@ fn job(cfg: &Config, plan: Plan) -> Program {
                 p.cost_usd += cost;
                 p.eval.metrics.insert("audit_cost_usd".into(), cost);
                 let _ = fs::create_dir_all(cfg.work_dir.join("audits"));
-                let _ = fs::write(cfg.work_dir.join("audits").join(format!("{}.verdict.json", p.id)), serde_json::to_string_pretty(&v).unwrap_or_default());
+                let _ = fs::write(cfg.work_dir.join("audits").join(format!("{}.verdict.json", p.id)), crate::json::to_json_string_pretty(&v));
                 engine::apply_verdict(&mut p, &v);
             }
         }
@@ -67,7 +67,7 @@ fn job(cfg: &Config, plan: Plan) -> Program {
         Err(e) => p.eval = Eval::failed("setup", e.to_string()),
     }
     p.finished_unix = now();
-    let _ = fs::write(prog_dir.join("program.json"), serde_json::to_string_pretty(&p).unwrap_or_default());
+    let _ = fs::write(prog_dir.join("program.json"), crate::json::to_json_string_pretty(&p));
     p
 }
 

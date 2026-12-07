@@ -1,4 +1,4 @@
-//! hl-mev CLI: backtest, dst, shadow, pack subcommands.
+//! hl-mev CLI: backtest, dst, shadow, hip-shadow, pack subcommands.
 
 use std::env;
 use std::fs;
@@ -7,13 +7,14 @@ use std::process;
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: hl-mev <backtest|dst|shadow|pack> [options]");
+        eprintln!("Usage: hl-mev <backtest|dst|shadow|hip-shadow|pack> [options]");
         process::exit(1);
     }
     match args[1].as_str() {
         "backtest" => cmd_backtest(&args[2..]),
         "dst" => cmd_dst(&args[2..]),
         "shadow" => cmd_shadow(&args[2..]),
+        "hip-shadow" => cmd_hip_shadow(&args[2..]),
         "pack" => cmd_pack(&args[2..]),
         other => { eprintln!("Unknown command: {other}"); process::exit(1); }
     }
@@ -150,3 +151,35 @@ fn cmd_pack(args: &[String]) {
     println!("eval: {} blocks -> {}", be.as_array().map_or(0,|a|a.len()), oe);
     println!("holdout: {} blocks -> {}", bh.as_array().map_or(0,|a|a.len()), oh);
 }
+
+fn cmd_hip_shadow(args: &[String]) {
+    let mut rpc = "https://rpc.hyperliquid.xyz/evm".to_string();
+    let mut blocks = 5usize;
+    let mut params_path = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rpc" => { i += 1; if i < args.len() { rpc = args[i].clone(); } }
+            "--blocks" => { i += 1; if i < args.len() { blocks = args[i].parse().unwrap_or(5); } }
+            "--params" => { i += 1; if i < args.len() { params_path = args[i].clone(); } }
+            _ => {}
+        }
+        i += 1;
+    }
+    let params = if params_path.is_empty() {
+        hl_mev::strategy::StrategyParams::default()
+    } else {
+        serde_json::from_str(&fs::read_to_string(&params_path).expect("read params")).expect("parse params")
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let reports = rt.block_on(hl_mev::live::run_hip_shadow(&rpc, blocks, &params));
+    println!("hip-shadow: {} reports", reports.len());
+    for r in &reports {
+        println!(
+            "  block={} hip3_dexs={} hip3_markets={} hip4_outcomes={} hip2_grids={} opps={} latency={}us",
+            r.block_number, r.hip3_dex_count, r.hip3_market_count,
+            r.hip4_outcome_count, r.hip2_grid_count, r.opportunities_found, r.plan_latency_us
+        );
+    }
+}
+

@@ -1,6 +1,9 @@
 //! Mutation and review agents are commands, not linked code: nanoevolve runs one per session in the
 //! slot's worktree, with the prompt on stdin, and reads its reply from stdout. The default is
 //! nanocode's headless mode; any agent CLI that takes a prompt on stdin works.
+//!
+//! The `AgentBackend` trait lets nanocode (and other agents) run IN-PROCESS with zero subprocess
+//! spawning, while keeping the CLI/process fallback for backwards compatibility.
 
 use crate::{
     Result,
@@ -11,10 +14,91 @@ use std::{
     fs,
     io::Write,
     os::unix::process::CommandExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+
+// ---- AgentBackend trait and associated types ----
+
+/// A request to run one agent session.
+pub struct AgentRequest {
+    /// The prompt text (also written to prompt_file).
+    pub prompt: String,
+    /// Model identifier (e.g. "claude-3-7-sonnet").
+    pub model: String,
+    /// Harness identifier (e.g. "nanocode", "anthropic").
+    pub harness: String,
+    /// Thinking level ("high", "low", "none").
+    pub thinking: String,
+    /// Working directory for the agent.
+    pub dir: PathBuf,
+    /// Session timeout.
+    pub timeout: Duration,
+    /// Environment variables for the session.
+    pub env: Vec<(String, String)>,
+    /// Slot number (for scratch dir).
+    pub slot: usize,
+    /// Program ID.
+    pub id: usize,
+    /// Path where the agent should write its cost in USD.
+    pub cost_file: PathBuf,
+}
+
+/// Token usage for one agent session.
+#[derive(Clone, Debug, Default)]
+pub struct UsageReport {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+}
+
+/// The response from one agent session.
+pub struct AgentResponse {
+    /// The agent's final reply text.
+    pub reply: String,
+    /// Session cost in USD (from cost file or usage report).
+    pub cost_usd: f64,
+    /// Whether the session was killed by its timeout.
+    pub timed_out: bool,
+    /// Wall-clock seconds elapsed.
+    pub secs: f64,
+    /// Optional token usage statistics.
+    pub usage: Option<UsageReport>,
+}
+
+impl From<AgentResponse> for AgentRun {
+    fn from(r: AgentResponse) -> Self {
+        AgentRun { reply: r.reply, cost_usd: r.cost_usd, timed_out: r.timed_out, secs: r.secs }
+    }
+}
+
+/// A backend that can run agent sessions in-process (or fall back to subprocess).
+///
+/// Implement this trait to run nanocode in-process (zero subprocess spawning).
+/// The default subprocess-based path is used when no `AgentBackend` is registered.
+pub trait AgentBackend: Send + Sync + 'static {
+    /// Run one agent session and return its response.
+    fn run_session(&self, req: AgentRequest) -> Result<AgentResponse>;
+
+    /// A short name identifying this backend (e.g. "subprocess", "nanocode-inprocess").
+    fn name(&self) -> &str;
+}
+
+/// A global registry for the in-process backend.
+/// When set, `agent::run` will use this backend instead of spawning a subprocess.
+static BACKEND: std::sync::OnceLock<Box<dyn AgentBackend>> = std::sync::OnceLock::new();
+
+/// Register a global in-process backend. Must be called before any `agent::run`.
+/// Returns `false` if a backend was already registered.
+pub fn register_backend(backend: Box<dyn AgentBackend>) -> bool {
+    BACKEND.set(backend).is_ok()
+}
+
+/// Returns the registered backend, if any.
+pub fn backend() -> Option<&'static dyn AgentBackend> {
+    BACKEND.get().map(|b| b.as_ref())
+}
 
 pub struct AgentRun {
     /// The agent's reply (the end of its stdout).
@@ -61,6 +145,24 @@ pub fn run(cfg: &Config, s: Session<'_>) -> Result<AgentRun> {
     fs::create_dir_all(s.log_dir)?;
     let prompt_file = s.log_dir.join(format!("{}.prompt.md", s.name));
     let cost_file = s.log_dir.join(format!("{}.cost", s.name));
+    // Use in-process backend if registered, otherwise fall through to subprocess.
+    if let Some(bk) = backend() {
+        fs::write(&prompt_file, s.prompt)?;
+        let req = AgentRequest {
+            prompt: s.prompt.to_owned(),
+            model: s.model.model.clone(),
+            harness: s.model.harness.clone(),
+            thinking: s.model.thinking.clone(),
+            dir: s.dir.to_owned(),
+            timeout: s.timeout,
+            env: cfg.env_for(s.slot),
+            slot: s.slot,
+            id: s.id,
+            cost_file,
+        };
+        let resp = bk.run_session(req)?;
+        return Ok(AgentRun { reply: resp.reply, cost_usd: resp.cost_usd, timed_out: resp.timed_out, secs: resp.secs });
+    }
     let out_file = s.log_dir.join(format!("{}.out", s.name));
     fs::write(&prompt_file, s.prompt)?;
     let _ = fs::remove_file(&cost_file);
