@@ -176,9 +176,14 @@ fn real_main(args: Vec<String>) -> Result<(), String> {
     }
 }
 
+/// Consensus-level DST (--seeds/--ticks) followed by the full-pipeline multi-venue DST
+/// (--pipeline-seeds/--pipeline-ticks): real graph, updater, planner, safety guard and reloader
+/// against a simulated market, reorgs and chain-truth oracle. Both must report zero failed seeds.
 fn cmd_dst(a: &Args) -> Result<(), String> {
     let seeds = a.num("seeds")?.unwrap_or(25);
     let ticks = a.num("ticks")?.unwrap_or(2000);
+    let pipeline_seeds = a.num("pipeline-seeds")?.unwrap_or(4);
+    let pipeline_ticks = a.num("pipeline-ticks")?.unwrap_or(60);
     let t0 = Instant::now();
     let report = dst::run_dst_suite(seeds, ticks);
     let ms = t0.elapsed().as_millis();
@@ -195,6 +200,35 @@ fn cmd_dst(a: &Args) -> Result<(), String> {
         "elapsed_ms": ms,
     })).unwrap());
     assert_eq!(report.failed_seeds, 0, "DST invariant violation!");
+
+    // The pipeline keeps multi-MiB planner arrays on the stack: give it a big one.
+    let t1 = Instant::now();
+    let pipeline = std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || dst::run_pipeline_dst_suite(pipeline_seeds, pipeline_ticks, &dst::PipelineConfig::small()))
+        .map_err(|e| format!("pipeline dst thread: {e}"))?
+        .join()
+        .map_err(|_| "pipeline dst panicked".to_string())?;
+    println!("{}", serde_json::to_string_pretty(&json!({
+        "pipeline_seeds": pipeline.seed_count,
+        "pipeline_ticks_per_seed": pipeline.ticks_per_seed,
+        "pipeline_total_ticks": pipeline.total_ticks,
+        "plans": pipeline.plans,
+        "routes": pipeline.routes,
+        "sends": pipeline.sends,
+        "landed": pipeline.landed,
+        "reorgs": pipeline.reorgs,
+        "tick_evictions": pipeline.tick_evictions,
+        "engine_allocs": pipeline.engine_allocs,
+        "failed_seeds": pipeline.failed_seeds,
+        "invariant_checks": pipeline.invariant_checks,
+        "aggregate_hash": format!("0x{:016x}", pipeline.aggregate_hash),
+        "elapsed_ms": t1.elapsed().as_millis(),
+    })).unwrap());
+    if let Some((seed, why)) = &pipeline.first_failure {
+        eprintln!("pipeline DST first failure: seed 0x{seed:016x}: {why}");
+    }
+    assert_eq!(pipeline.failed_seeds, 0, "pipeline DST invariant violation!");
     Ok(())
 }
 
