@@ -269,6 +269,19 @@ pub fn hash_pool(h: &mut Fnv64, p: &PoolEntry) {
             h_u256(h, s.total_supply);
             h.write_u8(s.virtual_offset);
         }
+        PoolData::LitePsm(s) => {
+            h.write_u128(s.tin);
+            h.write_u128(s.tout);
+            h.write_u128(s.gem_balance);
+            h.write_u128(s.dai_balance);
+        }
+        PoolData::RingV2(s) => {
+            h.write_u128(s.v2.reserve0);
+            h.write_u128(s.v2.reserve1);
+            h.write_u64(s.v2.fee_ppm as u64);
+            h.write_u128(s.backing0);
+            h.write_u128(s.backing1);
+        }
     }
 }
 
@@ -1064,6 +1077,14 @@ impl World {
             PoolData::CurveCrypto(s) => f64::from(s.balances[i]),
             PoolData::BalancerV2(s) => f64::from(s.balances[i]),
             PoolData::Erc4626(s) => f64::from(if e.zero_for_one { s.total_assets } else { s.total_supply }),
+            PoolData::LitePsm(s) => {
+                if e.zero_for_one {
+                    (s.dai_balance / (s.to18.max(1) as u128)) as f64
+                } else {
+                    (s.gem_balance.saturating_mul(s.to18.max(1) as u128)) as f64
+                }
+            }
+            PoolData::RingV2(s) => (if e.zero_for_one { s.v2.reserve0 } else { s.v2.reserve1 }) as f64,
         };
         d.max(1_000.0)
     }
@@ -1142,6 +1163,33 @@ impl World {
                 } else {
                     mk_log(addr, vec![topics::WithdrawEv::SIGNATURE_HASH, t_addr(sender), t_addr(sender), t_addr(sender)], &[w_u(assets), w_u(shares)])
                 }
+            }
+            (PoolData::LitePsm(b), PoolData::LitePsm(a)) => {
+                let d_gem = a.gem_balance.abs_diff(b.gem_balance);
+                let d_dai = a.dai_balance.abs_diff(b.dai_balance);
+                if d_gem > 0 {
+                    let (from, to) = if a.gem_balance > b.gem_balance { (sender, a.pocket) } else { (a.pocket, sender) };
+                    logs.push(mk_log(before.token0_addr, vec![topics::erc20_transfer(), t_addr(from), t_addr(to)], &[w_n(d_gem)]));
+                }
+                if d_dai > 0 {
+                    let (from, to) = if a.dai_balance > b.dai_balance { (sender, addr) } else { (addr, sender) };
+                    logs.push(mk_log(before.token1_addr, vec![topics::erc20_transfer(), t_addr(from), t_addr(to)], &[w_n(d_dai)]));
+                }
+                return;
+            }
+            (PoolData::RingV2(b), PoolData::RingV2(a)) => {
+                logs.push(mk_log(addr, vec![topics::v2_sync()], &[w_n(a.v2.reserve0), w_n(a.v2.reserve1)]));
+                let d0 = a.backing0.abs_diff(b.backing0);
+                let d1 = a.backing1.abs_diff(b.backing1);
+                if d0 > 0 {
+                    let (from, to) = if a.backing0 > b.backing0 { (sender, a.fw0) } else { (a.fw0, sender) };
+                    logs.push(mk_log(before.token0_addr, vec![topics::erc20_transfer(), t_addr(from), t_addr(to)], &[w_n(d0)]));
+                }
+                if d1 > 0 {
+                    let (from, to) = if a.backing1 > b.backing1 { (sender, a.fw1) } else { (a.fw1, sender) };
+                    logs.push(mk_log(before.token1_addr, vec![topics::erc20_transfer(), t_addr(from), t_addr(to)], &[w_n(d1)]));
+                }
+                return;
             }
             _ => unreachable!("kind never changes"),
         };
@@ -1648,6 +1696,16 @@ fn visible_eq(a: &PoolEntry, b: &PoolEntry) -> bool {
             (PoolData::BalancerV2(x), PoolData::BalancerV2(y)) => x.balances == y.balances,
             (PoolData::Erc4626(x), PoolData::Erc4626(y)) => {
                 x.total_assets == y.total_assets && x.total_supply == y.total_supply && x.virtual_offset == y.virtual_offset
+            }
+            (PoolData::LitePsm(x), PoolData::LitePsm(y)) => {
+                x.tin == y.tin && x.tout == y.tout && x.gem_balance == y.gem_balance && x.dai_balance == y.dai_balance
+            }
+            (PoolData::RingV2(x), PoolData::RingV2(y)) => {
+                x.v2.reserve0 == y.v2.reserve0
+                    && x.v2.reserve1 == y.v2.reserve1
+                    && x.v2.fee_ppm == y.v2.fee_ppm
+                    && x.backing0 == y.backing0
+                    && x.backing1 == y.backing1
             }
             _ => false,
         }

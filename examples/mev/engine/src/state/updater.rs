@@ -91,6 +91,12 @@ pub mod topics {
     pub fn v4_modify() -> B256 {
         super::v4_ev::ModifyLiquidity::SIGNATURE_HASH
     }
+    pub fn erc20_transfer() -> B256 {
+        super::erc20_ev::Transfer::SIGNATURE_HASH
+    }
+    pub fn psm_file() -> B256 {
+        super::psm_ev::File::SIGNATURE_HASH
+    }
 }
 
 /// Uniswap tick bounds.

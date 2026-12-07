@@ -91,7 +91,7 @@ pub struct MarketBuilder {
 pub type BuilderFn = fn(&mut MarketBuilder, &mut Prng, usize);
 
 /// (venue name, pools per scale unit, builder). New venue: one function + one line here.
-pub const BUILDERS: [(&str, usize, BuilderFn); 8] = [
+pub const BUILDERS: [(&str, usize, BuilderFn); 10] = [
     ("univ2", 30, build_v2),
     ("univ3", 24, build_v3),
     ("univ4", 12, build_v4),
@@ -100,6 +100,8 @@ pub const BUILDERS: [(&str, usize, BuilderFn); 8] = [
     ("balancer_weighted", 5, build_balancer_weighted),
     ("balancer_stable", 2, build_balancer_stable),
     ("erc4626", 3, build_erc4626),
+    ("lite_psm", 1, build_lite_psm),
+    ("ring_v2", 4, build_ring_v2),
 ];
 
 fn noise(rng: &mut Prng, bps: u64) -> f64 {
@@ -610,7 +612,82 @@ fn build_erc4626(mb: &mut MarketBuilder, rng: &mut Prng, i: usize) {
     });
 }
 
-/// Build a market of scale units (1 = about 80 pools). Deterministic in rng.
+fn build_lite_psm(mb: &mut MarketBuilder, rng: &mut Prng, i: usize) {
+    // Cap to 1 PSM per market (matching mainnet USDC-A; MAX_LITE_PSMS = 4).
+    if i >= 1 {
+        return;
+    }
+    let (tu, td) = (mb.tokens[IDX_USDC], mb.tokens[IDX_DAI]);
+    let gem_whole = log_uniform(rng, 200_000.0, 5_000_000.0);
+    let dai_whole = log_uniform(rng, 200_000.0, 5_000_000.0);
+    let tin = if rng.chance(2_000) { rng.next_below(5) * 1_000_000_000_000_000 } else { 0 } as u128;
+    let tout = if rng.chance(2_000) { rng.next_below(5) * 1_000_000_000_000_000 } else { 0 } as u128;
+    let address = mb.pool_address();
+    let pocket = mb.pool_address();
+    let st = LitePsmState {
+        tin,
+        tout,
+        gem_balance: f64_u128(gem_whole * 1e6),
+        dai_balance: f64_u128(dai_whole * 1e18),
+        to18: 1_000_000_000_000,
+        pocket,
+    };
+    mb.add(PoolEntry {
+        id: PoolId(0),
+        kind: VenueKind::LitePsm,
+        address,
+        token0: tu.id,
+        token1: td.id,
+        token0_addr: tu.addr,
+        token1_addr: td.addr,
+        active: true,
+        data: PoolData::LitePsm(st),
+    });
+}
+
+fn build_ring_v2(mb: &mut MarketBuilder, rng: &mut Prng, i: usize) {
+    let pairs = [
+        (IDX_WETH, IDX_WBTC),
+        (IDX_WETH, IDX_USDC),
+        (IDX_WETH, IDX_USDT),
+        (IDX_WBTC, IDX_USDC),
+    ];
+    let (a, b) = pairs[i % pairs.len()];
+    let (t0, t1) = (mb.tokens[a], mb.tokens[b]);
+    let tvl = log_uniform(rng, 10.0, 400.0);
+    let skew = noise(rng, 90);
+    let r0 = f64_u128((tvl * 0.5 / t0.price) * 10f64.powi(t0.decimals as i32));
+    let r1 = f64_u128((tvl * 0.5 * skew / t1.price) * 10f64.powi(t1.decimals as i32));
+    // Exercise both fully-backed and partially/unbacked Ring fwTokens (exact boundary tested!).
+    let (backing0, backing1) = match i % 4 {
+        0 | 1 => (r0.saturating_mul(2), r1.saturating_mul(2)),
+        2 => (r0 / 3, r1 / 3),
+        _ => (r0 / 200, r1.saturating_mul(2)),
+    };
+    let address = mb.pool_address();
+    let fw0 = mb.pool_address();
+    let fw1 = mb.pool_address();
+    let st = RingV2State {
+        v2: UniV2State { reserve0: r0, reserve1: r1, fee_ppm: 3000 },
+        backing0,
+        backing1,
+        fw0,
+        fw1,
+    };
+    mb.add(PoolEntry {
+        id: PoolId(0),
+        kind: VenueKind::RingV2,
+        address,
+        token0: t0.id,
+        token1: t1.id,
+        token0_addr: t0.addr,
+        token1_addr: t1.addr,
+        active: true,
+        data: PoolData::RingV2(st),
+    });
+}
+
+/// Build a market of scale units (1 = about 85 pools across all 9 venues). Deterministic in rng.
 pub fn build_market(rng: &mut Prng, scale: usize) -> MarketBuilder {
     assert!((1..=6).contains(&scale));
     let mut mb = MarketBuilder::new();

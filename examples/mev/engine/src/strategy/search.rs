@@ -389,7 +389,7 @@ fn reprice_at_scale<M: VenueMath>(
             arena.eff[i] = DEAD_EDGE_COST;
             continue;
         }
-        let is_amm = matches!(pool.kind, VenueKind::UniV2 | VenueKind::UniV3 | VenueKind::UniV4);
+        let is_amm = matches!(pool.kind, VenueKind::UniV2 | VenueKind::UniV3 | VenueKind::UniV4 | VenueKind::RingV2);
         let unit = arena.tok_unit[e.from_token.0 as usize];
         if !is_amm || unit.is_zero() {
             arena.eff[i] = if arena.overlay[e.pool_id.0 as usize].is_some() {
