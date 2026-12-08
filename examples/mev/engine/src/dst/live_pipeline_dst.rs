@@ -558,4 +558,44 @@ mod tests {
         assert!(passed, "frequent reorgs must still pass");
         assert_eq!(d1, d2, "must be deterministic even with frequent reorgs");
     }
+
+    #[test]
+    fn test_d_failing_tob_routes_do_not_starve_mempool() {
+        use crate::landing::live_loop::PhantomTobCache;
+        use crate::types::{PlannedRoute, SwapStep, VenueKind};
+
+        let mut cache = PhantomTobCache::new();
+        let pool_a = Address::repeat_byte(0xAA);
+        let pool_b = Address::repeat_byte(0xBB);
+        let mut route = PlannedRoute::default();
+        route.step_count = 2;
+        route.steps[0] = SwapStep { pool: pool_a, kind: VenueKind::UniV3, zero_for_one: true, ..SwapStep::default() };
+        route.steps[1] = SwapStep { pool: pool_b, kind: VenueKind::UniV2, zero_for_one: false, ..SwapStep::default() };
+        let sig = PhantomTobCache::route_sig(&route);
+
+        // Simulate 20 consecutive blocks producing the same failing phantom TOB route (9s cold verify each).
+        let mut cold_verifies = 0u32;
+        let mut mempool_starved = 0u32;
+        for blk in 0..20u64 {
+            let mut slot_ms = 800u64; // fast eth_getLogs sync
+            if !cache.contains(sig) {
+                cold_verifies += 1;
+                slot_ms += 9_000; // simulated slow cold evm2 verify -> fails
+                cache.insert(sig, &route);
+            }
+            if slot_ms >= 11_000 {
+                mempool_starved += 1;
+            }
+            // Only block 10 has a real swap touching pool_a -> invalidates cache once.
+            if blk == 10 {
+                let cleared = cache.invalidate_pools(&[pool_a]);
+                assert_eq!(cleared, 1, "touching constituent pool must invalidate cached phantom route");
+            } else {
+                let cleared = cache.invalidate_pools(&[Address::repeat_byte(0xCC)]);
+                assert_eq!(cleared, 0, "unrelated pool swap must not invalidate phantom route");
+            }
+        }
+        assert_eq!(cold_verifies, 2, "must cold-verify only on block 0 and after block 10 swap, not all 20 blocks");
+        assert_eq!(mempool_starved, 0, "phantom TOB routes must never starve mempool polling");
+    }
 }

@@ -213,6 +213,119 @@ pub struct ReceiptInfo {
 }
 
 // ---------------------------------------------------------------------------
+// PhantomTobCache: zero-alloc skip cache for failing TOB routes until touched
+// ---------------------------------------------------------------------------
+
+pub const PHANTOM_TOB_CAP: usize = 16;
+pub const PHANTOM_TOB_POOLS: usize = 16;
+
+#[derive(Clone, Copy, Debug)]
+struct PhantomTobEntry {
+    active: bool,
+    sig: u64,
+    pools: [alloy_primitives::Address; PHANTOM_TOB_POOLS],
+    pool_count: u8,
+}
+
+impl Default for PhantomTobEntry {
+    fn default() -> Self {
+        Self {
+            active: false,
+            sig: 0,
+            pools: [alloy_primitives::Address::ZERO; PHANTOM_TOB_POOLS],
+            pool_count: 0,
+        }
+    }
+}
+
+/// Fixed-capacity ring cache of TOB routes that reverted on evm2.
+/// Entries stay suppressed (0ms verify cost) until at least one constituent pool
+/// receives a fresh on-chain swap log, preventing stale phantom routes from
+/// burning 30s+ of cold RPC calls and starving live mempool backrunning.
+#[derive(Clone, Copy, Debug)]
+pub struct PhantomTobCache {
+    entries: [PhantomTobEntry; PHANTOM_TOB_CAP],
+    next_slot: usize,
+}
+
+impl Default for PhantomTobCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PhantomTobCache {
+    pub fn new() -> Self {
+        Self { entries: [PhantomTobEntry::default(); PHANTOM_TOB_CAP], next_slot: 0 }
+    }
+
+    /// Deterministic FNV-1a signature over a route's step pools, venues, and directions.
+    pub fn route_sig(route: &crate::types::PlannedRoute) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let n = route.step_count.min(crate::limits::MAX_STEPS_PER_TX);
+        for i in 0..n {
+            let s = &route.steps[i];
+            for &b in s.pool.as_slice() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h ^= (s.kind as u64) | (u64::from(s.zero_for_one) << 8);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^ (n as u64)
+    }
+
+    pub fn contains(&self, sig: u64) -> bool {
+        for i in 0..PHANTOM_TOB_CAP {
+            if self.entries[i].active && self.entries[i].sig == sig {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn insert(&mut self, sig: u64, route: &crate::types::PlannedRoute) {
+        if self.contains(sig) {
+            return;
+        }
+        let mut entry = PhantomTobEntry { active: true, sig, ..PhantomTobEntry::default() };
+        let n = route.step_count.min(PHANTOM_TOB_POOLS);
+        for i in 0..n {
+            entry.pools[i] = route.steps[i].pool;
+        }
+        entry.pool_count = n as u8;
+        self.entries[self.next_slot] = entry;
+        self.next_slot = (self.next_slot + 1) % PHANTOM_TOB_CAP;
+    }
+
+    /// Invalidates every cached phantom route that touches any pool in `touched`.
+    pub fn invalidate_pools(&mut self, touched: &[alloy_primitives::Address]) -> usize {
+        if touched.is_empty() {
+            return 0;
+        }
+        let mut cleared = 0usize;
+        for i in 0..PHANTOM_TOB_CAP {
+            if !self.entries[i].active {
+                continue;
+            }
+            let pc = self.entries[i].pool_count as usize;
+            let mut hit = false;
+            for j in 0..pc {
+                if touched.contains(&self.entries[i].pools[j]) {
+                    hit = true;
+                    break;
+                }
+            }
+            if hit {
+                self.entries[i].active = false;
+                cleared += 1;
+            }
+        }
+        cleared
+    }
+}
+
+// ---------------------------------------------------------------------------
 // LiveSlotDriver: the per-slot state machine shared by cmd_live and DST
 // ---------------------------------------------------------------------------
 

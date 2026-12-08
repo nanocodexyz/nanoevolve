@@ -850,6 +850,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     let mut seen_ring = SeenTxRing::new();
     let pending_filter = PendingFilter::new(signer.address());
     let mut victim_graph = graph.clone();
+    let mut phantom_tob = mevbot::landing::live_loop::PhantomTobCache::new();
     let max_sim_per_slot: usize = a.get("max-pending-sim").and_then(|s| s.parse().ok()).unwrap_or(16).min(64);
 
     eprintln!("mevbot live: searcher {}, mode {:?}, start head {last}, pools={}, mempool={mempool_enabled}, poll_ms={poll_ms}, max_pending_sim={max_sim_per_slot}", signer.address(), send_mode, graph.pool_count);
@@ -926,17 +927,39 @@ fn cmd_live(a: &Args) -> Result<(), String> {
             ..PlanContext::default()
         };
         upd.fill_context(&mut ctx);
+        // Invalidate cached failing phantom TOB routes only when a constituent pool actually traded.
+        if upd.count > 0 {
+            let mut touched_addrs = [Address::ZERO; mevbot::limits::MAX_TOUCHED_POOLS];
+            let mut ta_len = 0usize;
+            for &pid in upd.touched_pools() {
+                if let Some(p) = graph.pools.get(pid.0 as usize).and_then(|o| o.as_ref()) {
+                    if ta_len < mevbot::limits::MAX_TOUCHED_POOLS {
+                        touched_addrs[ta_len] = p.address;
+                        ta_len += 1;
+                    }
+                }
+            }
+            phantom_tob.invalidate_pools(&touched_addrs[..ta_len]);
+        }
+
         // Use HybridMath for hot-path planning (f64 tick walk for V3/V4)
         let po = strategy::plan(&graph, &ctx, &params, &hybrid, &mut arena);
         let tob_routes = po.route_count;
         let mut tob_sent = 0usize;
+        let t_tob = Instant::now();
+        // Verify at most route 0 on TOB and skip cached unchanged phantom routes so mempool polling is never starved.
         if po.route_count > 0 {
-            let exec_spec = match executor_addr {
-                Some(addr) => Executor::Deployed(addr),
-                None => Executor::Initcode(initcode.clone()),
-            };
-            let verifier = BundleVerifier::new_with_caller(&backend, head_env.spec_id, next_env, &fc, exec_spec, U256::ZERO, addrs::WETH, next_gp, signer.address())?;
-            if let Some((idx, vr, _)) = verify_plan_on_evm2(&verifier, &po, next_gp) {
+            let top_sig = mevbot::landing::live_loop::PhantomTobCache::route_sig(&po.routes[0]);
+            if !phantom_tob.contains(top_sig) {
+                let mut single_po = mevbot::types::PlanOutput::default();
+                single_po.routes[0] = po.routes[0];
+                single_po.route_count = 1;
+                let exec_spec = match executor_addr {
+                    Some(addr) => Executor::Deployed(addr),
+                    None => Executor::Initcode(initcode.clone()),
+                };
+                let verifier = BundleVerifier::new_with_caller(&backend, head_env.spec_id, next_env, &fc, exec_spec, U256::ZERO, addrs::WETH, next_gp, signer.address())?;
+                if let Some((idx, vr, _)) = verify_plan_on_evm2(&verifier, &single_po, next_gp) {
                 let mut route = po.routes[idx];
                 let gross_profit_u128 = u128::try_from(route.expected_gross_profit).unwrap_or(0);
                 let gas_cost = next_gp.saturating_mul(vr.gas_used as u128);
@@ -988,9 +1011,15 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                             eprintln!("live blk {head} denied by safety guard: {}", denial.code());
                         }
                     }
+                } else {
+                    phantom_tob.insert(top_sig, &po.routes[0]);
+                }
+                } else {
+                    phantom_tob.insert(top_sig, &po.routes[0]);
                 }
             }
         }
+        let tob_ms = t_tob.elapsed().as_millis();
 
         // --- Mempool backrunning: scan pending txs within the 12-second slot ---
         let mut pending_scanned = 0usize;
@@ -1166,7 +1195,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         }
 
         // Per-block telemetry
-        eprintln!("live blk {head}: sync={sync_ms}ms, tob_routes={tob_routes}, pending_scanned={pending_scanned}, victim_hits={victim_hits}, bundles_sent={}", tob_sent + bundles_sent);
+        eprintln!("live blk {head}: sync={sync_ms}ms, tob_ms={tob_ms}ms, tob_routes={tob_routes}, pending_scanned={pending_scanned}, victim_hits={victim_hits}, bundles_sent={}", tob_sent + bundles_sent);
     }
     // Final reconciliation
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
