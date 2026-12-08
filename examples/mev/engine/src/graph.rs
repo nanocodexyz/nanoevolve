@@ -21,6 +21,7 @@ pub struct Edge {
 
 /// Fixed-capacity pool graph. Allocate on the heap ONCE at startup (`Box::new(PoolGraph::new())`)
 /// and mutate in-place on the hot path with zero allocations.
+#[derive(Clone)]
 pub struct PoolGraph {
     pub token_count: usize,
     pub tokens: [TokenEntry; MAX_TOKENS],

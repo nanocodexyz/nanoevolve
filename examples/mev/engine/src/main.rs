@@ -763,18 +763,23 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     let params_path = a.get("params").map(PathBuf::from).unwrap_or_else(|| data_dir.join("params.json"));
     let mut reloader = ParamsReloader::new(&params_path, initial_params);
 
-    // Mempool backrunning state
+    // Mempool backrunning state (pre-allocated scratch graph; 0 heap allocs on hot path)
     let mut seen_ring = SeenTxRing::new();
     let pending_filter = PendingFilter::new(signer.address());
-    let mut pool_snap = PoolSnapshot::new();
+    let mut victim_graph = graph.clone();
+    let mut replayer = Replayer::new(&rpc, last + 1);
+    let max_sim_per_slot: usize = a.get("max-pending-sim").and_then(|s| s.parse().ok()).unwrap_or(16).min(64);
 
-    eprintln!("mevbot live: searcher {}, mode {:?}, start head {last}, pools={}, mempool={mempool_enabled}, poll_ms={poll_ms}", signer.address(), send_mode, graph.pool_count);
+    eprintln!("mevbot live: searcher {}, mode {:?}, start head {last}, pools={}, mempool={mempool_enabled}, poll_ms={poll_ms}, max_pending_sim={max_sim_per_slot}", signer.address(), send_mode, graph.pool_count);
 
     while count < max_blocks {
         let head = rpc.head()?;
         if head <= last {
             std::thread::sleep(Duration::from_millis(250));
             continue;
+        }
+        if head > last + 1 {
+            replayer = Replayer::new(&rpc, head);
         }
         last = head;
         count += 1;
@@ -813,17 +818,19 @@ fn cmd_live(a: &Args) -> Result<(), String> {
             eprintln!("live reconcile blk {head}: confirmed={confirmed} missed={missed} pending={}", tracker.count());
         }
 
-        let mut replayer = Replayer::new(&rpc, head);
         let data = replayer.fetch_block(head)?;
         let backend = replayer.backend_for(&data);
         let mut upd = UpdateResult::default();
-        let (_, final_cache) = replayer.step_data(&data, |_, logs, _| {
+        let (rep, final_cache) = replayer.step_data(&data, |_, logs, _| {
             updater.apply_logs_into(&mut graph, logs, &mut upd);
             if upd.count > 0 {
                 strategy::refresh_pool_edges(&mut graph, &math, upd.touched_pools());
             }
             Next::Continue
         })?;
+        if !rep.matches_header {
+            replayer = Replayer::new(&rpc, head + 1);
+        }
         let Some(fc) = final_cache else { continue };
         let next_env = data.next_env(addrs::TITAN_BUILDER);
         let next_bf: u128 = next_env.basefee.to();
@@ -846,7 +853,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                 Some(addr) => Executor::Deployed(addr),
                 None => Executor::Initcode(initcode.clone()),
             };
-            let verifier = BundleVerifier::new(&backend, data.env.spec_id, next_env, &fc, exec_spec, U256::ZERO, addrs::WETH, next_gp)?;
+            let verifier = BundleVerifier::new_with_caller(&backend, data.env.spec_id, next_env, &fc, exec_spec, U256::ZERO, addrs::WETH, next_gp, signer.address())?;
             if let Some((idx, vr, _)) = verify_plan_on_evm2(&verifier, &po, next_gp) {
                 let mut route = po.routes[idx];
                 let gross_profit_u128 = u128::try_from(route.expected_gross_profit).unwrap_or(0);
@@ -938,8 +945,12 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                 pending_filter.filter(&pending_txs, next_bf, &mut seen_ring, &mut filtered);
                 pending_scanned += filtered.count;
 
-                // Process each filtered pending tx
-                for fi in 0..filtered.count {
+                // Process filtered pending txs within the slot budget (never overrun 12s slot)
+                let sim_cap = filtered.count.min(max_sim_per_slot);
+                for fi in 0..sim_cap {
+                    if slot_start.elapsed() >= slot_deadline {
+                        break;
+                    }
                     let victim_idx = filtered.indices[fi];
                     let victim_hash = filtered.hashes[fi];
                     let victim_tx_rpc = &pending_txs[victim_idx];
@@ -959,24 +970,16 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                         continue; // victim reverted or emitted 0 logs
                     };
 
-                    // Apply victim's logs to graph, check if any tracked pool was touched
+                    // Apply victim's logs onto isolated scratch graph so base graph is never dirtied
+                    victim_graph.clone_from(&graph);
                     let mut victim_upd = UpdateResult::default();
-                    // Save touched pools before applying victim logs
-                    pool_snap.save_touched(&graph, upd.touched_pools());
-                    updater.apply_logs_into(&mut graph, &victim_logs, &mut victim_upd);
+                    updater.apply_logs_into(&mut victim_graph, &victim_logs, &mut victim_upd);
                     if victim_upd.count == 0 {
-                        // Restore and continue: victim didn't touch any tracked pool
-                        pool_snap.restore(&mut graph);
-                        strategy::refresh_pool_edges(&mut graph, &math, upd.touched_pools());
                         continue;
                     }
 
-                    // Save the pools the victim touched so we can restore them
-                    let mut victim_snap = PoolSnapshot::new();
-                    victim_snap.save_touched(&graph, victim_upd.touched_pools());
-
-                    // Refresh edges for victim-touched pools and re-plan
-                    strategy::refresh_pool_edges(&mut graph, &math, victim_upd.touched_pools());
+                    // Refresh edges for victim-touched pools and plan on isolated victim_graph
+                    strategy::refresh_pool_edges(&mut victim_graph, &math, victim_upd.touched_pools());
                     let mut victim_ctx = PlanContext {
                         block_number: head + 1,
                         base_fee_wei: next_bf,
@@ -985,14 +988,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                         ..PlanContext::default()
                     };
                     victim_upd.fill_context(&mut victim_ctx);
-                    let victim_po = strategy::plan(&graph, &victim_ctx, &params, &hybrid, &mut arena);
-
-                    // Restore graph: undo victim's pool changes
-                    pool_snap.restore(&mut graph);
-                    victim_snap.restore(&mut graph);
-                    strategy::refresh_pool_edges(&mut graph, &math, victim_upd.touched_pools());
-                    // Also refresh original touched pools
-                    strategy::refresh_pool_edges(&mut graph, &math, upd.touched_pools());
+                    let victim_po = strategy::plan(&victim_graph, &victim_ctx, &params, &hybrid, &mut arena);
 
                     if victim_po.route_count == 0 {
                         continue;
@@ -1000,14 +996,14 @@ fn cmd_live(a: &Args) -> Result<(), String> {
 
                     victim_hits += 1;
 
-                    // Verify on evm2 atop post-victim cache
+                    // Verify on evm2 atop post-victim cache with live searcher as caller (matches FlashArb.owner)
                     let exec_spec = match executor_addr {
                         Some(addr) => Executor::Deployed(addr),
                         None => Executor::Initcode(initcode.clone()),
                     };
-                    let victim_verifier = match BundleVerifier::new(
+                    let victim_verifier = match BundleVerifier::new_with_caller(
                         &backend, data.env.spec_id, next_env, &post_victim_cache,
-                        exec_spec, U256::ZERO, addrs::WETH, next_bf.saturating_add(1),
+                        exec_spec, U256::ZERO, addrs::WETH, next_bf.saturating_add(1), signer.address(),
                     ) {
                         Ok(v) => v,
                         Err(_) => continue,

@@ -103,25 +103,25 @@ fn make_evm(spec: SpecId, block: BlockEnv, db: Overlay) -> Evm<'static, BaseEvmT
     Evm::new(spec, block, ethereum_tx_registry(spec), db, Precompiles::base(spec))
 }
 
-fn legacy_tx(nonce: u64, to: TxKind, input: Bytes, gas: u64, gas_price: u128) -> Recovered<evm2::ethereum::TxEnvelope> {
+fn legacy_tx(caller: Address, nonce: u64, to: TxKind, input: Bytes, gas: u64, gas_price: u128) -> Recovered<evm2::ethereum::TxEnvelope> {
     let tx = TxLegacy { chain_id: Some(1), nonce, gas_price, gas_limit: gas, to, value: U256::ZERO, input };
-    Recovered::new_unchecked(evm2::ethereum::TxEnvelope::Legacy(tx), SEARCHER)
+    Recovered::new_unchecked(evm2::ethereum::TxEnvelope::Legacy(tx), caller)
 }
 
 fn balance(evm: &mut Evm<'_, BaseEvmTypes>, who: Address) -> U256 {
     evm.read_account_info(&who).ok().flatten().map(|a| a.balance).unwrap_or_default()
 }
 
-fn nonce_of(evm: &mut Evm<'_, BaseEvmTypes>) -> u64 {
-    evm.read_account_info(&SEARCHER).ok().flatten().map(|a| a.nonce).unwrap_or(0)
+fn nonce_of(evm: &mut Evm<'_, BaseEvmTypes>, who: Address) -> u64 {
+    evm.read_account_info(&who).ok().flatten().map(|a| a.nonce).unwrap_or(0)
 }
 
-/// The searcher's ETH + WETH.
-fn wealth(evm: &mut Evm<'_, BaseEvmTypes>, weth: Address, gas_price: u128) -> Result<U256, Fault> {
-    let eth = balance(evm, SEARCHER);
-    let nonce = nonce_of(evm);
-    let call = balanceOfCall { who: SEARCHER }.abi_encode();
-    let tx = legacy_tx(nonce, TxKind::Call(weth), call.into(), WETH_BALANCE_GAS, gas_price);
+/// The caller's ETH + WETH.
+fn wealth(evm: &mut Evm<'_, BaseEvmTypes>, caller: Address, weth: Address, gas_price: u128) -> Result<U256, Fault> {
+    let eth = balance(evm, caller);
+    let nonce = nonce_of(evm, caller);
+    let call = balanceOfCall { who: caller }.abi_encode();
+    let tx = legacy_tx(caller, nonce, TxKind::Call(weth), call.into(), WETH_BALANCE_GAS, gas_price);
     let r = evm.call_tx(&tx).map_err(|_| Fault::WethBalance)?;
     if !r.status || r.output.len() < 32 {
         return Err(Fault::WethBalance);
@@ -135,14 +135,14 @@ pub struct BundleVerifier {
     spec: SpecId,
     block: BlockEnv,
     base: Cache,
+    caller: Address,
     executor: Address,
     weth: Address,
     gas_price: u128,
 }
 
 impl BundleVerifier {
-    /// Builds the base overlay from accepted state ("trigger" cache after a replayed transaction),
-    /// funds the searcher and deploys the executor ONCE. gas_price = basefee + tip.
+    /// Builds the base overlay using the default [SEARCHER] caller.
     pub fn new(
         backend: &SharedBackend,
         spec: SpecId,
@@ -153,11 +153,27 @@ impl BundleVerifier {
         weth: Address,
         gas_price: u128,
     ) -> Result<Self, String> {
+        Self::new_with_caller(backend, spec, block, state, executor, executor_balance, weth, gas_price, SEARCHER)
+    }
+
+    /// Builds the base overlay from accepted state ("trigger" cache after a replayed transaction),
+    /// funds caller (e.g. live searcher EOA for Executor::Deployed) and deploys the executor ONCE.
+    pub fn new_with_caller(
+        backend: &SharedBackend,
+        spec: SpecId,
+        block: BlockEnv,
+        state: &Cache,
+        executor: Executor,
+        executor_balance: U256,
+        weth: Address,
+        gas_price: u128,
+        caller: Address,
+    ) -> Result<Self, String> {
         assert!(gas_price > 0, "gas_price must be positive");
         let mut base = state.clone();
-        let mut searcher = base.accounts.get(&SEARCHER).cloned().flatten().unwrap_or_default();
+        let mut searcher = base.accounts.get(&caller).cloned().flatten().unwrap_or_default();
         searcher.balance = U256::from(SEARCHER_BALANCE);
-        base.accounts.insert(SEARCHER, Some(searcher));
+        base.accounts.insert(caller, Some(searcher));
         let basefee: u128 = block.basefee.to();
         let exec_addr = match executor {
             Executor::Deployed(a) => a,
@@ -168,8 +184,8 @@ impl BundleVerifier {
             }
             Executor::Initcode(init) => {
                 let mut evm = make_evm(spec, block, overlay(backend, base.clone()));
-                let nonce = nonce_of(&mut evm);
-                let tx = legacy_tx(nonce, TxKind::Create, init, DEPLOY_GAS, basefee);
+                let nonce = nonce_of(&mut evm, caller);
+                let tx = legacy_tx(caller, nonce, TxKind::Create, init, DEPLOY_GAS, basefee);
                 let r = evm.transact(&tx).map_err(|e| format!("deploy executor: {e}"))?.commit();
                 let Some(addr) = r.created_address.filter(|_| r.status) else {
                     return Err(format!("deploy executor failed: {:?}", r.stop));
@@ -185,11 +201,11 @@ impl BundleVerifier {
                 addr
             }
         };
-        // Refund the deploy's gas cost so every verification starts from the same funded searcher.
-        let mut s = base.accounts.get(&SEARCHER).cloned().flatten().unwrap_or_default();
+        // Refund the deploy's gas cost so every verification starts from the same funded caller.
+        let mut s = base.accounts.get(&caller).cloned().flatten().unwrap_or_default();
         s.balance = U256::from(SEARCHER_BALANCE);
-        base.accounts.insert(SEARCHER, Some(s));
-        Ok(Self { backend: backend.clone(), spec, block, base, executor: exec_addr, weth, gas_price })
+        base.accounts.insert(caller, Some(s));
+        Ok(Self { backend: backend.clone(), spec, block, base, caller, executor: exec_addr, weth, gas_price })
     }
 
     pub fn executor(&self) -> Address {
@@ -203,7 +219,7 @@ impl BundleVerifier {
             return VerifyResult::faulted(Fault::TooManyTxs, started);
         }
         let mut evm = make_evm(self.spec, self.block, overlay(&self.backend, self.base.clone()));
-        let before = match wealth(&mut evm, self.weth, self.gas_price) {
+        let before = match wealth(&mut evm, self.caller, self.weth, self.gas_price) {
             Ok(w) => w,
             Err(f) => return VerifyResult::faulted(f, started),
         };
@@ -220,18 +236,18 @@ impl BundleVerifier {
             fault: None,
         };
         for (i, c) in txs.iter().enumerate() {
-            let nonce = nonce_of(&mut evm);
+            let nonce = nonce_of(&mut evm, self.caller);
             let mut gas = c.gas_limit.min(MAX_TX_GAS);
             if gas == 0 {
                 // Dry run on the same state (call_tx commits nothing), capped at MAX_TX_GAS.
-                let probe = legacy_tx(nonce, TxKind::Call(self.executor), c.calldata.clone(), MAX_TX_GAS, self.gas_price);
+                let probe = legacy_tx(self.caller, nonce, TxKind::Call(self.executor), c.calldata.clone(), MAX_TX_GAS, self.gas_price);
                 match evm.call_tx(&probe) {
                     Ok(r) if r.status => gas = (r.total_gas_spent * 13 / 10).min(MAX_TX_GAS),
                     Ok(_) => return VerifyResult::faulted(Fault::EstimateReverted, started),
                     Err(_) => return VerifyResult::faulted(Fault::Evm("estimate"), started),
                 }
             }
-            let tx = legacy_tx(nonce, TxKind::Call(self.executor), c.calldata.clone(), gas, self.gas_price);
+            let tx = legacy_tx(self.caller, nonce, TxKind::Call(self.executor), c.calldata.clone(), gas, self.gas_price);
             let r = match evm.transact(&tx) {
                 Ok(e) => e.commit(),
                 Err(_) => return VerifyResult::faulted(Fault::Evm("transact"), started),
@@ -244,7 +260,7 @@ impl BundleVerifier {
                 res.status = false;
             }
         }
-        let after = match wealth(&mut evm, self.weth, self.gas_price) {
+        let after = match wealth(&mut evm, self.caller, self.weth, self.gas_price) {
             Ok(w) => w,
             Err(f) => return VerifyResult::faulted(f, started),
         };
