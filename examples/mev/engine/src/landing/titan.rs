@@ -39,6 +39,11 @@ pub const BUILDERNET_URL: &str = "https://direct-us.buildernet.org";
 pub const QUASAR_URL: &str = "https://rpc.quasar.win";
 pub const BEAVERBUILD_URL: &str = "https://rpc.beaverbuild.org";
 pub const FLASHBOTS_URL: &str = "https://relay.flashbots.net";
+pub const EUREKA_URL: &str = "https://rpc.eurekabuilder.xyz";
+pub const BTCS_URL: &str = "https://rpc.btcs.com";
+pub const BOMBORA_URL: &str = "https://rpc.bombora.build";
+pub const BOBTHEBUILDER_URL: &str = "https://rpc.bobthebuilder.xyz";
+pub const BOBABUILDER_URL: &str = "https://boba-builder.com/searcher/bundle";
 
 #[derive(Debug, thiserror::Error)]
 pub enum LandingError {
@@ -68,7 +73,7 @@ pub enum LandingError {
 
 // --- builders --------------------------------------------------------------------------------
 
-/// Discriminants index small fixed tables; keep them dense (0..6).
+/// Discriminants index small fixed tables; keep them dense (0..BuilderKind::COUNT).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BuilderKind {
@@ -78,9 +83,16 @@ pub enum BuilderKind {
     Beaverbuild = 3,
     Flashbots = 4,
     Custom = 5,
+    Eureka = 6,
+    Btcs = 7,
+    Bombora = 8,
+    BobTheBuilder = 9,
+    BobaBuilder = 10,
 }
 
 impl BuilderKind {
+    pub const COUNT: usize = 11;
+
     pub fn default_url(self) -> Option<&'static str> {
         match self {
             Self::Titan => Some(TITAN_URL),
@@ -88,7 +100,28 @@ impl BuilderKind {
             Self::Quasar => Some(QUASAR_URL),
             Self::Beaverbuild => Some(BEAVERBUILD_URL),
             Self::Flashbots => Some(FLASHBOTS_URL),
+            Self::Eureka => Some(EUREKA_URL),
+            Self::Btcs => Some(BTCS_URL),
+            Self::Bombora => Some(BOMBORA_URL),
+            Self::BobTheBuilder => Some(BOBTHEBUILDER_URL),
+            Self::BobaBuilder => Some(BOBABUILDER_URL),
             Self::Custom => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Titan => "titan",
+            Self::BuilderNet => "buildernet",
+            Self::Quasar => "quasar",
+            Self::Beaverbuild => "beaverbuild",
+            Self::Flashbots => "flashbots",
+            Self::Eureka => "eureka",
+            Self::Btcs => "btcs",
+            Self::Bombora => "bombora",
+            Self::BobTheBuilder => "bobthebuilder",
+            Self::BobaBuilder => "bobabuilder",
+            Self::Custom => "custom",
         }
     }
 }
@@ -124,13 +157,66 @@ impl BuilderSet {
         s
     }
 
-    /// Titan primary plus optional fanout to BuilderNet, Quasar, Beaverbuild and Flashbots.
+    /// Broadcast to all verified mainnet Ethereum builders (~95%+ block share) in parallel.
     pub fn fanout_all() -> Self {
         let mut s = Self::titan_only();
-        for k in [BuilderKind::BuilderNet, BuilderKind::Quasar, BuilderKind::Beaverbuild, BuilderKind::Flashbots] {
-            s.push(k, k.default_url().expect("known builder has url")).expect("5 <= MAX_BUILDERS");
+        for k in [
+            BuilderKind::Quasar,
+            BuilderKind::Eureka,
+            BuilderKind::BuilderNet,
+            BuilderKind::Btcs,
+            BuilderKind::Bombora,
+            BuilderKind::BobTheBuilder,
+            BuilderKind::BobaBuilder,
+            BuilderKind::Beaverbuild,
+            BuilderKind::Flashbots,
+        ] {
+            s.push(k, k.default_url().expect("known builder has url")).expect("10 <= MAX_BUILDERS");
         }
         s
+    }
+
+    /// Parse --builders CLI spec: "all", "titan", or comma-separated builder names / https URLs.
+    pub fn from_cli(spec: &str) -> Result<Self, LandingError> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err(LandingError::NoBuilders);
+        }
+        if trimmed.eq_ignore_ascii_case("all") {
+            return Ok(Self::fanout_all());
+        }
+        if trimmed.eq_ignore_ascii_case("titan") {
+            return Ok(Self::titan_only());
+        }
+        let mut s = Self::empty();
+        for raw in trimmed.split(',') {
+            let item = raw.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if item.starts_with("https://") || item.starts_with("http://") {
+                s.push(BuilderKind::Custom, item)?;
+            } else {
+                let kind = match item.to_ascii_lowercase().as_str() {
+                    "titan" => BuilderKind::Titan,
+                    "quasar" => BuilderKind::Quasar,
+                    "eureka" => BuilderKind::Eureka,
+                    "buildernet" => BuilderKind::BuilderNet,
+                    "btcs" => BuilderKind::Btcs,
+                    "bombora" => BuilderKind::Bombora,
+                    "bobthebuilder" | "bob" => BuilderKind::BobTheBuilder,
+                    "bobabuilder" | "boba" => BuilderKind::BobaBuilder,
+                    "beaverbuild" | "beaver" => BuilderKind::Beaverbuild,
+                    "flashbots" => BuilderKind::Flashbots,
+                    _ => return Err(LandingError::InsecureBuilderUrl),
+                };
+                s.push(kind, kind.default_url().expect("known builder has url"))?;
+            }
+        }
+        if s.is_empty() {
+            return Err(LandingError::NoBuilders);
+        }
+        Ok(s)
     }
 
     pub fn push(&mut self, kind: BuilderKind, url: &str) -> Result<(), LandingError> {
@@ -469,6 +555,24 @@ impl SendReport {
     }
     pub fn first_bundle_hash(&self) -> Option<&str> {
         self.results().iter().find_map(|r| r.bundle_hash.as_deref())
+    }
+    /// Compact per-builder status summary for live telemetry logs.
+    pub fn summary(&self) -> String {
+        let mut out = String::new();
+        for (i, r) in self.results().iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            let tag = match r.status {
+                BuilderStatus::Accepted => "ok",
+                BuilderStatus::Rejected => "rej",
+                BuilderStatus::Timeout => "to",
+                BuilderStatus::TransportError => "err",
+                BuilderStatus::Unused => "-",
+            };
+            out.push_str(&format!("{}:{}({}ms)", r.kind.name(), tag, r.latency_ms));
+        }
+        out
     }
 }
 

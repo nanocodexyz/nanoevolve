@@ -65,6 +65,11 @@ pub fn calibrated_share(kind: BuilderKind) -> f64 {
         BuilderKind::Quasar => calibration::SHARE_QUASAR_BPS,
         BuilderKind::BuilderNet => calibration::SHARE_BUILDERNET_BPS,
         BuilderKind::Beaverbuild => calibration::SHARE_BEAVERBUILD_BPS,
+        BuilderKind::Eureka => 700,
+        BuilderKind::Btcs => 350,
+        BuilderKind::Bombora => 250,
+        BuilderKind::BobTheBuilder => 50,
+        BuilderKind::BobaBuilder => 50,
         // Flashbots' relay forwards into BuilderNet: counted there, not twice.
         BuilderKind::Flashbots | BuilderKind::Custom => 0,
     };
@@ -133,7 +138,7 @@ impl AuctionModel {
     pub fn for_builders(kinds: &[BuilderKind]) -> Self {
         assert!(kinds.len() <= crate::limits::MAX_BUILDERS, "too many builders");
         let mut sum = 0.0;
-        let mut seen = [false; 6];
+        let mut seen = [false; BuilderKind::COUNT];
         for k in kinds {
             let idx = *k as usize;
             if !seen[idx] {

@@ -298,8 +298,12 @@ mod tests {
         assert_eq!(s.iter().next().unwrap().kind, BuilderKind::Titan);
         assert_eq!(s.iter().next().unwrap().url, TITAN_URL);
         let all = BuilderSet::fanout_all();
-        assert_eq!(all.len(), 5);
+        assert_eq!(all.len(), 10);
         assert!(all.len() <= crate::limits::MAX_BUILDERS);
+        assert_eq!(BuilderSet::from_cli("all").unwrap().len(), 10);
+        assert_eq!(BuilderSet::from_cli("titan").unwrap().len(), 1);
+        assert_eq!(BuilderSet::from_cli("quasar,titan,eureka,https://custom.example").unwrap().len(), 4);
+        assert!(BuilderSet::from_cli("").is_err());
         let mut full = BuilderSet::empty();
         for i in 0..crate::limits::MAX_BUILDERS {
             full.push(BuilderKind::Custom, &format!("https://b{i}.example")).unwrap();
@@ -309,7 +313,7 @@ mod tests {
         assert_eq!(MAX_BUILDERS_CHECK, crate::limits::MAX_BUILDERS);
         assert_eq!(REQUEST_TIMEOUT_MS, 1_500);
     }
-    const MAX_BUILDERS_CHECK: usize = 8;
+    const MAX_BUILDERS_CHECK: usize = 16;
 
     #[test]
     fn eip1559_signing_roundtrip_and_validation() {
