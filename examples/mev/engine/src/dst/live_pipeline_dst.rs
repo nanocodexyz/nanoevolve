@@ -573,29 +573,23 @@ mod tests {
         route.steps[1] = SwapStep { pool: pool_b, kind: VenueKind::UniV2, zero_for_one: false, ..SwapStep::default() };
         let sig = PhantomTobCache::route_sig(&route);
 
-        // Simulate 20 consecutive blocks producing the same failing phantom TOB route (9s cold verify each).
+        // Simulate 60 consecutive blocks where pool_a (e.g. WETH/USDC) trades on EVERY block,
+        // and the same stale phantom TOB route keeps appearing. TTL=50 must prevent re-verifying every block!
         let mut cold_verifies = 0u32;
         let mut mempool_starved = 0u32;
-        for blk in 0..20u64 {
+        for blk in 0..60u64 {
+            cache.invalidate_pools_after_ttl(&[pool_a], blk);
             let mut slot_ms = 800u64; // fast eth_getLogs sync
-            if !cache.contains(sig) {
+            if !cache.is_suppressed(sig, blk) {
                 cold_verifies += 1;
                 slot_ms += 9_000; // simulated slow cold evm2 verify -> fails
-                cache.insert(sig, &route);
+                cache.insert_with_ttl(sig, &route, blk, 50);
             }
             if slot_ms >= 11_000 {
                 mempool_starved += 1;
             }
-            // Only block 10 has a real swap touching pool_a -> invalidates cache once.
-            if blk == 10 {
-                let cleared = cache.invalidate_pools(&[pool_a]);
-                assert_eq!(cleared, 1, "touching constituent pool must invalidate cached phantom route");
-            } else {
-                let cleared = cache.invalidate_pools(&[Address::repeat_byte(0xCC)]);
-                assert_eq!(cleared, 0, "unrelated pool swap must not invalidate phantom route");
-            }
         }
-        assert_eq!(cold_verifies, 2, "must cold-verify only on block 0 and after block 10 swap, not all 20 blocks");
+        assert_eq!(cold_verifies, 2, "TTL=50 must cold-verify only on block 0 and block 50 despite hot-pool swaps every block");
         assert_eq!(mempool_starved, 0, "phantom TOB routes must never starve mempool polling");
     }
 }

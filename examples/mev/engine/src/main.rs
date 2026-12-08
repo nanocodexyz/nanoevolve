@@ -939,7 +939,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                     }
                 }
             }
-            phantom_tob.invalidate_pools(&touched_addrs[..ta_len]);
+            phantom_tob.invalidate_pools_after_ttl(&touched_addrs[..ta_len], head);
         }
 
         // Use HybridMath for hot-path planning (f64 tick walk for V3/V4)
@@ -947,10 +947,11 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         let tob_routes = po.route_count;
         let mut tob_sent = 0usize;
         let t_tob = Instant::now();
-        // Verify at most route 0 on TOB and skip cached unchanged phantom routes so mempool polling is never starved.
-        if po.route_count > 0 {
+        // Verify at most route 0 on TOB (capped at <=8 steps so cold RPC verify never burns 39s)
+        // and suppress failing phantom routes for 50 blocks regardless of hot-pool swaps.
+        if po.route_count > 0 && po.routes[0].step_count <= 8 {
             let top_sig = mevbot::landing::live_loop::PhantomTobCache::route_sig(&po.routes[0]);
-            if !phantom_tob.contains(top_sig) {
+            if !phantom_tob.is_suppressed(top_sig, head) {
                 let mut single_po = mevbot::types::PlanOutput::default();
                 single_po.routes[0] = po.routes[0];
                 single_po.route_count = 1;
@@ -1012,10 +1013,10 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                         }
                     }
                 } else {
-                    phantom_tob.insert(top_sig, &po.routes[0]);
+                    phantom_tob.insert_with_ttl(top_sig, &po.routes[0], head, 50);
                 }
                 } else {
-                    phantom_tob.insert(top_sig, &po.routes[0]);
+                    phantom_tob.insert_with_ttl(top_sig, &po.routes[0], head, 50);
                 }
             }
         }

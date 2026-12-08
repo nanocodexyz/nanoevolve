@@ -223,6 +223,7 @@ pub const PHANTOM_TOB_POOLS: usize = 16;
 struct PhantomTobEntry {
     active: bool,
     sig: u64,
+    cooldown_until_block: u64,
     pools: [alloy_primitives::Address; PHANTOM_TOB_POOLS],
     pool_count: u8,
 }
@@ -232,6 +233,7 @@ impl Default for PhantomTobEntry {
         Self {
             active: false,
             sig: 0,
+            cooldown_until_block: 0,
             pools: [alloy_primitives::Address::ZERO; PHANTOM_TOB_POOLS],
             pool_count: 0,
         }
@@ -275,6 +277,15 @@ impl PhantomTobCache {
         h ^ (n as u64)
     }
 
+    pub fn is_suppressed(&self, sig: u64, block: u64) -> bool {
+        for i in 0..PHANTOM_TOB_CAP {
+            if self.entries[i].active && self.entries[i].sig == sig && block < self.entries[i].cooldown_until_block {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn contains(&self, sig: u64) -> bool {
         for i in 0..PHANTOM_TOB_CAP {
             if self.entries[i].active && self.entries[i].sig == sig {
@@ -284,11 +295,19 @@ impl PhantomTobCache {
         false
     }
 
-    pub fn insert(&mut self, sig: u64, route: &crate::types::PlannedRoute) {
-        if self.contains(sig) {
-            return;
+    pub fn insert_with_ttl(&mut self, sig: u64, route: &crate::types::PlannedRoute, block: u64, ttl_blocks: u64) {
+        for i in 0..PHANTOM_TOB_CAP {
+            if self.entries[i].active && self.entries[i].sig == sig {
+                self.entries[i].cooldown_until_block = block.saturating_add(ttl_blocks);
+                return;
+            }
         }
-        let mut entry = PhantomTobEntry { active: true, sig, ..PhantomTobEntry::default() };
+        let mut entry = PhantomTobEntry {
+            active: true,
+            sig,
+            cooldown_until_block: block.saturating_add(ttl_blocks),
+            ..PhantomTobEntry::default()
+        };
         let n = route.step_count.min(PHANTOM_TOB_POOLS);
         for i in 0..n {
             entry.pools[i] = route.steps[i].pool;
@@ -298,18 +317,22 @@ impl PhantomTobCache {
         self.next_slot = (self.next_slot + 1) % PHANTOM_TOB_CAP;
     }
 
-    /// Invalidates every cached phantom route that touches any pool in `touched`.
-    pub fn invalidate_pools(&mut self, touched: &[alloy_primitives::Address]) -> usize {
-        if touched.is_empty() {
-            return 0;
-        }
+    pub fn insert(&mut self, sig: u64, route: &crate::types::PlannedRoute) {
+        self.insert_with_ttl(sig, route, 0, u64::MAX);
+    }
+
+    /// Invalidates cached phantom routes whose cooldown has expired AND that touch a traded pool.
+    pub fn invalidate_pools_after_ttl(&mut self, touched: &[alloy_primitives::Address], block: u64) -> usize {
         let mut cleared = 0usize;
         for i in 0..PHANTOM_TOB_CAP {
             if !self.entries[i].active {
                 continue;
             }
+            if block < self.entries[i].cooldown_until_block {
+                continue;
+            }
             let pc = self.entries[i].pool_count as usize;
-            let mut hit = false;
+            let mut hit = touched.is_empty();
             for j in 0..pc {
                 if touched.contains(&self.entries[i].pools[j]) {
                     hit = true;
