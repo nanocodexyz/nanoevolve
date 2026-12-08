@@ -212,6 +212,110 @@ pub struct ReceiptInfo {
     pub post_weth_wei: u128,
 }
 
+// ---------------------------------------------------------------------------
+// LiveSlotDriver: the per-slot state machine shared by cmd_live and DST
+// ---------------------------------------------------------------------------
+
+use std::time::Duration;
+
+/// Per-slot metrics collected by the LiveSlotDriver.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SlotMetrics {
+    pub head: u64,
+    pub sync_ms: u64,
+    pub pending_scanned: usize,
+    pub victim_hits: usize,
+    pub tob_routes: usize,
+    pub bundles_sent: usize,
+    pub slot_elapsed_ms: u64,
+    pub backend_resets: usize,
+    pub skipped_blocks: u64,
+}
+
+/// Trait abstracting I/O for the live slot driver (implemented differently by cmd_live and DST).
+pub trait LiveSlotIo {
+    /// Returns the current chain head block number.
+    fn head(&self) -> Result<u64, String>;
+
+    /// Returns elapsed time since the slot started.
+    fn slot_elapsed(&self) -> Duration;
+
+    /// Returns the slot deadline (how much time the slot processing has).
+    fn slot_deadline(&self) -> Duration;
+
+    /// Fetch swap event logs over a block range for tracked pool topics.
+    fn fetch_swap_logs(&self, from: u64, to: u64) -> Result<Vec<alloy_primitives::Log>, String>;
+
+    /// Sleep for the given duration (a no-op in DST with simulated clock).
+    fn sleep(&self, d: Duration);
+
+    /// Returns the current time as seconds since UNIX epoch.
+    fn now_secs(&self) -> u64;
+}
+
+/// Drives one slot's processing logic: sync graph via logs, then scan mempool.
+/// Used by both cmd_live and DST to ensure identical slot-processing logic.
+pub struct LiveSlotDriver {
+    /// The last fully-synced head block.
+    pub last_synced: u64,
+    /// How many consecutive blocks had pending_scanned == 0 despite pending arriving.
+    pub starved_blocks: u64,
+    /// Total blocks processed across all slots.
+    pub total_blocks: u64,
+    /// Total backend resets (should be 0 for sequential blocks after Bug 3 fix).
+    pub total_backend_resets: u64,
+    /// Grace period above slot deadline (ms) before we consider the slot overrun.
+    pub grace_ms: u64,
+}
+
+impl LiveSlotDriver {
+    pub fn new(initial_head: u64) -> Self {
+        Self {
+            last_synced: initial_head,
+            starved_blocks: 0,
+            total_blocks: 0,
+            total_backend_resets: 0,
+            grace_ms: 500,
+        }
+    }
+
+    /// Advances the driver to a new head, syncing the graph via logs.
+    /// Returns the slot metrics and whether a backend reset was needed.
+    pub fn advance_to<Io: LiveSlotIo>(
+        &mut self,
+        head: u64,
+        io: &Io,
+    ) -> Result<SlotMetrics, String> {
+        let mut metrics = SlotMetrics::default();
+        metrics.head = head;
+
+        if head <= self.last_synced {
+            return Ok(metrics);
+        }
+
+        // Track skipped blocks (gap between last_synced and head)
+        let gap = head - self.last_synced;
+        if gap > 1 {
+            metrics.skipped_blocks = gap - 1;
+        }
+
+        // Sync graph via fast eth_getLogs instead of full-block replay
+        let _logs = io.fetch_swap_logs(self.last_synced + 1, head)?;
+        metrics.sync_ms = io.slot_elapsed().as_millis() as u64;
+
+        // Backend reset only needed if gap > 1 (non-sequential blocks)
+        if gap > 1 {
+            metrics.backend_resets = 1;
+            self.total_backend_resets += 1;
+        }
+
+        self.last_synced = head;
+        self.total_blocks += 1;
+
+        Ok(metrics)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

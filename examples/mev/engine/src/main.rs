@@ -1,15 +1,18 @@
 //! mevbot: TigerStyle Ethereum mainnet atomic-arbitrage engine on evm2 + Solar.
 
+use alloy_eips::BlockId;
 use alloy_primitives::{Address, B256, Bytes, Log, U256};
 use alloy_provider::Provider;
+use evm2::evm::Cache;
 use mevbot::{
     dst,
+    fork::{BlockchainDb, BlockchainDbMeta, ForkEnv, SharedBackend},
     landing::{
         AuctionModel, BuilderSet, BundleIntent, LandingClient, Ledger, LedgerRecord,
         PendingBundle, PendingBundleTracker,
         SafetyConfig, SafetyGuard, SearcherSigner, SendMode, SimVerification,
         titan::{BundleRequest, FlashbotsAuth, TxParams, sign_eip1559, TITAN_URL},
-        mempool::{SeenTxRing, PendingFilter, FilteredPending, PoolSnapshot, simulate_victim_on_evm2, encode_victim_raw},
+        mempool::{SeenTxRing, PendingFilter, FilteredPending, simulate_victim_on_evm2, encode_victim_raw},
     },
     limits::{addrs, MAX_CALLS_PER_PLAN, MAX_STEPS_PER_TX},
     state::{
@@ -713,6 +716,86 @@ fn cmd_shadow(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// All event topics that the graph updater can apply, used for the fast eth_getLogs sync.
+fn updater_topics() -> Vec<B256> {
+    vec![
+        topics::v2_sync(),
+        topics::v3_swap(),
+        topics::v3_mint(),
+        topics::v3_burn(),
+        topics::v4_swap(),
+        topics::v4_modify(),
+        topics::erc20_transfer(),
+        topics::psm_file(),
+        // Additional swap topics recognized by is_swap_log / updater:
+        alloy_primitives::b256!("0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822"),
+        alloy_primitives::b256!("0x8b3e96f2b889fa771c53c981b40daf005f63f637f1869f707052d15a3dd97140"),
+        alloy_primitives::b256!("0xb2e76ae99761dc136e598d4a629bb347eccb9532a5f8bbd72c18467c3c34cc98"),
+        alloy_primitives::b256!("0x143f1f8e861fbdeddd5b46e844b7d3ac7b86a122f36e8c463859ee6811b1f29c"),
+        alloy_primitives::b256!("0x2170c741c41531aec20e7c107c24eecfdd15e69c9bb0a8dd37b1840b9e0b207b"),
+    ]
+}
+
+/// Fetches swap/pool event logs over a block range using eth_getLogs (batch RPC).
+/// Returns parsed alloy_primitives::Log vector. Much faster than full-block replay
+/// since it fetches only the tracked swap event logs (~350ms vs >12s).
+fn fetch_swap_logs(rpc: &ChainRpc, from: u64, to: u64) -> Result<Vec<Log>, String> {
+    if from > to {
+        return Ok(Vec::new());
+    }
+    let topic0s = updater_topics();
+    let t0_strs: Vec<String> = topic0s.iter().map(|t| format!("{t:#x}")).collect();
+    let reqs = vec![
+        ("eth_getLogs", json!([{
+            "fromBlock": format!("0x{from:x}"),
+            "toBlock": format!("0x{to:x}"),
+            "topics": [t0_strs]
+        }]))
+    ];
+    let mut logs = Vec::new();
+    for resp in rpc.batch(reqs).into_iter().flatten() {
+        let Some(arr) = resp.as_array() else { continue };
+        for entry in arr {
+            let Some(addr) = entry["address"].as_str().and_then(|s| s.parse::<Address>().ok()) else { continue };
+            let tps: Vec<B256> = entry["topics"].as_array()
+                .map(|a| a.iter().filter_map(|t| t.as_str().and_then(|s| s.parse().ok())).collect())
+                .unwrap_or_default();
+            let data_bytes: Vec<u8> = discovery::hex_value(&entry["data"]).unwrap_or_default();
+            let log = Log::new(addr, tps, alloy_primitives::Bytes::from(data_bytes)).expect("log");
+            logs.push(log);
+        }
+    }
+    Ok(logs)
+}
+
+/// Creates a fresh SharedBackend pinned at the given block number with an empty cache.
+/// This avoids the full block replay; the backend fetches state on-demand from the RPC.
+fn backend_at_block(rpc: &ChainRpc, block: u64) -> SharedBackend {
+    let meta = BlockchainDbMeta::new(1, block);
+    SharedBackend::spawn_backend_thread(
+        rpc.provider.clone(),
+        BlockchainDb::new(meta, None),
+        Some(BlockId::number(block)),
+    )
+}
+
+/// Builds the next-block environment from a block header fetched without full transactions.
+fn next_block_env(rpc: &ChainRpc, head: u64, beneficiary: Address) -> Result<(ForkEnv, evm2::env::BlockEnv), String> {
+    let block = rpc.rt.block_on(async {
+        rpc.provider.get_block(BlockId::number(head)).await
+    }).map_err(|e| format!("block {head}: {e}"))?.ok_or_else(|| format!("block {head} not found"))?;
+    let env = ForkEnv::from_header(1, &block.header);
+    let h = &block.header;
+    let mut b = env.block;
+    b.number = U256::from(h.number + 1);
+    b.timestamp = U256::from(h.timestamp + 12);
+    let next_bf = alloy_eips::eip1559::BaseFeeParams::ethereum()
+        .next_block_base_fee(h.gas_used, h.gas_limit, h.base_fee_per_gas.unwrap_or_default());
+    b.basefee = U256::from(next_bf);
+    b.beneficiary = beneficiary;
+    Ok((env, b))
+}
+
 fn cmd_live(a: &Args) -> Result<(), String> {
     let data_dir = PathBuf::from(a.get("data").unwrap_or("mev-live"));
     std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
@@ -767,7 +850,6 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     let mut seen_ring = SeenTxRing::new();
     let pending_filter = PendingFilter::new(signer.address());
     let mut victim_graph = graph.clone();
-    let mut replayer = Replayer::new(&rpc, last + 1);
     let max_sim_per_slot: usize = a.get("max-pending-sim").and_then(|s| s.parse().ok()).unwrap_or(16).min(64);
 
     eprintln!("mevbot live: searcher {}, mode {:?}, start head {last}, pools={}, mempool={mempool_enabled}, poll_ms={poll_ms}, max_pending_sim={max_sim_per_slot}", signer.address(), send_mode, graph.pool_count);
@@ -778,9 +860,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(250));
             continue;
         }
-        if head > last + 1 {
-            replayer = Replayer::new(&rpc, head);
-        }
+        let prev_last = last;
         last = head;
         count += 1;
 
@@ -818,21 +898,23 @@ fn cmd_live(a: &Args) -> Result<(), String> {
             eprintln!("live reconcile blk {head}: confirmed={confirmed} missed={missed} pending={}", tracker.count());
         }
 
-        let data = replayer.fetch_block(head)?;
-        let backend = replayer.backend_for(&data);
+        // ---- Bug 4 fix: fast eth_getLogs sync instead of full-block replay ----
+        // Fetch only swap event logs over (prev_last+1)..=head (~350ms vs >12s full replay).
+        let t_sync = Instant::now();
+        let swap_logs = fetch_swap_logs(&rpc, prev_last + 1, head)?;
         let mut upd = UpdateResult::default();
-        let (rep, final_cache) = replayer.step_data(&data, |_, logs, _| {
-            updater.apply_logs_into(&mut graph, logs, &mut upd);
-            if upd.count > 0 {
-                strategy::refresh_pool_edges(&mut graph, &math, upd.touched_pools());
-            }
-            Next::Continue
-        })?;
-        if !rep.matches_header {
-            replayer = Replayer::new(&rpc, head + 1);
+        updater.apply_logs_into(&mut graph, &swap_logs, &mut upd);
+        if upd.count > 0 {
+            strategy::refresh_pool_edges(&mut graph, &math, upd.touched_pools());
         }
-        let Some(fc) = final_cache else { continue };
-        let next_env = data.next_env(addrs::TITAN_BUILDER);
+
+        // Fresh backend pinned at head (empty cache; state fetched on demand from RPC).
+        let backend = backend_at_block(&rpc, head);
+        let fc = Cache::default();
+
+        // Build next-block environment from the head block header (no full tx download).
+        let (head_env, next_env) = next_block_env(&rpc, head, addrs::TITAN_BUILDER)?;
+        let sync_ms = t_sync.elapsed().as_millis();
         let next_bf: u128 = next_env.basefee.to();
         // Cheap gas pricing: private Titan bundles pay builders via coinbase transfer, so priority fee defaults to 0.
         let next_gp = next_bf.saturating_add(priority_fee_wei);
@@ -853,7 +935,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                 Some(addr) => Executor::Deployed(addr),
                 None => Executor::Initcode(initcode.clone()),
             };
-            let verifier = BundleVerifier::new_with_caller(&backend, data.env.spec_id, next_env, &fc, exec_spec, U256::ZERO, addrs::WETH, next_gp, signer.address())?;
+            let verifier = BundleVerifier::new_with_caller(&backend, head_env.spec_id, next_env, &fc, exec_spec, U256::ZERO, addrs::WETH, next_gp, signer.address())?;
             if let Some((idx, vr, _)) = verify_plan_on_evm2(&verifier, &po, next_gp) {
                 let mut route = po.routes[idx];
                 let gross_profit_u128 = u128::try_from(route.expected_gross_profit).unwrap_or(0);
@@ -962,9 +1044,9 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                         signer_addr,
                     );
 
-                    // Simulate victim on evm2 atop final_cache (clones, never mutates original)
+                    // Simulate victim on evm2 atop empty cache (backend pinned at head; never mutates original)
                     let sim_result = simulate_victim_on_evm2(
-                        &backend, data.env.spec_id, next_env, &fc, &victim_recovered,
+                        &backend, head_env.spec_id, next_env, &fc, &victim_recovered,
                     );
                     let Some((victim_logs, post_victim_cache)) = sim_result else {
                         continue; // victim reverted or emitted 0 logs
@@ -1002,7 +1084,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                         None => Executor::Initcode(initcode.clone()),
                     };
                     let victim_verifier = match BundleVerifier::new_with_caller(
-                        &backend, data.env.spec_id, next_env, &post_victim_cache,
+                        &backend, head_env.spec_id, next_env, &post_victim_cache,
                         exec_spec, U256::ZERO, addrs::WETH, next_bf.saturating_add(1), signer.address(),
                     ) {
                         Ok(v) => v,
@@ -1084,7 +1166,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         }
 
         // Per-block telemetry
-        eprintln!("live blk {head}: tob_routes={tob_routes}, pending_scanned={pending_scanned}, victim_hits={victim_hits}, bundles_sent={}", tob_sent + bundles_sent);
+        eprintln!("live blk {head}: sync={sync_ms}ms, tob_routes={tob_routes}, pending_scanned={pending_scanned}, victim_hits={victim_hits}, bundles_sent={}", tob_sent + bundles_sent);
     }
     // Final reconciliation
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();

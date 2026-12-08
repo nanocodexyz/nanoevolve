@@ -416,4 +416,163 @@ mod tests {
         assert!(total_stale > 0, "DST must exercise stale quote skips");
         assert!(total_opps > 0, "DST must find opportunities");
     }
+
+    /// HL Bug 1 catcher: Partial-fill delta-neutral property fuzz/DST.
+    /// Across 500+ seeded L2 books with deliberate depth shortfalls (10%-99.9% fill),
+    /// assert NO partial fill < 99.9999% EVER yields positive profit, and
+    /// assert profit <= gross_spread_upper_bound.
+    /// (Would have caught the $922,776 fake profit from partial HyperCore L2 fills.)
+    #[test]
+    fn partial_fill_delta_neutral_property_fuzz() {
+        use crate::dst::prng::Prng;
+
+        let _rng = Prng::new(0xB1CA_7C40);
+        let mut total_books = 0u64;
+        let mut _total_partial_fills = 0u64;
+        let mut max_partial_profit = f64::NEG_INFINITY;
+        let mut partial_positive_count = 0u64;
+
+        let directions = [CrossDirection::BuyEthSellHl, CrossDirection::SellEthBuyHl];
+        let modes = [CrossMode::DeltaNeutral, CrossMode::BridgeSpot];
+
+        // 520 seeded L2 books
+        for seed in 0..520u64 {
+            let mut rng_book = Prng::new(seed ^ 0xABCD_1234);
+            let base_price = 1000.0 + rng_book.next_below(9000) as f64; // $1000-$10000
+
+            for &mode in &modes {
+                for &_direction in &directions {
+                    let mut state = CrossChainState::new_boxed();
+                    state.params = CrossChainParams {
+                        eth_gas_price_gwei: 20.0,
+                        eth_swap_gas: DEFAULT_ETH_SWAP_GAS,
+                        eth_price_usd: base_price,
+                        max_bid_bps: DEFAULT_MAX_BID_BPS,
+                        adverse_bps: DEFAULT_ADVERSE_BPS,
+                        max_inventory_usd: 100_000.0,
+                        daily_loss_cap_usd: 5_000.0,
+                        current_daily_pnl_usd: 0.0,
+                        current_inventory_usd: 0.0,
+                        now_ms: 1_700_000_000_000 + seed * 1000,
+                    };
+
+                    let mut asset = CrossAsset::default();
+                    asset.set_symbol(b"ETH");
+                    asset.active = true;
+                    asset.has_perp = true;
+                    asset.has_spot = mode == CrossMode::BridgeSpot;
+                    asset.perp_taker_fee_bps = HYPERCORE_TAKER_FEE_BPS;
+
+                    // Inject deliberate depth shortfall: only 10%-99.9% of desired fill available
+                    let fill_pct = 10.0 + rng_book.next_below(899) as f64 / 10.0; // 10.0% - 99.9%
+                    let full_size = 10.0; // 10 ETH desired
+                    let available_size = full_size * fill_pct / 100.0;
+
+                    // Spread between HL and ETH: 5-50 bps
+                    let spread_bps = 5.0 + rng_book.next_below(45) as f64;
+                    let hl_mid = base_price * (1.0 + spread_bps / 20_000.0);
+                    asset.perp_mark_px = hl_mid;
+                    asset.perp_oracle_px = base_price;
+
+                    // Build L2 book with deliberately limited depth
+                    asset.perp_bid_count = 3;
+                    asset.perp_ask_count = 3;
+                    for j in 0..3 {
+                        asset.perp_bids[j] = XLevel {
+                            px: hl_mid - (j as f64 + 1.0) * 0.5,
+                            sz: available_size / 3.0, // Limited depth!
+                        };
+                        asset.perp_asks[j] = XLevel {
+                            px: hl_mid + (j as f64 + 1.0) * 0.5,
+                            sz: available_size / 3.0,
+                        };
+                    }
+                    if asset.has_spot {
+                        asset.spot_taker_fee_bps = HYPERCORE_TAKER_FEE_BPS;
+                        asset.spot_mid_px = base_price;
+                        asset.spot_bid_count = 3;
+                        asset.spot_ask_count = 3;
+                        for j in 0..3 {
+                            asset.spot_bids[j] = XLevel {
+                                px: base_price - (j as f64 + 1.0) * 1.0,
+                                sz: available_size / 3.0,
+                            };
+                            asset.spot_asks[j] = XLevel {
+                                px: base_price + (j as f64 + 1.0) * 1.0,
+                                sz: available_size / 3.0,
+                            };
+                        }
+                    }
+                    asset.perp_update_ms = state.params.now_ms;
+                    asset.bridge_fee_bps = DEFAULT_BRIDGE_FEE_BPS;
+                    asset.bridge_latency_secs = DEFAULT_BRIDGE_LATENCY_SECS;
+
+                    // ETH AMM pool at correct oracle price
+                    let raw_price: f64 = (1.0 / base_price) * 1e12;
+                    let sqrt_p = raw_price.sqrt() * P96_F64;
+                    asset.eth_pool_count = 1;
+                    asset.eth_pools[0] = EthPool {
+                        sqrt_price_x96_f64: sqrt_p,
+                        liquidity: 2.0e19,
+                        fee_ppm: 500,
+                        base_decimals: 18,
+                        quote_decimals: 6,
+                        is_base_token0: false,
+                        quote_usd_price: 1.0,
+                        active: true,
+                    };
+                    state.add_asset(asset);
+
+                    // Run planner
+                    let mut output = CrossChainOutput::default();
+                    planner::scan_all(&state, &mut output);
+                    total_books += 1;
+
+                    for pi in 0..output.plan_count {
+                        let plan = &output.plans[pi];
+
+                        // Compute actual fill ratio for this book
+                        let (_, filled) = planner::l2_vwap_sell(
+                            &state.assets[0].perp_bids,
+                            state.assets[0].perp_bid_count,
+                            plan.optimal_size_base,
+                        );
+                        let fill_ratio = if plan.optimal_size_base > 1e-12 {
+                            filled / plan.optimal_size_base
+                        } else { 1.0 };
+
+                        // CORE INVARIANT: partial fill < 99.9999% must NEVER yield positive profit
+                        if fill_ratio < 0.999999 {
+                            _total_partial_fills += 1;
+                            if plan.net_profit_usd > 0.0 {
+                                partial_positive_count += 1;
+                                if plan.net_profit_usd > max_partial_profit {
+                                    max_partial_profit = plan.net_profit_usd;
+                                }
+                            }
+                        }
+
+                        // GROSS SPREAD UPPER BOUND: profit must never exceed gross spread
+                        let gross_upper = plan.gross_spread_bps * plan.optimal_size_usd / BPS_DENOM;
+                        if plan.net_profit_usd > gross_upper + 1e-6 {
+                            panic!(
+                                "net_profit ${:.4} exceeds gross spread upper bound ${:.4} \
+                                 (seed={} dir={:?} mode={:?} spread={:.1}bps)",
+                                plan.net_profit_usd, gross_upper,
+                                seed, plan.direction, plan.mode, plan.gross_spread_bps
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(total_books >= 500,
+            "must fuzz at least 500 L2 books (got {total_books})");
+        // The planner correctly sizes to available depth, so partial fills with
+        // positive profit should be zero or near-zero
+        assert_eq!(partial_positive_count, 0,
+            "partial fill (<99.9999%) must NEVER yield positive profit \
+             (found {partial_positive_count} violations, max=${max_partial_profit:.4})");
+    }
 }

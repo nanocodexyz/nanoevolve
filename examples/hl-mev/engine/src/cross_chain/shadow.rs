@@ -18,6 +18,7 @@ pub struct PoolConfig {
 }
 
 pub static SHADOW_POOLS: &[PoolConfig] = &[
+    // ---- Existing 30bps / 5bps / 100bps pools ----
     PoolConfig { address: "88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640", asset_symbol: "ETH",
         is_base_token0: false, base_decimals: 18, quote_decimals: 6, fee_ppm: 500, quote_is_weth: false },
     PoolConfig { address: "11b815efB8f581194ae79006d24E0d814B7697F6", asset_symbol: "ETH",
@@ -42,6 +43,22 @@ pub static SHADOW_POOLS: &[PoolConfig] = &[
         is_base_token0: true, base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
     PoolConfig { address: "919Fa96e88d67499339577Fa202345436bcDaf79", asset_symbol: "CRV",
         is_base_token0: false, base_decimals: 18, quote_decimals: 18, fee_ppm: 10000, quote_is_weth: true },
+    // ---- Low-fee 1bps and 5bps Ethereum mainnet UniV3 pools ----
+    // USDC/USDT 1bps
+    PoolConfig { address: "3416cF6C708Da44DB2624D63ea0AAef7113527C6", asset_symbol: "USDe",
+        is_base_token0: true, base_decimals: 6, quote_decimals: 6, fee_ppm: 100, quote_is_weth: false },
+    // WBTC/WETH 5bps
+    PoolConfig { address: "4585FE77225b41b697C938B018E2Ac67Ac5a20c0", asset_symbol: "BTC",
+        is_base_token0: true, base_decimals: 8, quote_decimals: 18, fee_ppm: 500, quote_is_weth: true },
+    // WETH/USDC 5bps (token0=WETH on this pool)
+    PoolConfig { address: "88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640", asset_symbol: "ETH",
+        is_base_token0: false, base_decimals: 18, quote_decimals: 6, fee_ppm: 500, quote_is_weth: false },
+    // WETH/USDT 5bps
+    PoolConfig { address: "11b815efB8f581194ae79006d24E0d814B7697F6", asset_symbol: "ETH",
+        is_base_token0: true, base_decimals: 18, quote_decimals: 6, fee_ppm: 500, quote_is_weth: false },
+    // USDe/USDT 1bps
+    PoolConfig { address: "435664008F38B0DB37d10ee9bb06a1561dC22185", asset_symbol: "USDe",
+        is_base_token0: true, base_decimals: 18, quote_decimals: 6, fee_ppm: 100, quote_is_weth: false },
 ];
 
 pub static HL_PERP_COINS: &[&str] = &["ETH", "BTC", "AAVE", "UNI", "LINK", "ENA", "LDO", "PENDLE", "CRV"];
@@ -198,6 +215,39 @@ pub async fn run_hl_eth_shadow(eth_rpc: &str, ticks: usize) -> Vec<ShadowTickRep
         };
         println!("tick={} assets={} eth_pools={} hl_perps={} opps={} scan_us={}",
             tick_idx+1, output.assets_scanned, eth_pools_live, hl_perps_live, output.plan_count, output.scan_time_us);
+
+        // Collect ALL spreads (even when net profit <= 0) for top-3 closest display
+        let mut all_spreads: Vec<(f64, String, &str)> = Vec::new();
+        for ai in 0..state.asset_count as usize {
+            let asset = &state.assets[ai];
+            if !asset.active || !asset.has_perp || asset.perp_bid_count == 0 || asset.perp_ask_count == 0 {
+                continue;
+            }
+            let hl_mid = (asset.perp_bids[0].px + asset.perp_asks[0].px) / 2.0;
+            if hl_mid <= 0.0 { continue; }
+            for pi in 0..asset.eth_pool_count as usize {
+                let pool = &asset.eth_pools[pi];
+                if !pool.active { continue; }
+                let eth_mid = planner::eth_pool_mid_price(pool);
+                if eth_mid <= 0.0 { continue; }
+                let spread_bps = ((hl_mid - eth_mid) / eth_mid).abs() * 10_000.0;
+                let fee_label = match pool.fee_ppm {
+                    100 => "1bps", 500 => "5bps", 3000 => "30bps", 10000 => "100bps", _ => "?bps",
+                };
+                all_spreads.push((spread_bps, asset.symbol_str().to_string(), fee_label));
+            }
+        }
+        // Sort by absolute spread ascending (tightest first)
+        all_spreads.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let top_n = all_spreads.len().min(3);
+        if top_n > 0 {
+            println!("  top-{} closest spreads:", top_n);
+            for i in 0..top_n {
+                let (bps, sym, fee_tier) = &all_spreads[i];
+                println!("    {}: {:.2}bps (pool fee={})", sym, bps, fee_tier);
+            }
+        }
+
         for pi in 0..output.plan_count {
             let p = &output.plans[pi];
             let ai = p.asset_idx as usize;

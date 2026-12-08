@@ -109,6 +109,27 @@ pub fn plan(
     // 2. SPFA negative-cycle detection
     spfa_scan(graph, arena, params, whype_id);
 
+    // 2.5. Compute screen costs and sort candidates (most profitable first)
+    for ci in 0..arena.candidates.count.min(MAX_CANDIDATES) {
+        let hop_count = arena.candidates.entries[ci].hop_count;
+        if hop_count == 0 { continue; }
+        let edges = arena.candidates.entries[ci].edges;
+        let (active, cost) = HybridMath::screen_cycle_cost(graph, &edges[..hop_count], 1.0e9);
+        arena.candidates.entries[ci].cost = if active { cost } else { f64::INFINITY };
+    }
+    {
+        let n = arena.candidates.count.min(MAX_CANDIDATES);
+        for i in 1..n {
+            let key = arena.candidates.entries[i];
+            let mut j = i;
+            while j > 0 && arena.candidates.entries[j - 1].cost > key.cost {
+                arena.candidates.entries[j] = arena.candidates.entries[j - 1];
+                j -= 1;
+            }
+            arena.candidates.entries[j] = key;
+        }
+    }
+
     // 3. Deduplicate candidates using fixed-size dedup table
     let mut dedup_keys = [0u64; MAX_CANDIDATES];
     let mut dedup_count = 0usize;
@@ -151,13 +172,22 @@ pub fn plan(
 
         // Dynamically detect cross-domain
         let is_cross_domain = detect_cross_domain(graph, edges, cand.hop_count);
+        let gas = sizing::estimate_gas(graph, edges);
 
-        // If cross-domain, also deduct haircut and check still profitable
-        if is_cross_domain && params.cross_domain_haircut_bps > 0.0 {
-            let gas = sizing::estimate_gas(graph, edges);
-            let net = sizing::net_profit_cross_domain(
+        if is_cross_domain {
+            // Cross-domain: deduct haircut and PGA, check still profitable
+            if params.cross_domain_haircut_bps > 0.0 {
+                let net = sizing::net_profit_cross_domain(
+                    profit_wei, gas, ctx.base_fee_wei, 0,
+                    params.pga_bid_fraction, params.cross_domain_haircut_bps,
+                );
+                if net <= 0 { continue; }
+            }
+        } else {
+            // EVM-only: check net profit after gas + PGA tip (was missing before)
+            let net = sizing::net_profit(
                 profit_wei, gas, ctx.base_fee_wei, 0,
-                params.pga_bid_fraction, params.cross_domain_haircut_bps,
+                params.pga_bid_fraction,
             );
             if net <= 0 { continue; }
         }

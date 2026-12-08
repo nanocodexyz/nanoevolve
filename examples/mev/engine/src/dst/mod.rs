@@ -17,6 +17,7 @@
 
 pub mod engine_sim;
 pub mod fault_world;
+pub mod live_pipeline_dst;
 pub mod pipeline_dst;
 pub mod pipeline_market;
 pub mod prng;

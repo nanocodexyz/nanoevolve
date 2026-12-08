@@ -14,7 +14,7 @@ pub mod titan;
 
 pub use auction::{AuctionModel, BidOutcome};
 pub use ledger::{Ledger, LedgerRecord, LedgerStats, MissReason};
-pub use live_loop::{PendingBundle, PendingBundleTracker, ReceiptInfo};
+pub use live_loop::{LiveSlotDriver, LiveSlotIo, PendingBundle, PendingBundleTracker, ReceiptInfo};
 pub mod mempool;
 pub use safety::{BundleIntent, GuardDenial, SafetyConfig, SafetyGuard, SendMode, SendPermit, SimVerification};
 pub use titan::{BuilderKind, BuilderSet, FlashbotsAuth, LandingClient, SearcherSigner};
