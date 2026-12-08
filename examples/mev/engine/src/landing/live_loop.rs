@@ -96,10 +96,12 @@ impl PendingBundleTracker {
             }
 
             let mut found = false;
-            // Check each tx hash
-            for t in 0..entry.tx_count.min(4) {
-                if let Some(info) = check_receipt(&entry.tx_hashes[t]) {
-                    // Landed!
+            // Reconcile strictly on our own searcher tx (the final tx in a 1-tx TOB or 2-tx [victim, arb] bundle)
+            // so a victim landing without our arb never records a false receipt_confirmed.
+            if entry.tx_count > 0 {
+                let our_idx = (entry.tx_count - 1).min(3);
+                let our_hash = entry.tx_hashes[our_idx];
+                if let Some(info) = check_receipt(&our_hash) {
                     let real_pnl = balance_delta_wei(
                         entry.pre_eth_balance,
                         entry.pre_weth_balance,
@@ -110,7 +112,7 @@ impl PendingBundleTracker {
                         ts_secs,
                         entry.bundle_id,
                         info.block_number,
-                        entry.tx_hashes[t],
+                        our_hash,
                         info.tx_success,
                         info.gas_used,
                         info.effective_gas_price_wei,
@@ -124,7 +126,6 @@ impl PendingBundleTracker {
                     guard.record_realized_pnl(ts_secs, real_pnl);
                     confirmed += 1;
                     found = true;
-                    break;
                 }
             }
 
@@ -680,6 +681,43 @@ mod tests {
         guard.trip_kill();
         let result = guard.authorize_send(T0, &make_intent(100), &make_sim(101));
         assert!(result.is_err());
+    }
+
+    // --- 2-tx backrun bundle: victim lands without our arb must record missed ---
+    #[test]
+    fn backrun_bundle_victim_lands_without_our_arb_marks_missed() {
+        let dir = TempDir::new("backrun_miss");
+        let mut guard = make_guard(&dir);
+        let mut ledger = Ledger::open(dir.path()).unwrap();
+        let mut tracker = PendingBundleTracker::new();
+
+        let victim_hash = B256::repeat_byte(0xAA);
+        let our_arb_hash = B256::repeat_byte(0xBB);
+        let permit = guard.authorize_send(T0, &make_intent(100), &make_sim(101)).unwrap();
+        let mut b = make_pending(99, 101);
+        b.tx_hashes = [victim_hash, our_arb_hash, B256::ZERO, B256::ZERO];
+        b.tx_count = 2;
+        tracker.track(permit, b);
+
+        // Victim landed on-chain, our arb did NOT land -> must record missed, never confirmed!
+        let (confirmed, missed) = tracker.reconcile(101, T0, &mut guard, &mut ledger, |h| {
+            if *h == victim_hash {
+                Some(ReceiptInfo {
+                    block_number: 101,
+                    tx_success: true,
+                    gas_used: 391_869,
+                    effective_gas_price_wei: 1_694_000_000,
+                    coinbase_bid_wei: 0,
+                    post_eth_wei: ETH,
+                    post_weth_wei: ETH,
+                })
+            } else {
+                None
+            }
+        });
+        assert_eq!(confirmed, 0, "victim landing without our arb must not confirm bundle");
+        assert_eq!(missed, 1, "bundle must be reconciled as missed");
+        assert_eq!(tracker.count(), 0);
     }
 
     // --- Chain reorg invalidation ---
