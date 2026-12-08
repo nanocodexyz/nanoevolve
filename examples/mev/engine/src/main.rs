@@ -1106,7 +1106,30 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                         continue;
                     }
 
+                    // Filter victim_po to a single non-suppressed route <= 8 steps so stale phantom routes
+                    // cannot burn 30s of cold RPC verification on every victim hit.
+                    let mut chosen_route: Option<(mevbot::types::PlannedRoute, u64)> = None;
+                    for ri in 0..victim_po.route_count.min(MAX_CALLS_PER_PLAN) {
+                        let r = victim_po.routes[ri];
+                        if r.step_count == 0 || r.step_count > 8 {
+                            continue;
+                        }
+                        let r_sig = mevbot::landing::live_loop::PhantomTobCache::route_sig(&r);
+                        if phantom_tob.is_suppressed(r_sig, head) {
+                            continue;
+                        }
+                        chosen_route = Some((r, r_sig));
+                        break;
+                    }
+                    let Some((best_v_route, best_v_sig)) = chosen_route else {
+                        continue;
+                    };
+
                     victim_hits += 1;
+
+                    let mut single_vpo = mevbot::types::PlanOutput::default();
+                    single_vpo.routes[0] = best_v_route;
+                    single_vpo.route_count = 1;
 
                     // Verify on evm2 atop post-victim cache with live searcher as caller (matches FlashArb.owner)
                     let exec_spec = match executor_addr {
@@ -1120,8 +1143,11 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                         Ok(v) => v,
                         Err(_) => continue,
                     };
-                    let Some((v_idx, v_vr, _)) = verify_plan_on_evm2(&victim_verifier, &victim_po, next_bf.saturating_add(1)) else { continue };
-                    let mut v_route = victim_po.routes[v_idx];
+                    let Some((v_idx, v_vr, _)) = verify_plan_on_evm2(&victim_verifier, &single_vpo, next_bf.saturating_add(1)) else {
+                        phantom_tob.insert_with_ttl(best_v_sig, &best_v_route, head, 50);
+                        continue;
+                    };
+                    let mut v_route = single_vpo.routes[v_idx];
 
                     // Cheap skill-first bidding for mempool bundles
                     let v_gross = u128::try_from(v_route.expected_gross_profit).unwrap_or(0);
