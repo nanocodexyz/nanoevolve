@@ -134,6 +134,41 @@ fn default_discovery_cfg(lookback: u64) -> DiscoveryConfig {
     }
 }
 
+/// Live-only discovery: wider than the backtest config so the daemon covers more pools.
+/// Kept separate from `default_discovery_cfg` so `cmd_backtest` benchmarks stay comparable.
+/// Totals stay far under `MAX_POOLS` (2048).
+fn live_discovery_cfg(lookback: u64) -> DiscoveryConfig {
+    DiscoveryConfig {
+        lookback_blocks: lookback,
+        cap_v2: 350,
+        cap_v3: 350,
+        cap_v4: 180,
+        cap_curve: 80,
+        cap_balancer: 40,
+        cap_vault: 40,
+        cap_ring: 60,
+        tick_words: 4,
+        ..DiscoveryConfig::default()
+    }
+}
+
+const LIVE_DISCOVERY_LOOKBACK: u64 = 128;
+
+/// Cleanly re-hydrates the live pool graph at `head` (no snapshot cache: it is shared with the backtest).
+fn rehydrate_graph(rpc: &ChainRpc, head: u64) -> Result<Box<mevbot::graph::PoolGraph>, String> {
+    let (mut graph, _) = discovery::discover(rpc, Some(head), &live_discovery_cfg(LIVE_DISCOVERY_LOOKBACK))?;
+    if graph.pool_count == 0 {
+        return Err("rehydrate produced an empty graph".into());
+    }
+    strategy::refresh_edge_rates(&mut graph, &ExactVenueMath);
+    let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+    for p in graph.pools[..graph.pool_count].iter().flatten() {
+        *kinds.entry(format!("{:?}", p.kind)).or_default() += 1;
+    }
+    eprintln!("live graph venues: {kinds:?} edges={} tokens={}", graph.edge_count, graph.token_count);
+    Ok(graph)
+}
+
 fn auction_expected(profit_wei: i128, coinbase_wei: U256, competitor_wei: Option<U256>) -> (bool, i128) {
     if competitor_wei.is_some_and(|c| coinbase_wei <= c) {
         return (false, 0);
@@ -831,11 +866,14 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     let rpc = ChainRpc::connect(&a.rpc_urls()?)?;
     let initcode = load_executor_initcode(a.get("executor-json"))?;
     let cache_dir = discovery::cache_dir();
-    let hydrated = discovery::load_or_discover(&rpc, &cache_dir, &default_discovery_cfg(64), 128)?;
-    let mut graph = hydrated.graph;
+    let _ = &cache_dir; // live hydrates fresh with live_discovery_cfg; the snapshot cache belongs to backtest
+    let rehydrate_blocks: u64 = a.num("rehydrate-blocks")?.unwrap_or(200);
+    let t_hydrate = Instant::now();
+    let start_head = rpc.head()?;
+    let mut graph = rehydrate_graph(&rpc, start_head.saturating_sub(1))?;
+    eprintln!("live hydrate blk {}: pools={} ({}ms)", start_head.saturating_sub(1), graph.pool_count, t_hydrate.elapsed().as_millis());
     let math = ExactVenueMath;
     let hybrid = HybridMath(&math);
-    strategy::refresh_edge_rates(&mut graph, &math);
     let mut updater = GraphUpdater::new_boxed();
     updater.rebuild(&graph);
     let mut arena = SearchArena::new_boxed();
@@ -845,8 +883,16 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     let mut tracker = PendingBundleTracker::new();
 
     // Hot-reload params on every block
-    let initial_params = load_params(a.get("params"))?;
+    // Default to <data>/params.json (atomic-rename hot-reloaded); a missing file keeps defaults.
     let params_path = a.get("params").map(PathBuf::from).unwrap_or_else(|| data_dir.join("params.json"));
+    let initial_params = match a.get("params") {
+        Some(p) => load_params(Some(p))?,
+        None if params_path.is_file() => match strategy::hot_reload::read_params(&params_path) {
+            Ok(p) => p,
+            Err(e) => { eprintln!("live params: ignoring {}: {e:?}", params_path.display()); StrategyParams::default() }
+        },
+        None => StrategyParams::default(),
+    };
     let mut reloader = ParamsReloader::new(&params_path, initial_params);
 
     // Mempool backrunning state (pre-allocated scratch graph; 0 heap allocs on hot path)
@@ -869,7 +915,11 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         count += 1;
 
         // Hot-reload params
-        let _ = reloader.poll();
+        match reloader.poll() {
+            strategy::hot_reload::ReloadOutcome::Updated(g) => eprintln!("live params reloaded (generation {g})"),
+            strategy::hot_reload::ReloadOutcome::Rejected(e) => eprintln!("live params rejected, keeping previous: {e:?}"),
+            strategy::hot_reload::ReloadOutcome::Unchanged => {}
+        }
         let params = *reloader.params();
 
         // Reconcile pending bundles on the new head using real on-chain receipts and ETH/WETH balances.
@@ -1230,6 +1280,22 @@ fn cmd_live(a: &Args) -> Result<(), String> {
 
         // Per-block telemetry
         eprintln!("live blk {head}: sync={sync_ms}ms, tob_ms={tob_ms}ms, tob_routes={tob_routes}, pending_scanned={pending_scanned}, target_hits={victim_hits}, bundles_sent={}", tob_sent + bundles_sent);
+
+        // Periodic clean re-hydration: picks up new pools and drops dead ones, then resumes log sync
+        // from `last` (== head). Safety guard, tracker, seen ring, params reloader and nonce are untouched.
+        if rehydrate_blocks > 0 && count % rehydrate_blocks == 0 {
+            let t_re = Instant::now();
+            match rehydrate_graph(&rpc, head) {
+                Ok(new_graph) => {
+                    graph = new_graph;
+                    updater.rebuild(&graph);
+                    victim_graph.clone_from(&graph);
+                    phantom_tob = mevbot::landing::live_loop::PhantomTobCache::new();
+                    eprintln!("live rehydrate blk {head}: pools={} ({}ms)", graph.pool_count, t_re.elapsed().as_millis());
+                }
+                Err(e) => eprintln!("live rehydrate blk {head} failed ({}ms), keeping existing graph: {e}", t_re.elapsed().as_millis()),
+            }
+        }
     }
     // Final reconciliation
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();

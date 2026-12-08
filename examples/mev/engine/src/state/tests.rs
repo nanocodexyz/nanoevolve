@@ -92,7 +92,7 @@ fn fixture() -> Fixture {
     let mut cs = CurveStableState { n_coins: 3, ..Default::default() };
     cs.coins[..3].copy_from_slice(&[dai, usdc, usdt]);
     cs.coin_addrs[..3].copy_from_slice(&[addrs::DAI, addrs::USDC, addrs::USDT]);
-    cs.balances[..3].copy_from_slice(&[U256::from(10u64.pow(24)), U256::from(10u64.pow(12)), U256::from(10u64.pow(12))]);
+    cs.balances[..3].copy_from_slice(&[U256::from(10u128.pow(24)), U256::from(10u64.pow(12)), U256::from(10u64.pow(12))]);
     cs.rates[..3].copy_from_slice(&[U256::from(10u64.pow(18)), U256::from(10u128.pow(30)), U256::from(10u128.pow(30))]);
     cs.amp = U256::from(200_000u64);
     cs.amp_precision = 100;
@@ -102,7 +102,7 @@ fn fixture() -> Fixture {
     let mut cc = CurveCryptoState { n_coins: 3, ..Default::default() };
     cc.coins[..3].copy_from_slice(&[usdt, wbtc, weth]);
     cc.coin_addrs[..3].copy_from_slice(&[addrs::USDT, addrs::WBTC, addrs::WETH]);
-    cc.balances[..3].copy_from_slice(&[U256::from(10u64.pow(12)), U256::from(10u64.pow(10)), U256::from(10u64.pow(21))]);
+    cc.balances[..3].copy_from_slice(&[U256::from(10u64.pow(12)), U256::from(10u64.pow(10)), U256::from(10u128.pow(21))]);
     cc.price_scales[..3].copy_from_slice(&[U256::from(10u64.pow(18)), U256::from(10u128.pow(22)), U256::from(3000u64) * U256::from(10u64.pow(18))]);
     cc.precisions[..3].copy_from_slice(&[U256::from(10u64.pow(12)), U256::from(10u64.pow(10)), U256::from(1u8)]);
     cc.fee_1e10 = 3_000_000;
@@ -215,7 +215,7 @@ fn updater_curve_and_balancer() {
         assert_eq!(c.balances[2], U256::from(10u64.pow(12) - 999_000));
         let PoolData::CurveCrypto(c) = f.graph.pool(f.crypto).data else { panic!() };
         assert_eq!(c.balances[0], U256::from(10u64.pow(12) + 5_000));
-        assert_eq!(c.balances[2], U256::from(10u64.pow(21) - 1_700));
+        assert_eq!(c.balances[2], U256::from(10u128.pow(21) - 1_700));
         // Out-of-range coin index is ignored.
         let res = f.upd.apply_logs(&mut f.graph, &[curve_exchange(CURVE_POOL, stable, 1, 1, 9, 1)]);
         assert_eq!(res.count, 0);
