@@ -24,7 +24,7 @@ const SPFA_EPS: f64 = 1.0e-9;
 const TOUCHED_BONUS: f64 = 1.0e-3;
 /// Hard bound on stacking-loop iterations (>= candidates + resizes + accepts).
 /// Upper bound on search+stack passes inside one `plan()`.
-const MAX_PASSES: usize = 3;
+const MAX_PASSES: usize = 6;
 /// Stacking progress carried across passes.
 struct StackState {
     applied: usize,
