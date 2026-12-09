@@ -21,6 +21,12 @@ pub struct FastVenueMath;
 #[inline]
 pub fn u256_to_f64(x: U256) -> f64 {
     let l = x.as_limbs();
+    if (l[2] | l[3]) == 0 {
+        if l[1] == 0 {
+            return l[0] as f64;
+        }
+        return (l[1] as f64) * P64 + (l[0] as f64);
+    }
     (l[3] as f64) * (P64 * P64 * P64) + (l[2] as f64) * (P64 * P64) + (l[1] as f64) * P64 + (l[0] as f64)
 }
 
@@ -46,7 +52,7 @@ fn u128_sat(x: U256) -> u128 {
 }
 
 #[inline]
-fn v2_out_f64(s: &UniV2State, zfo: bool, x: f64) -> f64 {
+pub(super) fn v2_out_f64(s: &UniV2State, zfo: bool, x: f64) -> f64 {
     let (rin, rout) = if zfo { (s.reserve0, s.reserve1) } else { (s.reserve1, s.reserve0) };
     if rin == 0 || rout == 0 || s.fee_ppm as u64 >= PPM || !(x > 0.0) {
         return 0.0;
@@ -133,22 +139,27 @@ fn cl_new_sqrt(sqrt_x96: U256, liquidity: u128, fee_ppm: u32, zfo: bool, x: f64)
 
 fn stable_d(xp: &[f64; MAX_CURVE_COINS], n: usize, ann: f64) -> f64 {
     assert!(n >= 2 && n <= MAX_CURVE_COINS);
+    let nf = n as f64;
     let mut s = 0.0;
+    let mut inv_xp_n = [0.0f64; MAX_CURVE_COINS];
     for k in 0..n {
         s += xp[k];
+        inv_xp_n[k] = 1.0 / (xp[k] * nf);
     }
     if s <= 0.0 {
         return 0.0;
     }
-    let nf = n as f64;
+    let ann_s = ann * s;
+    let ann_m1 = ann - 1.0;
+    let nf_p1 = nf + 1.0;
     let mut d = s;
     for _ in 0..MAX_NEWTON_ITERS {
         let mut dp = d;
         for k in 0..n {
-            dp = dp * d / (xp[k] * nf);
+            dp = dp * d * inv_xp_n[k];
         }
         let prev = d;
-        d = (ann * s + dp * nf) * d / ((ann - 1.0) * d + (nf + 1.0) * dp);
+        d = (ann_s + dp * nf) * d / (ann_m1 * d + nf_p1 * dp);
         if (d - prev).abs() <= 1.0e-10 * d {
             break;
         }
@@ -170,11 +181,11 @@ fn stable_y(xp: &[f64; MAX_CURVE_COINS], n: usize, ann: f64, d: f64, i: usize, j
         c = c * d / (xk * nf);
     }
     c = c * d / (ann * nf);
-    let b = s + d / ann;
+    let b_minus_d = s + d / ann - d;
     let mut y = d;
     for _ in 0..MAX_NEWTON_ITERS {
         let prev = y;
-        y = (y * y + c) / (2.0 * y + b - d);
+        y = (y * y + c) / (2.0 * y + b_minus_d);
         if (y - prev).abs() <= 1.0e-10 * y {
             break;
         }
@@ -193,19 +204,25 @@ fn stable_out(
     j: usize,
     x: f64,
 ) -> f64 {
-    if n < 2 || n > MAX_CURVE_COINS || i >= n || j >= n || i == j {
+    if n < 2 || n > MAX_CURVE_COINS || i >= n || j >= n || i == j || !(a_real > 0.0) {
         return 0.0;
     }
     let mut xp = [0.0f64; MAX_CURVE_COINS];
+    let mut ri = 0.0f64;
+    let mut rj = 0.0f64;
     for k in 0..n {
-        xp[k] = u256_to_f64(bal[k]) * u256_to_f64(rates[k]) / E18;
+        let rk = u256_to_f64(rates[k]);
+        if k == i {
+            ri = rk;
+        } else if k == j {
+            rj = rk;
+        }
+        xp[k] = u256_to_f64(bal[k]) * rk / E18;
         if xp[k] <= 0.0 {
             return 0.0;
         }
     }
-    let ri = u256_to_f64(rates[i]);
-    let rj = u256_to_f64(rates[j]);
-    if ri <= 0.0 || rj <= 0.0 || !(a_real > 0.0) {
+    if ri <= 0.0 || rj <= 0.0 {
         return 0.0;
     }
     let ann = a_real * n as f64;
@@ -260,7 +277,11 @@ pub fn quote_f64(pool: &PoolEntry, edge: &Edge, x: f64) -> f64 {
                 }
                 let xe = x * (1.0 - fee);
                 let y = xe / (bi + xe);
-                -bo * ((wi / wo) * (-y).ln_1p()).exp_m1()
+                if wi == wo {
+                    bo * y
+                } else {
+                    -bo * ((wi / wo) * (-y).ln_1p()).exp_m1()
+                }
             }
         }
         PoolData::UniV2(s) => v2_out_f64(s, edge.zero_for_one, x),
@@ -478,6 +499,33 @@ pub fn cl_walk_out_f64(
     if !(s > 0.0) || !(gamma > 0.0) || !(x > 0.0) {
         return 0.0;
     }
+    if n == 0 {
+        let l = liquidity as f64;
+        if !(l > 0.0) {
+            return 0.0;
+        }
+        if zfo {
+            if MIN_SQRT_F > s {
+                return 0.0;
+            }
+            let need = l * (1.0 / MIN_SQRT_F - 1.0 / s) / gamma;
+            if x >= need {
+                return l * (s - MIN_SQRT_F);
+            }
+            let xe = x * gamma;
+            return xe * s * s / (1.0 + xe * s / l);
+        } else {
+            if MAX_SQRT_F < s {
+                return 0.0;
+            }
+            let need = l * (MAX_SQRT_F - s) / gamma;
+            if x >= need {
+                return l * (1.0 / s - 1.0 / MAX_SQRT_F);
+            }
+            let xe = x * gamma;
+            return xe / (s * s + s * xe / l);
+        }
+    }
     let mut liq = liquidity;
     let first_gt = ticks.partition_point(|t| t.tick <= tick);
     let mut cursor: isize = if zfo { first_gt as isize - 1 } else { first_gt as isize };
@@ -492,7 +540,7 @@ pub fn cl_walk_out_f64(
             (MAX_TICK_F, false)
         };
         let tn = tn.clamp(MIN_TICK_F, MAX_TICK_F);
-        let mut st = sqrt_at_tick_f64(tn);
+        let mut st = if init { sqrt_at_tick_f64(tn) } else if zfo { MIN_SQRT_F } else { MAX_SQRT_F };
         // A stale tick on the wrong side of the price would run the step backwards (exact code stops there).
         if zfo && st > s {
             if st > s * (1.0 + 1.0e-12) {
@@ -589,7 +637,7 @@ pub fn cl_walk_state_f64(
             (MAX_TICK_F, false)
         };
         let tn = tn.clamp(MIN_TICK_F, MAX_TICK_F);
-        let mut st = sqrt_at_tick_f64(tn);
+        let mut st = if init { sqrt_at_tick_f64(tn) } else if zfo { MIN_SQRT_F } else { MAX_SQRT_F };
         if zfo && st > s {
             if st > s * (1.0 + 1.0e-12) {
                 break;
@@ -665,9 +713,11 @@ pub fn cl_walk_state_f64(
 
 const MIN_TICK_F: i32 = -887_272;
 const MAX_TICK_F: i32 = 887_272;
+const MIN_SQRT_F: f64 = 5.421214631044935e-20;
+const MAX_SQRT_F: f64 = 1.8446050711097758e+19;
 
 #[inline]
-fn view_ticks(t: &[TickEntry; MAX_TICKS_PER_POOL], count: u16) -> &[TickEntry] {
+pub(super) fn view_ticks(t: &[TickEntry; MAX_TICKS_PER_POOL], count: u16) -> &[TickEntry] {
     &t[..(count as usize).min(MAX_TICKS_PER_POOL)]
 }
 
