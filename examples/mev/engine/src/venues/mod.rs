@@ -16,9 +16,36 @@ pub mod univ3;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExactVenueMath;
 
+#[inline]
+fn is_unsupported_balancer(s: &crate::types::BalancerV2State) -> bool {
+    // Reject 2-token 50/50 non-stable pools with sub-5bps fees (non-weighted E-CLP curves).
+    !s.is_stable && s.n_tokens == 2 && s.weights[0] == s.weights[1] && s.swap_fee < U256::from(500_000_000_000_000u64)
+}
+
 impl crate::strategy::VenueMath for ExactVenueMath {
     #[inline]
     fn quote(&self, pool: &PoolEntry, edge: &Edge, amount_in: U256) -> U256 {
+        if let PoolData::BalancerV2(s) = &pool.data {
+            if is_unsupported_balancer(s) {
+                return U256::ZERO;
+            }
+            if !s.is_stable {
+                let (i, j) = (edge.coin_i as usize, edge.coin_j as usize);
+                if i >= s.n_tokens as usize || j >= s.n_tokens as usize {
+                    return U256::ZERO;
+                }
+                // Weighted pool max-in ratio (BAL#304): amount_in <= 30% of balance_in.
+                if amount_in.saturating_mul(U256::from(10u64)) > s.balances[i].saturating_mul(U256::from(3u64)) {
+                    return U256::ZERO;
+                }
+                let out = quote_pool(pool, edge, amount_in);
+                // Weighted pool max-out ratio (BAL#305): amount_out <= 30% of balance_out.
+                if out.saturating_mul(U256::from(10u64)) > s.balances[j].saturating_mul(U256::from(3u64)) {
+                    return U256::ZERO;
+                }
+                return out;
+            }
+        }
         quote_pool(pool, edge, amount_in)
     }
 
@@ -29,6 +56,11 @@ impl crate::strategy::VenueMath for ExactVenueMath {
 
     #[inline]
     fn spot_neg_log_rate(&self, pool: &PoolEntry, edge: &Edge) -> f64 {
+        if let PoolData::BalancerV2(s) = &pool.data {
+            if is_unsupported_balancer(s) {
+                return crate::strategy::DEAD_EDGE_COST;
+            }
+        }
         // Filter dust V2 pools (< 0.05 WETH or tiny reserves) so illiquid pools never distort Bellman-Ford/beam.
         let dust_v2 = match &pool.data {
             PoolData::UniV2(v2) => Some(v2),

@@ -568,17 +568,19 @@ fn search_candidates<M: VenueMath>(graph: &PoolGraph, math: &M, p: &StrategyPara
     let tc = graph.token_count;
     let thr = p.min_neg_log_threshold;
     let maxh = p.max_hops as usize;
+    let deep = (p.max_cycles_per_tx as usize).min(MAX_CYCLES_PER_PLAN) * 4 > MAX_STEPS_PER_TX;
+    let top_k = if deep { 8 } else { 4 };
     assert!((weth.0 as usize) < tc);
-    prepare_weth_maps(graph, arena, weth);
+    prepare_weth_maps(graph, arena, weth, top_k);
     if p.enable_direct {
-        direct_scan(graph, math, arena, weth, thr, maxh, is_spot);
+        direct_scan(graph, math, arena, weth, thr, maxh, top_k, is_spot);
     }
     let need_bk = (p.enable_beam || has_touched) && maxh >= 3;
     if need_bk {
         backward_potentials(graph, arena, weth, maxh);
     }
     if has_touched {
-        touched_scan(graph, math, arena, weth, thr, maxh, is_spot);
+        touched_scan(graph, math, arena, weth, thr, maxh, deep, is_spot);
     }
     if p.enable_bellman {
         layered_bellman_ford(graph, math, arena, weth, thr, maxh, is_spot);
@@ -590,14 +592,16 @@ fn search_candidates<M: VenueMath>(graph: &PoolGraph, math: &M, p: &StrategyPara
 
 /// One pass over all edges: best direct WETH->token edge (fwd1) and the two best token->WETH edges
 /// over distinct pools (back1/back2).
-fn prepare_weth_maps(graph: &PoolGraph, arena: &mut SearchArena, weth: TokenId) {
+fn prepare_weth_maps(graph: &PoolGraph, arena: &mut SearchArena, weth: TokenId, top_k: usize) {
+    assert!((2..=8).contains(&top_k));
+    let last = top_k - 1;
     let tc = graph.token_count;
     for t in 0..tc {
         arena.fwd1[t] = NO_EDGE;
-        arena.fwd_top[t] = [NO_EDGE; 4];
+        arena.fwd_top[t][..top_k].fill(NO_EDGE);
         arena.back1[t] = NO_EDGE;
         arena.back2[t] = NO_EDGE;
-        arena.back_top[t] = [NO_EDGE; 4];
+        arena.back_top[t][..top_k].fill(NO_EDGE);
     }
     for i in 0..graph.edge_count {
         let e = &graph.edges[i];
@@ -609,7 +613,7 @@ fn prepare_weth_maps(graph: &PoolGraph, arena: &mut SearchArena, weth: TokenId) 
             let t = e.to_token.0 as usize;
             let slots = &mut arena.fwd_top[t];
             let mut same_pos = None;
-            for k in 0..4 {
+            for k in 0..top_k {
                 if slots[k] != NO_EDGE && graph.edges[slots[k] as usize].pool_id == e.pool_id {
                     same_pos = Some(k);
                     break;
@@ -624,9 +628,9 @@ fn prepare_weth_maps(graph: &PoolGraph, arena: &mut SearchArena, weth: TokenId) 
                         k -= 1;
                     }
                 }
-            } else if slots[3] == NO_EDGE || ec < arena.eff[slots[3] as usize] {
-                slots[3] = i as u16;
-                let mut k = 3;
+            } else if slots[last] == NO_EDGE || ec < arena.eff[slots[last] as usize] {
+                slots[last] = i as u16;
+                let mut k = last;
                 while k > 0 && (slots[k - 1] == NO_EDGE || arena.eff[slots[k] as usize] < arena.eff[slots[k - 1] as usize]) {
                     slots.swap(k, k - 1);
                     k -= 1;
@@ -637,7 +641,7 @@ fn prepare_weth_maps(graph: &PoolGraph, arena: &mut SearchArena, weth: TokenId) 
             let t = e.from_token.0 as usize;
             let slots = &mut arena.back_top[t];
             let mut same_pos = None;
-            for k in 0..4 {
+            for k in 0..top_k {
                 if slots[k] != NO_EDGE && graph.edges[slots[k] as usize].pool_id == e.pool_id {
                     same_pos = Some(k);
                     break;
@@ -652,9 +656,9 @@ fn prepare_weth_maps(graph: &PoolGraph, arena: &mut SearchArena, weth: TokenId) 
                         k -= 1;
                     }
                 }
-            } else if slots[3] == NO_EDGE || ec < arena.eff[slots[3] as usize] {
-                slots[3] = i as u16;
-                let mut k = 3;
+            } else if slots[last] == NO_EDGE || ec < arena.eff[slots[last] as usize] {
+                slots[last] = i as u16;
+                let mut k = last;
                 while k > 0 && (slots[k - 1] == NO_EDGE || arena.eff[slots[k] as usize] < arena.eff[slots[k - 1] as usize]) {
                     slots.swap(k, k - 1);
                     k -= 1;
@@ -723,7 +727,7 @@ fn spfa_converged(graph: &PoolGraph, arena: &mut SearchArena) -> bool {
 }
 
 /// Direct 2-hop (WETH->A->WETH) and 3-hop (WETH->A->B->WETH) scans: the classic single-swap backruns.
-fn direct_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchArena, weth: TokenId, thr: f64, maxh: usize, is_spot: bool) {
+fn direct_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchArena, weth: TokenId, thr: f64, maxh: usize, top_k: usize, is_spot: bool) {
     let adj_w = graph.outgoing_edges(weth);
     for &e1i in adj_w {
         let e1 = &graph.edges[e1i as usize];
@@ -748,8 +752,7 @@ fn direct_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchAren
                 continue;
             }
             let b = e2.to_token.0 as usize;
-            let btop = arena.back_top[b];
-            for &be in &btop {
+            for &be in &arena.back_top[b][..top_k] {
                 if be == NO_EDGE || !(c2 + arena.eff[be as usize] < -thr) {
                     break;
                 }
@@ -806,19 +809,22 @@ fn backward_potentials(graph: &PoolGraph, arena: &mut SearchArena, weth: TokenId
 
 /// Cycles through edges of pools touched this block: WETH -> u -(touched)-> v -> ... -> WETH,
 /// pairing the top distinct WETH->u entry pools with both direct top v->WETH exits and the backward-potential path.
-fn touched_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchArena, weth: TokenId, thr: f64, maxh: usize, is_spot: bool) {
+fn touched_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchArena, weth: TokenId, thr: f64, maxh: usize, deep: bool, is_spot: bool) {
     let mut tmp = [0u16; MAX_HOPS];
+    let max_entries = if deep { 4 } else { 3 };
+    let max_exits = if deep { 6 } else { 3 };
     for i in 0..graph.edge_count {
         let e = &graph.edges[i];
         if !usable(e, arena.eff[i]) || !arena.touched_mark[e.pool_id.0 as usize] {
             continue;
         }
-        let entries: [u16; 4] = if e.from_token == weth {
-            [NO_EDGE; 4]
+        const WETH_ENTRY: [u16; 1] = [NO_EDGE];
+        let entries: &[u16] = if e.from_token == weth {
+            &WETH_ENTRY
         } else {
-            arena.fwd_top[e.from_token.0 as usize]
+            &arena.fwd_top[e.from_token.0 as usize][..max_entries]
         };
-        let entry_cnt = if e.from_token == weth { 1 } else { 3 };
+        let entry_cnt = entries.len();
         for ei_slot in 0..entry_cnt {
             let mut n = 0usize;
             if e.from_token != weth {
@@ -838,10 +844,9 @@ fn touched_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchAre
                 consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &tmp[..n], thr, is_spot);
                 continue;
             }
-            // Direct exits v -> WETH over top 3 distinct pools
+            // Direct exits v -> WETH over top distinct pools
             if n < maxh {
-                let btop = arena.back_top[e.to_token.0 as usize];
-                for &be in &btop[..3] {
+                for &be in &arena.back_top[e.to_token.0 as usize][..max_exits] {
                     if be == NO_EDGE {
                         break;
                     }
