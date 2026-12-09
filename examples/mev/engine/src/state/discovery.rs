@@ -609,19 +609,22 @@ fn hydrate_v3(rpc: &ChainRpc, block: u64, cfg: &DiscoveryConfig, cands: &[&Candi
         let wp = (tick.div_euclid(sp)) >> 8;
         pend.push(V3Pending { c, t0, t1, fee: fee as u32, spacing: sp, tick, sqrt, liq: lq, wp });
     }
-    // Bitmap words around the current tick.
-    let k = cfg.tick_words.clamp(0, 16);
+    // Bitmap words around the current tick (wider for narrow tick spacings such as 1-bps pools).
     let mut reqs = Vec::new();
+    let mut spans: Vec<(usize, i32)> = Vec::with_capacity(pend.len());
     for p in &pend {
+        let k = cl_tick_words(cfg.tick_words, p.spacing);
+        let start = reqs.len();
         for d in -k..=k {
             reqs.push((p.c.addr, sel1("tickBitmap(int16)", signed(i64::from(p.wp + d)))));
         }
+        spans.push((start, k));
     }
     let words = rpc.calls(block, &reqs);
-    let stride = (2 * k + 1) as usize;
     let mut tick_lists: Vec<Vec<i32>> = Vec::new();
-    for (i, p) in pend.iter().enumerate() {
-        let ws: Vec<(i32, U256)> = (0..stride).filter_map(|j| words[i * stride + j].as_deref().and_then(|o| word(o, 0)).map(|w| (p.wp - k + j as i32, w))).collect();
+    for (p, &(start, k)) in pend.iter().zip(&spans) {
+        let stride = (2 * k + 1) as usize;
+        let ws: Vec<(i32, U256)> = (0..stride).filter_map(|j| words[start + j].as_deref().and_then(|o| word(o, 0)).map(|w| (p.wp - k + j as i32, w))).collect();
         tick_lists.push(pick_ticks(p.tick, p.spacing, &ws));
     }
     // Tick infos.
@@ -802,18 +805,21 @@ fn hydrate_v4(rpc: &ChainRpc, block: u64, cfg: &DiscoveryConfig, cands: &[&Candi
         let eff_fee = lp_fee.saturating_add(proto_max).min(999_999);
         pend.push(P { c, init, base: v4_state_slot(c.id), sqrt, tick, lp_fee: eff_fee, liq, wp: init_wp(tick, init.spacing) });
     }
-    let k = cfg.tick_words.clamp(0, 16);
     let mut reqs = Vec::new();
+    let mut spans: Vec<(usize, i32)> = Vec::with_capacity(pend.len());
     for p in &pend {
+        let k = cl_tick_words(cfg.tick_words, p.init.spacing);
+        let start = reqs.len();
         for d in -k..=k {
             reqs.push((addrs::UNI_V4_POOL_MANAGER, mapping_slot(signed(i64::from(p.wp + d)), p.base + U256::from(5))));
         }
+        spans.push((start, k));
     }
     let words = rpc.slots(block, &reqs);
-    let stride = (2 * k + 1) as usize;
     let mut tick_lists = Vec::new();
-    for (i, p) in pend.iter().enumerate() {
-        let ws: Vec<(i32, U256)> = (0..stride).filter_map(|j| words[i * stride + j].map(|w| (p.wp - k + j as i32, w))).collect();
+    for (p, &(start, k)) in pend.iter().zip(&spans) {
+        let stride = (2 * k + 1) as usize;
+        let ws: Vec<(i32, U256)> = (0..stride).filter_map(|j| words[start + j].map(|w| (p.wp - k + j as i32, w))).collect();
         tick_lists.push(pick_ticks(p.tick, p.init.spacing, &ws));
     }
     let mut reqs = Vec::new();
@@ -850,6 +856,160 @@ fn hydrate_v4(rpc: &ChainRpc, block: u64, cfg: &DiscoveryConfig, cands: &[&Candi
 
 fn init_wp(tick: i32, spacing: i32) -> i32 {
     tick.div_euclid(spacing) >> 8
+}
+
+/// Bitmap half-width in words scaled by tick spacing so narrow-spacing pools (e.g. 1-bps)
+/// cover large price moves without falling off the edge of the cached tick window.
+fn cl_tick_words(base_k: i32, spacing: i32) -> i32 {
+    let min_k = if spacing <= 1 {
+        12
+    } else if spacing <= 10 {
+        6
+    } else {
+        base_k
+    };
+    base_k.max(min_k).clamp(0, 16)
+}
+
+fn cl_needs_tick_refresh(tick: i32, spacing: i32, liquidity: u128, ticks: &[TickEntry], tick_count: u16) -> bool {
+    if spacing <= 0 {
+        return false;
+    }
+    let tc = tick_count as usize;
+    assert!(tc <= ticks.len());
+    if tc == 0 {
+        return liquidity > 0;
+    }
+    let lo = ticks[0].tick;
+    let hi = ticks[tc - 1].tick;
+    let margin = spacing.saturating_mul(4).max(if spacing <= 1 { 128 } else { 0 });
+    tick <= lo.saturating_add(margin) || tick >= hi.saturating_sub(margin)
+}
+
+/// Refreshes the initialized-tick cache on any touched UniV3 / UniV4 pool whose active tick
+/// escaped (or approached the boundary of) its hydrated tick window. Performs zero RPC calls
+/// when all touched pools remain inside their cached windows.
+pub fn refresh_out_of_window_cl_ticks(
+    rpc: &ChainRpc,
+    block: u64,
+    graph: &mut PoolGraph,
+    touched: &[PoolId],
+) -> usize {
+    let mut v3_targets: Vec<(PoolId, Address, i32, i32, i32, i32)> = Vec::new();
+    let mut v4_targets: Vec<(PoolId, U256, i32, i32, i32, i32)> = Vec::new();
+
+    for &pid in touched {
+        let Some(Some(entry)) = graph.pools.get(pid.0 as usize) else { continue };
+        match &entry.data {
+            PoolData::UniV3(s) if cl_needs_tick_refresh(s.tick, s.tick_spacing, s.liquidity, &s.ticks, s.tick_count) => {
+                let k = if s.tick_spacing <= 1 { 16 } else if s.tick_spacing <= 10 { 8 } else { 4 };
+                v3_targets.push((pid, entry.address, s.tick, s.tick_spacing, init_wp(s.tick, s.tick_spacing), k));
+            }
+            PoolData::UniV4(s) if cl_needs_tick_refresh(s.tick, s.tick_spacing, s.liquidity, &s.ticks, s.tick_count) => {
+                let k = if s.tick_spacing <= 1 { 16 } else if s.tick_spacing <= 10 { 8 } else { 4 };
+                v4_targets.push((pid, v4_state_slot(s.pool_id), s.tick, s.tick_spacing, init_wp(s.tick, s.tick_spacing), k));
+            }
+            _ => {}
+        }
+    }
+
+    if v3_targets.is_empty() && v4_targets.is_empty() {
+        return 0;
+    }
+
+    let mut refreshed = 0usize;
+
+    if !v3_targets.is_empty() {
+        let mut bm_reqs = Vec::new();
+        let mut spans = Vec::with_capacity(v3_targets.len());
+        for &(_, addr, _, _, wp, k) in &v3_targets {
+            let start = bm_reqs.len();
+            for d in -k..=k {
+                bm_reqs.push((addr, sel1("tickBitmap(int16)", signed(i64::from(wp + d)))));
+            }
+            spans.push((start, k));
+        }
+        let words = rpc.calls(block, &bm_reqs);
+        let mut tick_lists: Vec<Vec<i32>> = Vec::with_capacity(v3_targets.len());
+        let mut info_reqs = Vec::new();
+        for (&(_, addr, tick, spacing, wp, _), &(start, k)) in v3_targets.iter().zip(&spans) {
+            let stride = (2 * k + 1) as usize;
+            let ws: Vec<(i32, U256)> = (0..stride)
+                .filter_map(|j| words[start + j].as_deref().and_then(|o| word(o, 0)).map(|w| (wp - k + j as i32, w)))
+                .collect();
+            let ts = pick_ticks(tick, spacing, &ws);
+            for &t in &ts {
+                info_reqs.push((addr, sel1("ticks(int24)", signed(i64::from(t)))));
+            }
+            tick_lists.push(ts);
+        }
+        let infos = rpc.calls(block, &info_reqs);
+        let mut at = 0usize;
+        for (&(pid, _, _, _, _, _), ts) in v3_targets.iter().zip(&tick_lists) {
+            let mut entries = Vec::with_capacity(ts.len());
+            let mut ok = true;
+            for &t in ts {
+                match infos[at].as_deref().and_then(|o| i128_word(o, 1)) {
+                    Some(net) => entries.push((t, net)),
+                    None => ok = false,
+                }
+                at += 1;
+            }
+            if ok && !entries.is_empty() {
+                if let PoolData::UniV3(s) = &mut graph.pool_mut(pid).data {
+                    fill_ticks(&mut s.ticks, &mut s.tick_count, &entries);
+                    refreshed += 1;
+                }
+            }
+        }
+    }
+
+    if !v4_targets.is_empty() {
+        let mut bm_reqs = Vec::new();
+        let mut spans = Vec::with_capacity(v4_targets.len());
+        for &(_, base, _, _, wp, k) in &v4_targets {
+            let start = bm_reqs.len();
+            for d in -k..=k {
+                bm_reqs.push((addrs::UNI_V4_POOL_MANAGER, mapping_slot(signed(i64::from(wp + d)), base + U256::from(5))));
+            }
+            spans.push((start, k));
+        }
+        let words = rpc.slots(block, &bm_reqs);
+        let mut tick_lists: Vec<Vec<i32>> = Vec::with_capacity(v4_targets.len());
+        let mut info_reqs = Vec::new();
+        for (&(_, base, tick, spacing, wp, _), &(start, k)) in v4_targets.iter().zip(&spans) {
+            let stride = (2 * k + 1) as usize;
+            let ws: Vec<(i32, U256)> = (0..stride)
+                .filter_map(|j| words[start + j].map(|w| (wp - k + j as i32, w)))
+                .collect();
+            let ts = pick_ticks(tick, spacing, &ws);
+            for &t in &ts {
+                info_reqs.push((addrs::UNI_V4_POOL_MANAGER, mapping_slot(signed(i64::from(t)), base + U256::from(4))));
+            }
+            tick_lists.push(ts);
+        }
+        let infos = rpc.slots(block, &info_reqs);
+        let mut at = 0usize;
+        for (&(pid, _, _, _, _, _), ts) in v4_targets.iter().zip(&tick_lists) {
+            let mut entries = Vec::with_capacity(ts.len());
+            let mut ok = true;
+            for &t in ts {
+                match infos[at] {
+                    Some(v) => entries.push((t, i128::from_be_bytes(v.to_be_bytes::<32>()[..16].try_into().expect("16 bytes")))),
+                    None => ok = false,
+                }
+                at += 1;
+            }
+            if ok && !entries.is_empty() {
+                if let PoolData::UniV4(s) = &mut graph.pool_mut(pid).data {
+                    fill_ticks(&mut s.ticks, &mut s.tick_count, &entries);
+                    refreshed += 1;
+                }
+            }
+        }
+    }
+
+    refreshed
 }
 
 fn hydrate_vault(rpc: &ChainRpc, block: u64, cands: &[&Candidate]) -> Vec<Raw> {
@@ -1266,4 +1426,31 @@ pub fn load_or_discover(rpc: &ChainRpc, dir: &Path, cfg: &DiscoveryConfig, max_a
     let (graph, block) = discover(rpc, Some(head.saturating_sub(1)), cfg)?;
     save_snapshot(&graph, block, &snapshot_path(dir, block))?;
     Ok(Hydrated { graph, block, from_snapshot: false, elapsed_ms: t.elapsed().as_millis() as u64 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cl_needs_tick_refresh, cl_tick_words};
+    use crate::types::TickEntry;
+
+    #[test]
+    fn cl_tick_words_scales_for_narrow_spacing() {
+        assert_eq!(cl_tick_words(3, 1), 12);
+        assert_eq!(cl_tick_words(3, 10), 6);
+        assert_eq!(cl_tick_words(3, 60), 3);
+        assert_eq!(cl_tick_words(20, 1), 16);
+    }
+
+    #[test]
+    fn cl_needs_tick_refresh_detects_boundary_and_escape() {
+        let mut ticks = [TickEntry { tick: 0, liquidity_net: 0 }; 8];
+        ticks[0].tick = -500;
+        ticks[1].tick = 500;
+        assert!(!cl_needs_tick_refresh(0, 1, 1000, &ticks, 2));
+        assert!(cl_needs_tick_refresh(-400, 1, 1000, &ticks, 2));
+        assert!(cl_needs_tick_refresh(600, 1, 0, &ticks, 2));
+        assert!(!cl_needs_tick_refresh(0, 1, 0, &ticks, 0));
+        assert!(cl_needs_tick_refresh(0, 1, 1000, &ticks, 0));
+        assert!(!cl_needs_tick_refresh(0, 0, 1000, &ticks, 2));
+    }
 }

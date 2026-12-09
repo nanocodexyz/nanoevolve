@@ -509,6 +509,9 @@ fn cmd_backtest(a: &Args) -> Result<(), String> {
         let _ = replay::replay_block(&backend, &data, |info, logs, cache| {
             updater.apply_logs_into(&mut graph, logs, &mut upd);
             if upd.count > 0 {
+                if info.index <= trigger_idx {
+                    discovery::refresh_out_of_window_cl_ticks(&rpc, sc.block - 1, &mut graph, upd.touched_pools());
+                }
                 strategy::refresh_pool_edges(&mut graph, &math, upd.touched_pools());
             }
             if info.index < trigger_idx {
@@ -665,6 +668,7 @@ fn cmd_shadow(a: &Args) -> Result<(), String> {
             if upd.count == 0 {
                 return Next::Continue;
             }
+            discovery::refresh_out_of_window_cl_ticks(&rpc, n - 1, &mut graph, upd.touched_pools());
             strategy::refresh_pool_edges(&mut graph, &math, upd.touched_pools());
             let mut ctx = PlanContext {
                 block_number: n,
@@ -959,6 +963,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         let mut upd = UpdateResult::default();
         updater.apply_logs_into(&mut graph, &swap_logs, &mut upd);
         if upd.count > 0 {
+            discovery::refresh_out_of_window_cl_ticks(&rpc, head, &mut graph, upd.touched_pools());
             strategy::refresh_pool_edges(&mut graph, &math, upd.touched_pools());
         }
 
@@ -1149,7 +1154,8 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                         continue;
                     }
 
-                    // Refresh edges for victim-touched pools and plan on isolated victim_graph
+                    // Refresh out-of-window CL ticks and edges for touched pools, then plan on isolated graph
+                    discovery::refresh_out_of_window_cl_ticks(&rpc, head, &mut victim_graph, victim_upd.touched_pools());
                     strategy::refresh_pool_edges(&mut victim_graph, &math, victim_upd.touched_pools());
                     let mut victim_ctx = PlanContext {
                         block_number: head + 1,
