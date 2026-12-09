@@ -419,8 +419,8 @@ fn verify_plan_on_evm2(
                     }
                 }
             }
-            // If full size reverted (e.g. tick boundary / fee difference), try 50% and 25% scale!
-            for scale_num in [50u128, 25u128] {
+            // If full size reverted (e.g. tick boundary / fee difference), try progressive scale-downs.
+            for scale_num in [95u128, 85u128, 70u128, 50u128, 25u128] {
                 let mut scaled = route;
                 scaled.amount_in = scaled.amount_in * U256::from(scale_num) / U256::from(100u128);
                 for s in 0..scaled.step_count {
