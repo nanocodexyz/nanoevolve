@@ -217,7 +217,7 @@ pub struct ReceiptInfo {
 // PhantomTobCache: zero-alloc skip cache for failing TOB routes until touched
 // ---------------------------------------------------------------------------
 
-pub const PHANTOM_TOB_CAP: usize = 16;
+pub const PHANTOM_TOB_CAP: usize = 64;
 pub const PHANTOM_TOB_POOLS: usize = 16;
 
 #[derive(Clone, Copy, Debug)]

@@ -399,6 +399,7 @@ pub struct SearchArena {
     pub bk_hops: [u8; MAX_TOKENS],
     // --- WETH adjacency helpers for the direct 2/3-hop scans ---
     pub fwd1: [u16; MAX_TOKENS],
+    pub fwd_top: [[u16; 4]; MAX_TOKENS],
     pub back1: [u16; MAX_TOKENS],
     pub back2: [u16; MAX_TOKENS],
     pub back_top: [[u16; 4]; MAX_TOKENS],
@@ -447,6 +448,7 @@ impl SearchArena {
             bk_edge: [NO_EDGE; MAX_TOKENS],
             bk_hops: [0; MAX_TOKENS],
             fwd1: [NO_EDGE; MAX_TOKENS],
+            fwd_top: [[NO_EDGE; 4]; MAX_TOKENS],
             back1: [NO_EDGE; MAX_TOKENS],
             back2: [NO_EDGE; MAX_TOKENS],
             back_top: [[NO_EDGE; 4]; MAX_TOKENS],
