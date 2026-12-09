@@ -702,7 +702,7 @@ async fn fetch_account<N: Network>(
     Ok(account_from_parts(balance, nonce, code))
 }
 
-pub(crate) fn account_from_parts(balance: U256, nonce: u64, code: Bytes) -> Option<AccountInfo> {
+pub fn account_from_parts(balance: U256, nonce: u64, code: Bytes) -> Option<AccountInfo> {
     if balance.is_zero() && nonce == 0 && code.is_empty() {
         return None;
     }
@@ -822,7 +822,7 @@ impl<N: Network> SharedBackend<N> {
 
     /// Pins later fetches to `block` and clears the cache, after every request sent before it,
     /// and waits until it is done.
-    pub(crate) fn repin(&self, block: BlockId) -> ForkResult<()> {
+    pub fn repin(&self, block: BlockId) -> ForkResult<()> {
         self.request(|sender| BackendRequest::Repin(block, sender))
     }
 

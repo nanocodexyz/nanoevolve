@@ -5,7 +5,50 @@
 //! after startup, every loop is bounded, and every invariant is asserted.
 
 use crate::limits::{MAX_SEEN_PENDING, MAX_PENDING_PER_POLL, MAX_VICTIM_TOUCHED_POOLS};
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, address, map::AddressSet};
+
+/// High-volume Ethereum mainnet DEX routers, aggregators, and trading bots whose pending
+/// transactions are most likely to move tracked DEX pools.
+pub fn default_dex_routers() -> &'static [Address] {
+    const ROUTERS: &[Address] = &[
+        address!("0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D"), // UniV2 Router02
+        address!("0xE592427A0AEce92De3Edee1F18E0157C05861564"), // UniV3 SwapRouter
+        address!("0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"), // UniV3 SwapRouter02
+        address!("0x3fC91A3afd70395Cd496C647d5a6CC9D4B2b7FAD"), // Uniswap Universal Router
+        address!("0xEf1c6E67703c7BD7107eed8303Fbe6EC2554BF6B"), // Uniswap Universal Router (old)
+        address!("0x66a9893cC07D91D95644AEDD05D03f95e1dBA8Af"), // Uniswap Universal Router v2 (V4)
+        address!("0x1111111254EEB25477B68fb85Ed929f73A960582"), // 1inch AggregationRouterV5
+        address!("0x111111125421cA6dc452d289314280a0f8842A65"), // 1inch AggregationRouterV6
+        address!("0xDef1C0ded9bec7F1a1670819833240f027b25EfF"), // 0x Exchange Proxy
+        address!("0x0000000000001fF3684f28c67538d4D072C22734"), // 0x AllowanceHolder
+        address!("0x9008D19f58AAbD9eD0D60971565AA8510560ab41"), // CoW Protocol Settlement
+        address!("0xDEF171Fe48CF0115B1d80b88dc8eAB59176FEe57"), // ParaSwap Augustus V5
+        address!("0x6A000F20005980200259B80c5102003040001068"), // ParaSwap Augustus V6.2
+        address!("0xCf5540fFFCdC3d510B18bFcA6d2b9987b0772559"), // Odos Router V2
+        address!("0x6131B5fae19EA4f9D964eAc0408E4408b66337b5"), // Kyber MetaAggregationRouterV2
+        address!("0x881D40237659C251811CEC9c364ef91dC08D300C"), // MetaMask Swap Router
+        address!("0xF0d4c12A5768D806021F80a262B4d39d26C58b8D"), // Curve Router NG
+        address!("0xBA12222222228d8Ba445958a75a0704d566BF2C8"), // Balancer V2 Vault
+        address!("0xd9e1cE17f2641f24aE83637ab66a2cca9C378B9F"), // SushiSwap Router
+        address!("0x3328F7f4A1D1C57c35df56bBf0c9dCAFCA309C49"), // BananaGun Router
+        address!("0x80a64c6D7f12C47B7c66c5B4E20E72bc1FCd5d9e"), // Maestro Router2
+    ];
+    ROUTERS
+}
+
+#[inline]
+fn is_plain_erc20_noise(input: &[u8]) -> bool {
+    if input.len() < 4 {
+        return true;
+    }
+    matches!(
+        [input[0], input[1], input[2], input[3]],
+        [0x09, 0x5e, 0xa7, 0xb3] // approve(address,uint256)
+        | [0xa9, 0x05, 0x9c, 0xbb] // transfer(address,uint256)
+        | [0x23, 0xb8, 0x72, 0xdd] // transferFrom(address,address,uint256)
+        | [0xd5, 0x05, 0xac, 0xcf] // permit(...)
+    )
+}
 
 // ---------------------------------------------------------------------------
 // SeenTxRing: static-allocated ring deduplicator
@@ -142,6 +185,65 @@ impl PendingFilter {
             }
             out.hashes[out.count] = *hash;
             out.indices[out.count] = idx;
+            out.count += 1;
+        }
+        assert!(out.count <= MAX_PENDING_PER_POLL);
+    }
+
+    /// Filter pending transactions like [Self::filter], skipping plain ERC20 approve/transfer
+    /// noise and placing transactions targeting `known_targets` (DEX routers, aggregators,
+    /// tracked pools) ahead of generic contract calls so limited per-slot simulation budgets
+    /// focus on real swaps. Zero heap allocations.
+    pub fn filter_prioritized(
+        &self,
+        txs: &[alloy_rpc_types_eth::Transaction],
+        next_basefee: u128,
+        seen: &mut SeenTxRing,
+        known_targets: &AddressSet,
+        out: &mut FilteredPending,
+    ) {
+        use alloy_consensus::Transaction as _;
+        out.count = 0;
+        let mut fallback_hashes = [B256::ZERO; MAX_PENDING_PER_POLL];
+        let mut fallback_indices = [0usize; MAX_PENDING_PER_POLL];
+        let mut fallback_count = 0usize;
+
+        for (idx, tx) in txs.iter().enumerate() {
+            let hash = tx.inner.tx_hash();
+            if *hash == B256::ZERO || !seen.insert_if_new(*hash) {
+                continue;
+            }
+            let Some(to) = tx.inner.inner().to() else {
+                continue;
+            };
+            let input = tx.inner.inner().input();
+            if input.len() < 4 || is_plain_erc20_noise(input) {
+                continue;
+            }
+            if tx.inner.signer() == self.searcher {
+                continue;
+            }
+            if tx.inner.inner().max_fee_per_gas() < next_basefee {
+                continue;
+            }
+            if known_targets.contains(&to) {
+                if out.count < MAX_PENDING_PER_POLL {
+                    out.hashes[out.count] = *hash;
+                    out.indices[out.count] = idx;
+                    out.count += 1;
+                }
+            } else if fallback_count < MAX_PENDING_PER_POLL {
+                fallback_hashes[fallback_count] = *hash;
+                fallback_indices[fallback_count] = idx;
+                fallback_count += 1;
+            }
+        }
+        for fi in 0..fallback_count {
+            if out.count >= MAX_PENDING_PER_POLL {
+                break;
+            }
+            out.hashes[out.count] = fallback_hashes[fi];
+            out.indices[out.count] = fallback_indices[fi];
             out.count += 1;
         }
         assert!(out.count <= MAX_PENDING_PER_POLL);

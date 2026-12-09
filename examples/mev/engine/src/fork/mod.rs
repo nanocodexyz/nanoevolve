@@ -9,7 +9,7 @@ use alloy_provider::network::Ethereum;
 use evm2::evm::{CacheDB, DbRef};
 
 mod backend;
-pub use backend::{AccountFetchPolicy, BackendHandler, BlockingMode, PrefetchStats, SharedBackend};
+pub use backend::{AccountFetchPolicy, BackendHandler, BlockingMode, PrefetchStats, SharedBackend, account_from_parts};
 
 pub mod bal;
 

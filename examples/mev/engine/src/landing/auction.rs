@@ -156,6 +156,13 @@ impl AuctionModel {
         self.share_alpha / total
     }
 
+    /// Override the prior rival bid fraction (clamped to valid bounds).
+    pub fn with_rival_frac(mut self, rf: f64) -> Self {
+        assert!(rf.is_finite(), "rival_frac must be finite");
+        self.rival_frac = rf.clamp(RIVAL_FRAC_MIN, RIVAL_FRAC_MAX);
+        self
+    }
+
     pub fn rival_frac(&self) -> f64 {
         self.rival_frac
     }

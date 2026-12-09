@@ -96,6 +96,7 @@ impl PendingBundleTracker {
             }
 
             let mut found = false;
+            let mut confirmed_hash = B256::ZERO;
             // Reconcile strictly on our own searcher tx (the final tx in a 1-tx TOB or 2-tx [victim, arb] bundle)
             // so a victim landing without our arb never records a false receipt_confirmed.
             if entry.tx_count > 0 {
@@ -126,6 +127,7 @@ impl PendingBundleTracker {
                     guard.record_realized_pnl(ts_secs, real_pnl);
                     confirmed += 1;
                     found = true;
+                    confirmed_hash = our_hash;
                 }
             }
 
@@ -149,6 +151,24 @@ impl PendingBundleTracker {
             self.entries[i] = None;
             assert!(self.count > 0);
             self.count -= 1;
+
+            // If a multi-block submission landed on an earlier target block, release sibling
+            // entries sharing the same signed searcher tx so PnL is never double-counted.
+            if found && confirmed_hash != B256::ZERO {
+                for j in 0..MAX_PENDING_BUNDLES {
+                    let matches_sibling = self.entries[j].as_ref().is_some_and(|e| {
+                        e.tx_count > 0 && e.tx_hashes[(e.tx_count - 1).min(3)] == confirmed_hash
+                    });
+                    if matches_sibling {
+                        if let Some(sib_permit) = self.permits[j].take() {
+                            guard.finish_bundle(sib_permit);
+                        }
+                        self.entries[j] = None;
+                        assert!(self.count > 0);
+                        self.count -= 1;
+                    }
+                }
+            }
         }
 
         (confirmed, missed)
@@ -805,5 +825,47 @@ mod tests {
         assert_eq!(tracker.count(), 0);
         assert_eq!(guard.pending(), 0);
         assert!(total_confirmed + total_missed > 0, "DST exercised bundles");
+    }
+
+    #[test]
+    fn reconcile_multi_block_sibling_dedup() {
+        let dir = TempDir::new("mb_dedup");
+        let mut guard = make_guard(&dir);
+        let mut ledger = Ledger::open(dir.path()).unwrap();
+        let mut tracker = PendingBundleTracker::new();
+        let victim = B256::repeat_byte(0xAA);
+        let our_tx = B256::repeat_byte(0xBB);
+
+        // Submit the same signed backrun tx for head+1 (101) and head+2 (102).
+        let p1 = guard.authorize_send(T0, &make_intent(100), &make_sim(101)).unwrap();
+        let mut i2 = make_intent(100);
+        i2.target_block = 102;
+        let p2 = guard.authorize_send(T0, &i2, &make_sim(102)).unwrap();
+        assert!(tracker.track(p1, PendingBundle {
+            bundle_id: 1, target_block: 101,
+            tx_hashes: [victim, our_tx, B256::ZERO, B256::ZERO], tx_count: 2,
+            expected_net_profit_wei: 1_000, bid_wei: 500, pre_eth_balance: 10_000, pre_weth_balance: 0,
+        }));
+        assert!(tracker.track(p2, PendingBundle {
+            bundle_id: 2, target_block: 102,
+            tx_hashes: [victim, our_tx, B256::ZERO, B256::ZERO], tx_count: 2,
+            expected_net_profit_wei: 1_000, bid_wei: 500, pre_eth_balance: 10_000, pre_weth_balance: 0,
+        }));
+        assert_eq!(tracker.count(), 2);
+        assert_eq!(guard.pending(), 2);
+
+        // Lands on block 101 -> confirms ONCE and releases sibling 102 without double-counting PnL.
+        let (c, m) = tracker.reconcile(101, T0 + 12, &mut guard, &mut ledger, |h| {
+            assert_eq!(*h, our_tx);
+            Some(ReceiptInfo {
+                block_number: 101, tx_success: true, gas_used: 200_000,
+                effective_gas_price_wei: 1_000_000_000, coinbase_bid_wei: 500,
+                post_eth_wei: 11_000, post_weth_wei: 0,
+            })
+        });
+        assert_eq!((c, m), (1, 0));
+        assert_eq!(tracker.count(), 0);
+        assert_eq!(guard.pending(), 0);
+        assert_eq!(ledger.daily_realized_pnl_wei(T0 + 12), 1_000);
     }
 }
