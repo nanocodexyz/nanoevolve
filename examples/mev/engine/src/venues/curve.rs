@@ -357,24 +357,73 @@ pub fn crypto_quote(s: &CurveCryptoState, i: usize, j: usize, dx: U256) -> U256 
     // Back to raw coin-j units: / (price_scale_j * precision_j / 1e18).
     let scale = (u256_f64(s.price_scales[j]) * 1e-18) * u256_f64(s.precisions[j]);
     let mut dy = dy_xp / scale;
-    dy *= 1.0 - s.fee_1e10 as f64 / E10 as f64;
+    // Exact post-swap dynamic fee: f = fee_gamma / (fee_gamma + 1 - K_post),
+    // fee = mid_fee * f + out_fee * (1 - f). Falls back to flat fee_1e10 when unset or
+    // when a custom fork reports fee() outside [mid_fee, out_fee] (e.g. fee overrides).
+    let use_dyn_fee = s.out_fee_1e10 > 0
+        && s.out_fee_1e10 >= s.mid_fee_1e10
+        && s.fee_1e10 <= s.out_fee_1e10
+        && !s.fee_gamma.is_zero();
+    let fee_rate = if use_dyn_fee {
+        let sum_y = s_other + y;
+        let k_post = ((p_other * y * nn) / sum_y.powi(n as i32)).clamp(0.0, 1.0);
+        let fg = u256_f64(s.fee_gamma) * 1e-18;
+        let f = fg / (fg + (1.0 - k_post));
+        let mid = s.mid_fee_1e10 as f64;
+        let out = s.out_fee_1e10 as f64;
+        ((mid * f + out * (1.0 - f)) / E10 as f64).clamp(0.0, 0.99)
+    } else {
+        s.fee_1e10 as f64 / E10 as f64
+    };
+    dy *= 1.0 - fee_rate;
     dy *= 1.0 - F64_HAIRCUT;
     f64_to_u256(dy)
+}
+
+/// True when the invariant D implied by `s.balances`/`s.price_scales` agrees with `s.d`
+/// within 1%. Non-standard CurveCrypto forks whose stored D diverges from the standard
+/// CryptoSwap invariant return false so log/sim updates leave their D untouched.
+pub fn crypto_d_matches(s: &CurveCryptoState) -> bool {
+    let n = (s.n_coins as usize).min(MAX_CURVE_COINS);
+    if n < 2 || s.d.is_zero() || s.gamma.is_zero() {
+        return false;
+    }
+    let Some(xp) = crypto_xp(s, n) else { return false };
+    let d_cur = u256_f64(s.d);
+    if !(d_cur > 0.0) || !d_cur.is_finite() {
+        return false;
+    }
+    let a_eff = crypto_a_eff(s.amp, n);
+    let g = u256_f64(s.gamma) * 1e-18;
+    let d_solved = crypto_solve_d(&xp, n, a_eff, g);
+    d_solved.is_finite() && d_solved > 0.0 && (d_solved - d_cur).abs() <= 0.01 * d_cur
+}
+
+/// Re-solves `s.d` from the pool's current balances and price scales.
+pub fn crypto_recompute_d(s: &mut CurveCryptoState) {
+    let n = (s.n_coins as usize).min(MAX_CURVE_COINS);
+    if n < 2 || s.gamma.is_zero() {
+        return;
+    }
+    if let Some(xp) = crypto_xp(s, n) {
+        let a_eff = crypto_a_eff(s.amp, n);
+        let g = u256_f64(s.gamma) * 1e-18;
+        let d = crypto_solve_d(&xp, n, a_eff, g);
+        if d.is_finite() && d > 0.0 {
+            s.d = f64_to_u256(d);
+        }
+    }
 }
 
 pub fn crypto_apply(s: &mut CurveCryptoState, i: usize, j: usize, dx: U256, dy: U256) {
     let n = (s.n_coins as usize).min(MAX_CURVE_COINS);
     assert!(i < n && j < n && i != j, "bad coin index");
+    let can_recompute = crypto_d_matches(s);
     s.balances[i] += dx;
     s.balances[j] = s.balances[j].saturating_sub(dy);
-    // Fees accrue to the pool: re-solve D from the new balances.
-    if let (Some(xp), true) = (crypto_xp(s, n), !s.gamma.is_zero()) {
-        let a_eff = crypto_a_eff(s.amp, n);
-        let g = f64::from(s.gamma) / 1e18;
-        let d = crypto_solve_d(&xp, n, a_eff, g);
-        if d.is_finite() && d > 0.0 {
-            s.d = f64_to_u256(d);
-        }
+    // Fees accrue to the pool: re-solve D from the new balances for standard CryptoSwap pools.
+    if can_recompute {
+        crypto_recompute_d(s);
     }
 }
 
@@ -622,10 +671,34 @@ mod tests {
         for (i, j, dx, dy) in cases {
             let ours = f64::from(crypto_quote(&s, i, j, U256::from(dx)));
             let rel = (ours - dy as f64).abs() / dy as f64;
-            // The pool's fee is dynamic (it grows with the post-trade imbalance) while the state carries one
-            // flat fee: the invariant solve itself is exact, the fee model allows 0.2% on a 100k-USD trade.
+            // With flat fee_1e10 fallback (out_fee_1e10 == 0), invariant is exact and fee is within 0.2%.
             assert!(rel < 2e-3, "i={i} j={j} dx={dx}: ours {ours} chain {dy} rel {rel}");
         }
+        assert!(crypto_d_matches(&s), "standard tricrypto D must match invariant");
+        let mut bad = s;
+        bad.d = s.d * u(2) / u(3);
+        assert!(!crypto_d_matches(&bad), "divergent D must be rejected by crypto_d_matches");
+
+        // Dynamic post-swap fee: large imbalanced swap pays higher fee than flat mid_fee.
+        let mut dyn_s = s;
+        dyn_s.mid_fee_1e10 = 2_100_000;
+        dyn_s.out_fee_1e10 = 69_310_000;
+        dyn_s.fee_gamma = U256::from(4_920_000_000_000u64);
+        let q_flat = f64::from(crypto_quote(&s, 2, 0, U256::from(200 * 10u128.pow(18))));
+        let q_dyn = f64::from(crypto_quote(&dyn_s, 2, 0, U256::from(200 * 10u128.pow(18))));
+        assert!(q_dyn > 0.0 && q_dyn < q_flat * 0.997, "large swap should incur higher dynamic fee: dyn={q_dyn} flat={q_flat}");
+
+        // Custom fork where fee() > out_fee() must fall back to fee_1e10 rather than undercharging.
+        let mut custom_fee = s;
+        custom_fee.fee_1e10 = 200_000_000;
+        custom_fee.mid_fee_1e10 = 130_000_000;
+        custom_fee.out_fee_1e10 = 130_000_000;
+        custom_fee.fee_gamma = U256::from(30_000_000_000_000_000u64);
+        let q_custom = f64::from(crypto_quote(&custom_fee, 0, 2, U256::from(1000 * 10u128.pow(6))));
+        let mut flat_only = custom_fee;
+        flat_only.out_fee_1e10 = 0;
+        let q_flat_2pct = f64::from(crypto_quote(&flat_only, 0, 2, U256::from(1000 * 10u128.pow(6))));
+        assert_eq!(q_custom, q_flat_2pct, "fee_1e10 > out_fee_1e10 must fall back to flat fee_1e10");
     }
 
 

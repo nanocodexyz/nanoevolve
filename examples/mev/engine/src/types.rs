@@ -160,6 +160,12 @@ pub struct CurveCryptoState {
     pub amp: U256,
     pub gamma: U256,
     pub fee_1e10: u64,
+    #[serde(default)]
+    pub mid_fee_1e10: u64,
+    #[serde(default)]
+    pub out_fee_1e10: u64,
+    #[serde(default)]
+    pub fee_gamma: U256,
     pub d: U256,
     pub flags: u8,
 }

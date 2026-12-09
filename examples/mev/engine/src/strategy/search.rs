@@ -481,14 +481,14 @@ pub fn plan<M: VenueMath>(
                 let (f_sweeps, f_cap) = if near_cap { (10, 8192) } else { (8, 4096) };
                 let (opt_evals, committed) = reoptimize_selected(graph, ctx, &p, math, &hy, arena, &mut st, 0, f_sweeps, f_cap);
                 evaluated += opt_evals;
+                let freed_steps = st.steps_used < steps_before_opt && st.steps_used + 2 <= MAX_STEPS_PER_TX;
                 if near_cap
                     && committed
-                    && st.steps_used < steps_before_opt
                     && st.applied < st.max_cycles
-                    && st.steps_used + 2 <= MAX_STEPS_PER_TX
                     && st.resizes_left > 0
                 {
-                    for refill in 0..2usize {
+                    let refill_rounds = if freed_steps { 2usize } else { 1usize };
+                    for refill in 0..refill_rounds {
                         let had_touched = ctx.touched_count > 0 || arena.dirty_count > 0;
                         arena.cands.reset_with_bucket_cap(p.max_candidates as usize, 0);
                         for i in 0..arena.dirty_count {
@@ -535,7 +535,7 @@ pub fn plan<M: VenueMath>(
                             let (oe, _) = reoptimize_selected(graph, ctx, &p, math, &hy, arena, &mut st, 0, 8, 4096);
                             evaluated += oe;
                         }
-                        if st.applied >= st.max_cycles || st.steps_used + 2 > MAX_STEPS_PER_TX || st.resizes_left == 0 {
+                        if st.applied >= st.max_cycles || st.resizes_left == 0 || (freed_steps && st.steps_used + 2 > MAX_STEPS_PER_TX) {
                             break;
                         }
                     }
@@ -1539,7 +1539,7 @@ fn stack_cycles<M: VenueMath>(
     let mut stacked_net: i128 = 0;
     let mut epoch = st.epoch;
     let step_bound = max_cycles * 4 > MAX_STEPS_PER_TX;
-    let mut evict_left: usize = if step_bound && reserve_steps == MAX_STEPS_PER_TX { 20 } else { 0 };
+    let mut evict_left: usize = if step_bound { if reserve_steps == MAX_STEPS_PER_TX { 40 } else { 12 } } else { 0 };
     let mut cleared_pools = [PoolId(0); MAX_STEPS_PER_TX];
     let mut cleared_count: usize = 0;
 
@@ -1630,6 +1630,7 @@ fn stack_cycles<M: VenueMath>(
                 graph,
                 ctx,
                 math,
+                fast,
                 arena,
                 &edges,
                 len,
@@ -1724,6 +1725,7 @@ fn try_knapsack_evict<M: VenueMath>(
     graph: &PoolGraph,
     ctx: &PlanContext,
     math: &M,
+    fast: &HybridMath<'_, M>,
     arena: &mut SearchArena,
     cand_edges: &[u16; MAX_HOPS],
     cand_len: usize,
@@ -1778,13 +1780,27 @@ fn try_knapsack_evict<M: VenueMath>(
         old_total_net = old_total_net.saturating_add(ni);
     }
 
-    let mut sets: [(usize, usize, usize, i128, bool); 5] = [(usize::MAX, usize::MAX, usize::MAX, i128::MAX, false); 5];
+    let mut sets: [(usize, usize, usize, i128, bool); 10] = [(usize::MAX, usize::MAX, usize::MAX, i128::MAX, false); 10];
     let mut nsets = 0usize;
+    let push_set = |sets: &mut [(usize, usize, usize, i128, bool); 10], nsets: &mut usize, a: usize, b: usize, c: usize, net: i128, sh: bool| {
+        if *nsets >= sets.len() || a == usize::MAX {
+            return;
+        }
+        for k in 0..*nsets {
+            if sets[k].0 == a && sets[k].1 == b && sets[k].2 == c {
+                return;
+            }
+        }
+        sets[*nsets] = (a, b, c, net, sh);
+        *nsets += 1;
+    };
 
     let mut best1 = usize::MAX;
     let mut best1_net = i128::MAX;
     let mut best1_sh = usize::MAX;
     let mut best1_sh_net = i128::MAX;
+    let mut best1_dens = usize::MAX;
+    let mut best1_dens_score = i128::MAX;
     for i in 0..m {
         if sel_len[i] >= need {
             if sel_net[i] < best1_net {
@@ -1795,15 +1811,29 @@ fn try_knapsack_evict<M: VenueMath>(
                 best1_sh_net = sel_net[i];
                 best1_sh = i;
             }
+            let dens = sel_net[i] / (sel_len[i] as i128).max(1);
+            if dens < best1_dens_score {
+                best1_dens_score = dens;
+                best1_dens = i;
+            }
         }
     }
     if best1 != usize::MAX {
-        sets[nsets] = (best1, usize::MAX, usize::MAX, best1_net, shares_cand[best1]);
-        nsets += 1;
+        push_set(&mut sets, &mut nsets, best1, usize::MAX, usize::MAX, best1_net, shares_cand[best1]);
     }
-    if best1_sh != usize::MAX && best1_sh != best1 {
-        sets[nsets] = (best1_sh, usize::MAX, usize::MAX, best1_sh_net, true);
-        nsets += 1;
+    if best1_sh != usize::MAX {
+        push_set(&mut sets, &mut nsets, best1_sh, usize::MAX, usize::MAX, best1_sh_net, true);
+    }
+    if best1_dens != usize::MAX {
+        push_set(&mut sets, &mut nsets, best1_dens, usize::MAX, usize::MAX, sel_net[best1_dens], shares_cand[best1_dens]);
+    }
+    // Also consider up to 2 additional shared-pool single-cycle victims (e.g. a larger cycle draining cand's pool).
+    let mut extra_sh = 0usize;
+    for i in 0..m {
+        if shares_cand[i] && sel_len[i] >= need && i != best1 && i != best1_sh && extra_sh < 2 {
+            push_set(&mut sets, &mut nsets, i, usize::MAX, usize::MAX, sel_net[i], true);
+            extra_sh += 1;
+        }
     }
     let mut best2 = (usize::MAX, usize::MAX);
     let mut best2_net = i128::MAX;
@@ -1828,12 +1858,10 @@ fn try_knapsack_evict<M: VenueMath>(
         }
     }
     if best2.0 != usize::MAX && (best1 == usize::MAX || best2_net < best1_net) {
-        sets[nsets] = (best2.0, best2.1, usize::MAX, best2_net, best2_sh);
-        nsets += 1;
+        push_set(&mut sets, &mut nsets, best2.0, best2.1, usize::MAX, best2_net, best2_sh);
     }
-    if best2_cp.0 != usize::MAX && best2_cp != best2 && (best1_sh == usize::MAX || best2_cp_net < best1_sh_net) {
-        sets[nsets] = (best2_cp.0, best2_cp.1, usize::MAX, best2_cp_net, true);
-        nsets += 1;
+    if best2_cp.0 != usize::MAX {
+        push_set(&mut sets, &mut nsets, best2_cp.0, best2_cp.1, usize::MAX, best2_cp_net, true);
     }
     if need >= 5 && m >= 3 {
         // Cheapest 3-cycle eviction (e.g. three 2-hop dust cycles to fit a 6-8 hop cycle).
@@ -1871,8 +1899,7 @@ fn try_knapsack_evict<M: VenueMath>(
             }
         }
         if best3.0 != usize::MAX && best3_net < best1_net.min(best2_net) {
-            sets[nsets] = (best3.0, best3.1, best3.2, best3_net, best3_sh);
-            nsets += 1;
+            push_set(&mut sets, &mut nsets, best3.0, best3.1, best3.2, best3_net, best3_sh);
         }
     }
 
@@ -1883,12 +1910,14 @@ fn try_knapsack_evict<M: VenueMath>(
     let mut win_cand_in = U256::ZERO;
     let mut win_total_net = old_total_net;
 
-    const EVICT_MULTS: [u64; 7] = [50, 75, 100, 140, 200, 300, 500];
+    const EVICT_MULTS_SH: [u64; 12] = [25, 50, 75, 100, 150, 225, 350, 600, 1000, 2000, 4000, 8000];
+    const EVICT_REFINE: [u64; 4] = [75, 88, 114, 133];
 
     for si in 0..nsets {
         let (e1, e2, e3, rem_net, sh) = sets[si];
-        let cap_mult: i128 = if sh { 4 } else { 2 };
-        if rem_net >= cand_net.saturating_mul(cap_mult) {
+        // For non-shared victims, cand cannot grow beyond its current size; for shared victims,
+        // cand was sized on a drained pool and may unlock 10x-100x more profit once the victim is removed.
+        if !sh && rem_net >= cand_net.saturating_mul(2) {
             continue;
         }
         let mut d = 0usize;
@@ -1932,7 +1961,7 @@ fn try_knapsack_evict<M: VenueMath>(
                 let e = &graph.edges[sc.edges[q] as usize];
                 let li = arena.opt_pool_idx[e.pool_id.0 as usize] as usize;
                 let outq = match arena.opt_work[li].as_ref() {
-                    Some(pool) => math.quote(pool, e, amt),
+                    Some(pool) => fast.quote(pool, e, amt),
                     None => U256::ZERO,
                 };
                 leg_outs[q] = outq;
@@ -1950,7 +1979,7 @@ fn try_knapsack_evict<M: VenueMath>(
                     let li = arena.opt_pool_idx[e.pool_id.0 as usize] as usize;
                     let outq = leg_outs[q];
                     if let Some(pool) = arena.opt_work[li].as_mut() {
-                        math.apply(pool, e, cur_in, outq);
+                        fast.apply(pool, e, cur_in, outq);
                     }
                     cur_in = outq;
                 }
@@ -1960,22 +1989,24 @@ fn try_knapsack_evict<M: VenueMath>(
 
         let mut best_c_in = U256::ZERO;
         let mut best_c_net: i128 = 0;
-        let mults: &[u64] = if sh { &EVICT_MULTS } else { &[100] };
+        let mults: &[u64] = if sh { &EVICT_MULTS_SH } else { &[100] };
+        let mut last_try = U256::ZERO;
         for &mul in mults {
             let try_in = if mul == 100 {
                 cand_in
             } else {
                 (cand_in.saturating_mul(U256::from(mul)) / U256::from(100u64)).clamp(min_in, max_in)
             };
-            if try_in.is_zero() {
+            if try_in.is_zero() || try_in == last_try {
                 continue;
             }
+            last_try = try_in;
             let mut amt = try_in;
             for q in 0..cand_len {
                 let e = &graph.edges[cand_edges[q] as usize];
                 let li = arena.opt_pool_idx[e.pool_id.0 as usize] as usize;
                 let outq = match arena.opt_work[li].as_ref() {
-                    Some(pool) => math.quote(pool, e, amt),
+                    Some(pool) => fast.quote(pool, e, amt),
                     None => U256::ZERO,
                 };
                 amt = outq;
@@ -1988,6 +2019,34 @@ fn try_knapsack_evict<M: VenueMath>(
             if amt > try_in && cn > best_c_net {
                 best_c_net = cn;
                 best_c_in = try_in;
+            }
+        }
+        if sh && !best_c_in.is_zero() && total_net.saturating_add(best_c_net.saturating_mul(2)) > win_total_net {
+            let anchor = best_c_in;
+            for &mul in &EVICT_REFINE {
+                let try_in = (anchor.saturating_mul(U256::from(mul)) / U256::from(100u64)).clamp(min_in, max_in);
+                if try_in.is_zero() || try_in == best_c_in {
+                    continue;
+                }
+                let mut amt = try_in;
+                for q in 0..cand_len {
+                    let e = &graph.edges[cand_edges[q] as usize];
+                    let li = arena.opt_pool_idx[e.pool_id.0 as usize] as usize;
+                    let outq = match arena.opt_work[li].as_ref() {
+                        Some(pool) => fast.quote(pool, e, amt),
+                        None => U256::ZERO,
+                    };
+                    amt = outq;
+                    if amt.is_zero() {
+                        break;
+                    }
+                }
+                evals += 1;
+                let cn = profit_wei_i128(try_in, amt).saturating_sub(cand_gas_wei);
+                if amt > try_in && cn > best_c_net {
+                    best_c_net = cn;
+                    best_c_in = try_in;
+                }
             }
         }
 
@@ -2011,19 +2070,40 @@ fn try_knapsack_evict<M: VenueMath>(
         return (evals, false);
     }
 
-    let mut old_dirty = [PoolId(0); MAX_STEPS_PER_TX];
-    let old_dirty_n = arena.dirty_count;
-    for k in 0..old_dirty_n {
-        old_dirty[k] = arena.dirty_pools[k];
-        arena.overlay[old_dirty[k].0 as usize] = None;
+    // Verify exact-math improvement in opt_work BEFORE mutating arena.overlay.
+    let mut d = 0usize;
+    for i in 0..m {
+        if i == win_e1 || i == win_e2 || i == win_e3 {
+            continue;
+        }
+        let sc = &arena.selected[i];
+        for q in 0..(sc.len as usize) {
+            let pid = graph.edges[sc.edges[q] as usize].pool_id;
+            let raw = pid.0 as usize;
+            if arena.opt_pool_idx[raw] == u8::MAX {
+                arena.opt_pool_idx[raw] = d as u8;
+                arena.opt_pids[d] = pid;
+                arena.opt_work[d] = Some(*graph.pool(pid));
+                d += 1;
+            }
+        }
     }
-    arena.dirty_count = 0;
-    *epoch = epoch.saturating_add(1);
+    for q in 0..cand_len {
+        let pid = graph.edges[cand_edges[q] as usize].pool_id;
+        let raw = pid.0 as usize;
+        if arena.opt_pool_idx[raw] == u8::MAX {
+            arena.opt_pool_idx[raw] = d as u8;
+            arena.opt_pids[d] = pid;
+            arena.opt_work[d] = Some(*graph.pool(pid));
+            d += 1;
+        }
+    }
 
     let mut new_sel = [SelectedCycle::EMPTY; MAX_CYCLES_PER_PLAN];
     let mut new_m = 0usize;
     let mut new_steps = 0usize;
     let mut new_stacked: i128 = 0;
+    let mut exact_total_net: i128 = 0;
 
     for i in 0..m {
         if i == win_e1 || i == win_e2 || i == win_e3 {
@@ -2035,7 +2115,11 @@ fn try_knapsack_evict<M: VenueMath>(
         let mut amt = sc.amount_in;
         for q in 0..l {
             let e = &graph.edges[sc.edges[q] as usize];
-            let outq = math.quote(pool_state(graph, &arena.overlay, e.pool_id), e, amt);
+            let li = arena.opt_pool_idx[e.pool_id.0 as usize] as usize;
+            let outq = match arena.opt_work[li].as_ref() {
+                Some(pool) => math.quote(pool, e, amt),
+                None => U256::ZERO,
+            };
             leg_outs[q] = outq;
             amt = outq;
             if amt.is_zero() {
@@ -2047,17 +2131,10 @@ fn try_knapsack_evict<M: VenueMath>(
             let mut cur_in = sc.amount_in;
             for q in 0..l {
                 let e = &graph.edges[sc.edges[q] as usize];
-                let raw = e.pool_id.0 as usize;
+                let li = arena.opt_pool_idx[e.pool_id.0 as usize] as usize;
                 let outq = leg_outs[q];
-                if arena.overlay[raw].is_none() {
-                    assert!(arena.dirty_count < MAX_STEPS_PER_TX);
-                    arena.overlay[raw] = Some(*graph.pool(e.pool_id));
-                    arena.dirty_pools[arena.dirty_count] = e.pool_id;
-                    arena.dirty_count += 1;
-                }
-                if let Some(slot) = arena.overlay[raw].as_mut() {
-                    math.apply(slot, e, cur_in, outq);
-                    arena.pool_epoch[raw] = *epoch;
+                if let Some(pool) = arena.opt_work[li].as_mut() {
+                    math.apply(pool, e, cur_in, outq);
                 }
                 cur_in = outq;
             }
@@ -2065,6 +2142,7 @@ fn try_knapsack_evict<M: VenueMath>(
             new_m += 1;
             new_steps += l;
             new_stacked = new_stacked.saturating_add(profit_wei_i128(sc.amount_in, amt));
+            exact_total_net = exact_total_net.saturating_add(ni);
         }
     }
 
@@ -2072,28 +2150,26 @@ fn try_knapsack_evict<M: VenueMath>(
     let mut amt = win_cand_in;
     for q in 0..cand_len {
         let e = &graph.edges[cand_edges[q] as usize];
-        let outq = math.quote(pool_state(graph, &arena.overlay, e.pool_id), e, amt);
+        let li = arena.opt_pool_idx[e.pool_id.0 as usize] as usize;
+        let outq = match arena.opt_work[li].as_ref() {
+            Some(pool) => math.quote(pool, e, amt),
+            None => U256::ZERO,
+        };
         leg_outs[q] = outq;
         amt = outq;
         if amt.is_zero() {
             break;
         }
     }
-    if amt > win_cand_in {
+    let cand_exact_net = profit_wei_i128(win_cand_in, amt).saturating_sub(cand_gas_wei);
+    if amt > win_cand_in && cand_exact_net > 0 {
         let mut cur_in = win_cand_in;
         for q in 0..cand_len {
             let e = &graph.edges[cand_edges[q] as usize];
-            let raw = e.pool_id.0 as usize;
+            let li = arena.opt_pool_idx[e.pool_id.0 as usize] as usize;
             let outq = leg_outs[q];
-            if arena.overlay[raw].is_none() {
-                assert!(arena.dirty_count < MAX_STEPS_PER_TX);
-                arena.overlay[raw] = Some(*graph.pool(e.pool_id));
-                arena.dirty_pools[arena.dirty_count] = e.pool_id;
-                arena.dirty_count += 1;
-            }
-            if let Some(slot) = arena.overlay[raw].as_mut() {
-                math.apply(slot, e, cur_in, outq);
-                arena.pool_epoch[raw] = *epoch;
+            if let Some(pool) = arena.opt_work[li].as_mut() {
+                math.apply(pool, e, cur_in, outq);
             }
             cur_in = outq;
         }
@@ -2106,6 +2182,47 @@ fn try_knapsack_evict<M: VenueMath>(
         new_m += 1;
         new_steps += cand_len;
         new_stacked = new_stacked.saturating_add(profit_wei_i128(win_cand_in, amt));
+        exact_total_net = exact_total_net.saturating_add(cand_exact_net);
+    }
+
+    if exact_total_net <= old_total_net || new_m == 0 {
+        for k in 0..d {
+            arena.opt_pool_idx[arena.opt_pids[k].0 as usize] = u8::MAX;
+        }
+        return (evals, false);
+    }
+
+    let mut old_dirty = [PoolId(0); MAX_STEPS_PER_TX];
+    let old_dirty_n = arena.dirty_count;
+    for k in 0..old_dirty_n {
+        old_dirty[k] = arena.dirty_pools[k];
+        arena.overlay[old_dirty[k].0 as usize] = None;
+    }
+    arena.dirty_count = 0;
+    *epoch = epoch.saturating_add(1);
+
+    for k in 0..d {
+        let pid = arena.opt_pids[k];
+        let raw = pid.0 as usize;
+        arena.opt_pool_idx[raw] = u8::MAX;
+        // Only mark pools touched by the surviving new_sel cycles as dirty in overlay.
+        let mut used = false;
+        'outer: for i in 0..new_m {
+            let sc = &new_sel[i];
+            for q in 0..(sc.len as usize) {
+                if graph.edges[sc.edges[q] as usize].pool_id == pid {
+                    used = true;
+                    break 'outer;
+                }
+            }
+        }
+        if used {
+            assert!(arena.dirty_count < MAX_STEPS_PER_TX);
+            arena.overlay[raw] = arena.opt_work[k];
+            arena.dirty_pools[arena.dirty_count] = pid;
+            arena.dirty_count += 1;
+            arena.pool_epoch[raw] = *epoch;
+        }
     }
 
     for k in 0..old_dirty_n {
@@ -2821,7 +2938,6 @@ fn reoptimize_selected<M: VenueMath>(
                 let pid = arena.dirty_pools[r];
                 if arena.overlay[pid.0 as usize].is_some() {
                     arena.dirty_pools[w] = pid;
-                    arena.pool_epoch[pid.0 as usize] = new_m as u16;
                     w += 1;
                 }
             }

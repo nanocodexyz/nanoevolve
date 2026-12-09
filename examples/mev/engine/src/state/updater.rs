@@ -459,6 +459,7 @@ impl GraphUpdater {
                     if sold >= n || bought >= n {
                         return None;
                     }
+                    let can_recompute = crate::venues::curve::crypto_d_matches(c);
                     c.balances[sold] = c.balances[sold].saturating_add(amt_in);
                     c.balances[bought] = c.balances[bought].saturating_sub(amt_out);
                     // Tricrypto-NG packs price_scale[0] | price_scale[1] << 128 into the event.
@@ -468,6 +469,9 @@ impl GraphUpdater {
                         let mask = (U256::from(1u8) << 128) - U256::from(1u8);
                         c.price_scales[1] = p & mask;
                         c.price_scales[2] = p >> 128;
+                    }
+                    if can_recompute {
+                        crate::venues::curve::crypto_recompute_d(c);
                     }
                 }
                 _ => return None,

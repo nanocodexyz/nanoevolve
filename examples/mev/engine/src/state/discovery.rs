@@ -81,7 +81,7 @@ pub const COMMUNITY_V3_FACTORY: Address = address!("0x00a38533c68327abe0cc265436
 pub const UNI_V4_POSITION_MANAGER: Address = address!("0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e");
 /// Curve's pseudo address for native ETH.
 pub const CURVE_ETH: Address = address!("0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE");
-const SNAPSHOT_VERSION: u32 = 4;
+const SNAPSHOT_VERSION: u32 = 5;
 const BATCH_SIZE: usize = 100;
 const BATCH_CONCURRENCY: usize = 8;
 const LOG_CHUNK_BLOCKS: u64 = 4;
@@ -1056,7 +1056,7 @@ fn pow10(n: u32) -> U256 {
 
 fn hydrate_curve(rpc: &ChainRpc, block: u64, cands: &[&Candidate]) -> Vec<Raw> {
     // Per pool: coins(0..4), balances(0..4), then the parameter reads.
-    let params = ["A_precise()", "A()", "fee()", "D()", "gamma()", "price_scale()", "stored_rates()"];
+    let params = ["A_precise()", "A()", "fee()", "D()", "gamma()", "price_scale()", "stored_rates()", "mid_fee()", "out_fee()", "fee_gamma()"];
     let per = 4 + 4 + params.len() + 2;
     let mut reqs = Vec::new();
     for c in cands {
@@ -1142,13 +1142,16 @@ fn hydrate_curve(rpc: &ChainRpc, block: u64, cands: &[&Candidate]) -> Vec<Raw> {
                 if !(2..=3).contains(&n) {
                     continue;
                 }
+                let mid_fee_1e10 = rd(7).and_then(|o| word(o, 0)).and_then(|v| u64::try_from(v).ok()).unwrap_or(0);
+                let out_fee_1e10 = rd(8).and_then(|o| word(o, 0)).and_then(|v| u64::try_from(v).ok()).unwrap_or(0);
+                let fee_gamma = rd(9).and_then(|o| word(o, 0)).unwrap_or(U256::ZERO);
                 let mut price_scales = [U256::ZERO; MAX_CURVE_COINS];
                 price_scales[0] = pow10(18);
                 if n == 2 {
-                    let Some(ps1) = ps.or_else(|| rd(7).and_then(|o| word(o, 0))) else { continue };
+                    let Some(ps1) = ps.or_else(|| rd(10).and_then(|o| word(o, 0))) else { continue };
                     price_scales[1] = ps1;
                 } else {
-                    let (Some(p0), Some(p1)) = (rd(7).and_then(|o| word(o, 0)), rd(8).and_then(|o| word(o, 0))) else { continue };
+                    let (Some(p0), Some(p1)) = (rd(10).and_then(|o| word(o, 0)), rd(11).and_then(|o| word(o, 0))) else { continue };
                     price_scales[1] = p0;
                     price_scales[2] = p1;
                 }
@@ -1156,7 +1159,7 @@ fn hydrate_curve(rpc: &ChainRpc, block: u64, cands: &[&Candidate]) -> Vec<Raw> {
                 for i in 0..n {
                     precisions[i] = pow10(18 - u32::from(dec.get(&p.coins[i]).copied().unwrap_or(18)).min(18));
                 }
-                let st = CurveCryptoState { n_coins: n as u8, coins: [TokenId(0); MAX_CURVE_COINS], coin_addrs, balances: bals, price_scales, precisions, amp, gamma, fee_1e10: fee, d, flags: (1 << 1) | (eth_flag << 2) };
+                let st = CurveCryptoState { n_coins: n as u8, coins: [TokenId(0); MAX_CURVE_COINS], coin_addrs, balances: bals, price_scales, precisions, amp, gamma, fee_1e10: fee, mid_fee_1e10, out_fee_1e10, fee_gamma, d, flags: (1 << 1) | (eth_flag << 2) };
                 let mut r = raw2(blank_entry(VenueKind::CurveCrypto, p.c.addr, PoolData::CurveCrypto(st), coin_addrs[0], coin_addrs[1]), p.c.events);
                 r.addrs = coin_addrs;
                 r.n = n;
