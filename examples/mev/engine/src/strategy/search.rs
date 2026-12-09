@@ -24,7 +24,7 @@ const SPFA_EPS: f64 = 1.0e-9;
 const TOUCHED_BONUS: f64 = 1.0e-3;
 /// Hard bound on stacking-loop iterations (>= candidates + resizes + accepts).
 /// Upper bound on search+stack rounds inside one `plan()`.
-const MAX_PASSES: usize = 8;
+const MAX_PASSES: usize = 10;
 /// Stacking progress carried across passes.
 struct StackState {
     applied: usize,
@@ -73,8 +73,9 @@ fn consider<M: VenueMath>(
     weth: TokenId,
     edges: &[u16],
     thr: f64,
-    is_spot: bool,
+    probe_mode: u8,
 ) -> bool {
+    let is_spot = probe_mode == 2;
     let n = edges.len();
     if n < 2 || n > MAX_HOPS {
         return false;
@@ -173,7 +174,11 @@ fn consider<M: VenueMath>(
                 let p4 = U256::from(300_000_000_000_000_000_000u128);
                 let g4 = probe_cycle_ro(graph, overlay, math, edges, p4).saturating_sub(p4);
                 best = best.max(g4);
-                if g4 > g3.saturating_mul(U256::from(2u64)) {
+                if g4 < g3 && arena_cands.accepts(-(3.0 * g3_eth)) {
+                    let pm120 = U256::from(120_000_000_000_000_000_000u128);
+                    let gm120 = probe_cycle_ro(graph, overlay, math, edges, pm120).saturating_sub(pm120);
+                    best = best.max(gm120);
+                } else if g4 > g3.saturating_mul(U256::from(2u64)) {
                     let g4_eth = super::fast_math::u256_to_f64(g4) / 1e18;
                     if arena_cands.accepts(-(3.4 * g4_eth)) {
                         let p5 = U256::from(1_000_000_000_000_000_000_000u128);
@@ -184,8 +189,19 @@ fn consider<M: VenueMath>(
             }
         }
         best
-    } else if !is_spot {
+    } else if probe_mode == 0 {
         return false;
+    } else if probe_mode == 1 {
+        let pm5 = U256::from(500_000_000_000_000_000u128);
+        let gm5 = probe_cycle_ro(graph, overlay, math, edges, pm5).saturating_sub(pm5);
+        if !gm5.is_zero() {
+            gm5
+        } else {
+            let pm = U256::from(250_000_000_000_000_000u128);
+            let gm = probe_cycle_ro(graph, overlay, math, edges, pm).saturating_sub(pm);
+            if gm.is_zero() { return false; }
+            gm
+        }
     } else {
         let ub25 = if cost >= -0.7 { 0.25 * ((-cost).exp() - 1.0) } else { 0.25 };
         let pm = U256::from(250_000_000_000_000_000u128);
@@ -228,7 +244,8 @@ fn consider<M: VenueMath>(
     cand.cost = rank_cost;
     cand.sig = sig;
     cand.edges[..n].copy_from_slice(edges);
-    arena_cands.insert(cand)
+    let bucket = ((pools[0] as u32) << 16) | (pools[n - 1] as u32);
+    arena_cands.insert_bucketed(cand, bucket)
 }
 
 pub fn plan<M: VenueMath>(
@@ -277,10 +294,11 @@ pub fn plan<M: VenueMath>(
             // - Round 1 (only when Round 0 stacked cycles): post-overlay 5 WETH scale pass so dust pools cannot
             //   hide newly exposed medium/deep arbs; skipped with zero overhead on small/noisy blocks.
             // - Subsequent rounds: spot discovery with dirty-edge repricing fills remaining steps to MAX_STEPS_PER_TX.
-            const ROUND0_SCALES: [(u128, u128); 2] = [(25, 1), (5, 1)];
+            const ROUND0_SCALES_DEEP: [(u128, u128); 3] = [(100, 1), (25, 1), (5, 1)];
+            const ROUND0_SCALES_STD: [(u128, u128); 2] = [(25, 1), (5, 1)];
             const ROUND1_SCALES_DEEP: [(u128, u128); 2] = [(25, 1), (5, 1)];
             const ROUND1_SCALES_STD: [(u128, u128); 1] = [(5, 1)];
-            const ROUND2_SCALES: [(u128, u128); 1] = [(1, 1)];
+            const ROUND2_SCALES: [(u128, u128); 2] = [(1, 1), (1, 4)];
             let step_bound = st.max_cycles * 4 > MAX_STEPS_PER_TX;
             let mut eff_scale: (u128, u128) = (0, 0);
             for pass in 0..MAX_PASSES {
@@ -294,14 +312,15 @@ pub fn plan<M: VenueMath>(
                 let is_post_scale_pass = pass == 1 && arena.selected_count > 0 && cur_gross >= U256::from(500_000_000_000_000_000u128);
                 let is_mid_scale_pass = pass == 2 && step_bound && arena.selected_count > 0 && cur_gross >= U256::from(500_000_000_000_000_000u128);
                 let is_spot_pass = pass >= 1 && !is_post_scale_pass && !is_mid_scale_pass;
+                let bucket_cap: u8 = if step_bound && !is_spot_pass { 6 } else { 0 };
                 let had_touched = ctx.touched_count > 0 || arena.dirty_count > 0;
-                arena.cands.reset(p.max_candidates as usize);
+                arena.cands.reset_with_bucket_cap(p.max_candidates as usize, bucket_cap);
                 for i in 0..arena.dirty_count {
                     arena.touched_mark[arena.dirty_pools[i].0 as usize] = true;
                 }
                 if !is_spot_pass {
                     let scales: &[(u128, u128)] = if pass == 0 {
-                        &ROUND0_SCALES
+                        if step_bound { &ROUND0_SCALES_DEEP } else { &ROUND0_SCALES_STD }
                     } else if is_post_scale_pass {
                         if step_bound { &ROUND1_SCALES_DEEP } else { &ROUND1_SCALES_STD }
                     } else {
@@ -311,8 +330,9 @@ pub fn plan<M: VenueMath>(
                         let only_overlay = eff_scale == (sn, sd);
                         reprice_at_scale(graph, &hy, arena, sn, sd, only_overlay);
                         eff_scale = (sn, sd);
+                        let probe_mode = if sn <= 2 * sd { 1u8 } else { 0u8 };
                         if !(p.spfa_gate && spfa_converged(graph, arena)) {
-                            search_candidates(graph, &hy, &p, arena, weth, had_touched, false);
+                            search_candidates(graph, &hy, &p, arena, weth, had_touched, probe_mode);
                         }
                     }
                 } else {
@@ -336,7 +356,7 @@ pub fn plan<M: VenueMath>(
                         }
                         break;
                     }
-                    search_candidates(graph, &hy, &p, arena, weth, had_touched, true);
+                    search_candidates(graph, &hy, &p, arena, weth, had_touched, 2u8);
                 }
                 if arena.dirty_count > 0 {
                     for i in 0..arena.dirty_count {
@@ -374,7 +394,8 @@ pub fn plan<M: VenueMath>(
                 evaluated += sevals;
                 let added = arena.selected_count > before;
                 if added && arena.selected_count >= 2 {
-                    let (opt_evals, _) = reoptimize_selected(graph, ctx, &p, math, &hy, arena, &mut st, before, 4, 512);
+                    let (sweeps, cap) = if step_bound { (6, 1024) } else { (4, 512) };
+                    let (opt_evals, _) = reoptimize_selected(graph, ctx, &p, math, &hy, arena, &mut st, before, sweeps, cap);
                     evaluated += opt_evals;
                 }
                 if (!added && is_spot_pass)
@@ -384,6 +405,10 @@ pub fn plan<M: VenueMath>(
                 {
                     break;
                 }
+            }
+            if step_bound && arena.selected_count >= 2 {
+                let (opt_evals, _) = reoptimize_selected(graph, ctx, &p, math, &hy, arena, &mut st, 0, 6, 1024);
+                evaluated += opt_evals;
             }
         }
         out.cycles_evaluated = evaluated;
@@ -564,7 +589,7 @@ fn reprice_at_scale<M: VenueMath>(
 }
 
 /// Fill arena.cands using all enabled strategies. Returns nothing: candidates live in the arena.
-fn search_candidates<M: VenueMath>(graph: &PoolGraph, math: &M, p: &StrategyParams, arena: &mut SearchArena, weth: TokenId, has_touched: bool, is_spot: bool) {
+fn search_candidates<M: VenueMath>(graph: &PoolGraph, math: &M, p: &StrategyParams, arena: &mut SearchArena, weth: TokenId, has_touched: bool, probe_mode: u8) {
     let tc = graph.token_count;
     let thr = p.min_neg_log_threshold;
     let maxh = p.max_hops as usize;
@@ -573,20 +598,20 @@ fn search_candidates<M: VenueMath>(graph: &PoolGraph, math: &M, p: &StrategyPara
     assert!((weth.0 as usize) < tc);
     prepare_weth_maps(graph, arena, weth, top_k);
     if p.enable_direct {
-        direct_scan(graph, math, arena, weth, thr, maxh, top_k, is_spot);
+        direct_scan(graph, math, arena, weth, thr, maxh, top_k, probe_mode);
     }
     let need_bk = (p.enable_beam || has_touched) && maxh >= 3;
     if need_bk {
         backward_potentials(graph, arena, weth, maxh);
     }
     if has_touched {
-        touched_scan(graph, math, arena, weth, thr, maxh, deep, is_spot);
+        touched_scan(graph, math, arena, weth, thr, maxh, deep, probe_mode);
     }
     if p.enable_bellman {
-        layered_bellman_ford(graph, math, arena, weth, thr, maxh, is_spot);
+        layered_bellman_ford(graph, math, arena, weth, thr, maxh, probe_mode);
     }
     if p.enable_beam && maxh >= 3 {
-        beam_search(graph, math, arena, weth, thr, maxh, p.beam_width as usize, is_spot);
+        beam_search(graph, math, arena, weth, thr, maxh, p.beam_width as usize, probe_mode);
     }
 }
 
@@ -727,7 +752,7 @@ fn spfa_converged(graph: &PoolGraph, arena: &mut SearchArena) -> bool {
 }
 
 /// Direct 2-hop (WETH->A->WETH) and 3-hop (WETH->A->B->WETH) scans: the classic single-swap backruns.
-fn direct_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchArena, weth: TokenId, thr: f64, maxh: usize, top_k: usize, is_spot: bool) {
+fn direct_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchArena, weth: TokenId, thr: f64, maxh: usize, top_k: usize, probe_mode: u8) {
     let adj_w = graph.outgoing_edges(weth);
     for &e1i in adj_w {
         let e1 = &graph.edges[e1i as usize];
@@ -744,7 +769,7 @@ fn direct_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchAren
             let c2 = c1 + arena.eff[e2i as usize];
             if e2.to_token == weth {
                 if c2 < -thr {
-                    consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &[e1i, e2i], thr, is_spot);
+                    consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &[e1i, e2i], thr, probe_mode);
                 }
                 continue;
             }
@@ -760,7 +785,7 @@ fn direct_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchAren
                 if e3.pool_id == e1.pool_id || e3.pool_id == e2.pool_id {
                     continue;
                 }
-                consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &[e1i, e2i, be], thr, is_spot);
+                consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &[e1i, e2i, be], thr, probe_mode);
             }
         }
     }
@@ -809,10 +834,10 @@ fn backward_potentials(graph: &PoolGraph, arena: &mut SearchArena, weth: TokenId
 
 /// Cycles through edges of pools touched this block: WETH -> u -(touched)-> v -> ... -> WETH,
 /// pairing the top distinct WETH->u entry pools with both direct top v->WETH exits and the backward-potential path.
-fn touched_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchArena, weth: TokenId, thr: f64, maxh: usize, deep: bool, is_spot: bool) {
+fn touched_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchArena, weth: TokenId, thr: f64, maxh: usize, deep: bool, probe_mode: u8) {
     let mut tmp = [0u16; MAX_HOPS];
-    let max_entries = if deep { 4 } else { 3 };
-    let max_exits = if deep { 6 } else { 3 };
+    let max_entries = if deep { 6 } else { 3 };
+    let max_exits = if deep { 8 } else { 3 };
     for i in 0..graph.edge_count {
         let e = &graph.edges[i];
         if !usable(e, arena.eff[i]) || !arena.touched_mark[e.pool_id.0 as usize] {
@@ -841,7 +866,7 @@ fn touched_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchAre
             tmp[n] = i as u16;
             n += 1;
             if e.to_token == weth {
-                consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &tmp[..n], thr, is_spot);
+                consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &tmp[..n], thr, probe_mode);
                 continue;
             }
             // Direct exits v -> WETH over top distinct pools
@@ -851,7 +876,7 @@ fn touched_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchAre
                         break;
                     }
                     tmp[n] = be;
-                    consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &tmp[..n + 1], thr, is_spot);
+                    consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &tmp[..n + 1], thr, probe_mode);
                 }
             }
             // Multi-hop backward-potential exit v -> ... -> WETH
@@ -872,7 +897,7 @@ fn touched_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchAre
                 t = graph.edges[be as usize].to_token;
             }
             if ok && t == weth {
-                consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &tmp[..bn], thr, is_spot);
+                consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &tmp[..bn], thr, probe_mode);
             }
         }
     }
@@ -880,7 +905,7 @@ fn touched_scan<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchAre
 
 /// Hop-layered Bellman-Ford from WETH: exact cheapest k-hop walk to every token for k <= maxh, and
 /// every edge back into WETH is closed against the layer before it (diverse candidates per layer).
-fn layered_bellman_ford<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchArena, weth: TokenId, thr: f64, maxh: usize, is_spot: bool) {
+fn layered_bellman_ford<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchArena, weth: TokenId, thr: f64, maxh: usize, probe_mode: u8) {
     let tc = graph.token_count;
     let w = weth.0 as usize;
     assert!(maxh <= MAX_HOPS);
@@ -928,7 +953,7 @@ fn layered_bellman_ford<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut S
                         }
                         if ok && t == w {
                             tmp[k - 1] = ei;
-                            consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &tmp[..k], thr, is_spot);
+                            consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &tmp[..k], thr, probe_mode);
                         }
                     }
                     continue;
@@ -948,14 +973,14 @@ fn layered_bellman_ford<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut S
 
 /// Beam search from WETH ranked by (cost so far + backward potential of the frontier token); nodes that
 /// cannot possibly close below the threshold are pruned, so the beam only follows promising chains.
-fn beam_search<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchArena, weth: TokenId, thr: f64, maxh: usize, width: usize, is_spot: bool) {
+fn beam_search<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchArena, weth: TokenId, thr: f64, maxh: usize, width: usize, probe_mode: u8) {
     assert!((1..=MAX_BEAM_WIDTH).contains(&width));
     let mut cur_len = 1usize;
     arena.beam_cur[0] = super::BeamNode::EMPTY;
     arena.beam_cur[0].tok = weth.0;
     let mut tmp = [0u16; MAX_HOPS];
     let mut tok_cnts = [0u8; MAX_TOKENS];
-    let tok_cap = if width >= 48 { if is_spot { 4u8 } else { 6u8 } } else { 3u8 };
+    let tok_cap = if width >= 48 { if probe_mode == 2 { 4u8 } else { 6u8 } } else { 3u8 };
     let tc = graph.token_count;
     for depth in 0..maxh {
         let mut next_len = 0usize;
@@ -975,7 +1000,7 @@ fn beam_search<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchAren
                     if nlen >= 1 && nc < -thr {
                         tmp[..nlen].copy_from_slice(&node.edges[..nlen]);
                         tmp[nlen] = ei;
-                        consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &tmp[..nlen + 1], thr, is_spot);
+                        consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &tmp[..nlen + 1], thr, probe_mode);
                     }
                     continue;
                 }
@@ -1087,19 +1112,35 @@ fn stack_cycles<M: VenueMath>(
         return (0, false);
     }
 
-    // Rank: lowest cost first, touched cycles ahead of equal-cost ones; partial selection of top-K.
-    let k_cap = if pass >= 3 { (p.size_top_k as usize / 2).max(8) } else { p.size_top_k as usize };
+    // Rank: lowest cost first (plus density-ranked quota once steps fill up in step-bound mode).
+    let step_bound = st.max_cycles * 4 > MAX_STEPS_PER_TX;
+    let k_cap = if !step_bound && pass >= 3 { (p.size_top_k as usize / 2).max(8) } else { p.size_top_k as usize };
     let k = k_cap.min(n);
+    let k_gross = if step_bound && st.steps_used >= 16 && k < n { (k * 2) / 3 } else { k };
     for i in 0..n {
         arena.order[i] = i as u16;
         arena.cands.items[i].state = CAND_DEAD;
     }
-    for r in 0..k {
+    for r in 0..k_gross {
         let mut best = r;
         let mut best_key = INF;
         for j in r..n {
             let c = &arena.cands.items[arena.order[j] as usize];
             let key = if c.touched { c.cost - TOUCHED_BONUS } else { c.cost };
+            if key < best_key {
+                best_key = key;
+                best = j;
+            }
+        }
+        arena.order.swap(r, best);
+    }
+    for r in k_gross..k {
+        let mut best = r;
+        let mut best_key = INF;
+        for j in r..n {
+            let c = &arena.cands.items[arena.order[j] as usize];
+            let base_k = if c.touched { c.cost - TOUCHED_BONUS } else { c.cost };
+            let key = base_k / (c.len as f64).max(1.0);
             if key < best_key {
                 best_key = key;
                 best = j;
@@ -1349,6 +1390,7 @@ fn reoptimize_selected<M: VenueMath>(
 ) -> (u32, bool) {
     const COARSE_NUMS: [u64; 10] = [0, 20, 45, 70, 90, 120, 165, 250, 400, 800];
     const FINE_NUMS: [u64; 4] = [94, 97, 103, 106];
+    const ULTRA_NUMS: [u64; 4] = [985, 993, 1007, 1015];
 
     let m = arena.selected_count;
     if m < 2 {
@@ -1538,7 +1580,7 @@ fn reoptimize_selected<M: VenueMath>(
             }
             // Test swapping execution order with the next coupled cycle sharing a pool:
             // non-commutative AMM paths (e.g. opposite-direction refill or tick crossing) can earn more reversed.
-            if sweep == 0 && (cycle_mask[i] & active_pools) != 0 && probes + 4 < opt_probe_cap {
+            if sweep <= 1 && (cycle_mask[i] & active_pools) != 0 && probes + 4 < opt_probe_cap {
                 let mut next_coupled = None;
                 for pos2 in (pos + 1)..m {
                     let j = perm[pos2];
@@ -1775,6 +1817,25 @@ fn reoptimize_selected<M: VenueMath>(
                                 if v > best_val {
                                     best_val = v;
                                     best_x = cand_x;
+                                }
+                            }
+                        }
+                        if opt_probe_cap >= 1024 && probes < opt_probe_cap {
+                            let anchor2 = best_x;
+                            for &num in &ULTRA_NUMS {
+                                if probes >= opt_probe_cap {
+                                    break;
+                                }
+                                let cand_x = (anchor2.saturating_mul(U256::from(num)) / U256::from(1000u64)).clamp(min_in, max_in);
+                                if cand_x == best_x {
+                                    continue;
+                                }
+                                probes += 1;
+                                if let Some(v) = eval_comp(cand_x, &x, &prefix_fast, &mut work_fast, arena) {
+                                    if v > best_val {
+                                        best_val = v;
+                                        best_x = cand_x;
+                                    }
                                 }
                             }
                         }

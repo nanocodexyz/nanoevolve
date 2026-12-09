@@ -243,10 +243,13 @@ const SEEN_MASK: usize = SEEN_TABLE_SIZE - 1;
 pub struct CandidateSet {
     pub items: [CandidateCycle; MAX_CANDIDATES],
     sigs: [u64; MAX_CANDIDATES],
+    buckets: [u32; MAX_CANDIDATES],
     heap: [u16; MAX_CANDIDATES],
+    heap_pos: [u16; MAX_CANDIDATES],
     seen_sigs: [u64; SEEN_TABLE_SIZE],
     seen_gen: [u16; SEEN_TABLE_SIZE],
     epoch: u16,
+    bucket_cap: u8,
     pub len: usize,
     pub limit: usize,
 }
@@ -256,19 +259,27 @@ impl CandidateSet {
         Self {
             items: [CandidateCycle::EMPTY; MAX_CANDIDATES],
             sigs: [0; MAX_CANDIDATES],
+            buckets: [0; MAX_CANDIDATES],
             heap: [0; MAX_CANDIDATES],
+            heap_pos: [0; MAX_CANDIDATES],
             seen_sigs: [0; SEEN_TABLE_SIZE],
             seen_gen: [0; SEEN_TABLE_SIZE],
             epoch: 0,
+            bucket_cap: 0,
             len: 0,
             limit: MAX_CANDIDATES,
         }
     }
 
     pub fn reset(&mut self, limit: usize) {
+        self.reset_with_bucket_cap(limit, 0);
+    }
+
+    pub fn reset_with_bucket_cap(&mut self, limit: usize, bucket_cap: u8) {
         assert!((1..=MAX_CANDIDATES).contains(&limit));
         self.len = 0;
         self.limit = limit;
+        self.bucket_cap = bucket_cap;
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.seen_gen.fill(0);
@@ -305,13 +316,20 @@ impl CandidateSet {
         self.items[self.heap[h] as usize].cost
     }
 
+    #[inline(always)]
+    fn heap_swap(&mut self, a: usize, b: usize) {
+        self.heap.swap(a, b);
+        self.heap_pos[self.heap[a] as usize] = a as u16;
+        self.heap_pos[self.heap[b] as usize] = b as u16;
+    }
+
     fn sift_up(&mut self, mut i: usize) {
         while i > 0 {
             let parent = (i - 1) / 2;
             if self.cost_at(i) <= self.cost_at(parent) {
                 break;
             }
-            self.heap.swap(i, parent);
+            self.heap_swap(i, parent);
             i = parent;
         }
     }
@@ -329,7 +347,7 @@ impl CandidateSet {
             if m == i {
                 break;
             }
-            self.heap.swap(i, m);
+            self.heap_swap(i, m);
             i = m;
         }
     }
@@ -337,12 +355,47 @@ impl CandidateSet {
     /// Returns true when inserted (or replaced a worse candidate).
     /// Signature dedup is handled upstream by check_and_mark_seen; insert trusts it.
     pub fn insert(&mut self, cand: CandidateCycle) -> bool {
+        self.insert_bucketed(cand, 0)
+    }
+
+    /// Insert with optional per-bucket diversity cap (active when bucket_cap > 0) so near-duplicate
+    /// routes sharing the same (entry_pool, exit_pool) cannot flood the candidate set.
+    pub fn insert_bucketed(&mut self, cand: CandidateCycle, bucket: u32) -> bool {
         assert!(self.len <= self.limit && self.limit <= MAX_CANDIDATES);
+        if self.bucket_cap > 0 {
+            let cap = self.bucket_cap as usize;
+            let mut cnt = 0usize;
+            let mut worst_slot = 0usize;
+            let mut worst_cost = f64::NEG_INFINITY;
+            for s in 0..self.len {
+                if self.buckets[s] == bucket {
+                    cnt += 1;
+                    let c = self.items[s].cost;
+                    if c > worst_cost {
+                        worst_cost = c;
+                        worst_slot = s;
+                    }
+                }
+            }
+            if cnt >= cap {
+                if cand.cost < worst_cost {
+                    self.items[worst_slot] = cand;
+                    self.sigs[worst_slot] = cand.sig;
+                    let h = self.heap_pos[worst_slot] as usize;
+                    self.sift_up(h);
+                    self.sift_down(h);
+                    return true;
+                }
+                return false;
+            }
+        }
         if self.len < self.limit {
             let slot = self.len;
             self.items[slot] = cand;
             self.sigs[slot] = cand.sig;
+            self.buckets[slot] = bucket;
             self.heap[slot] = slot as u16;
+            self.heap_pos[slot] = slot as u16;
             self.len += 1;
             self.sift_up(slot);
             return true;
@@ -351,6 +404,7 @@ impl CandidateSet {
         if cand.cost < self.items[slot].cost {
             self.items[slot] = cand;
             self.sigs[slot] = cand.sig;
+            self.buckets[slot] = bucket;
             self.sift_down(0);
             return true;
         }
