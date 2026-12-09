@@ -1,6 +1,6 @@
 {
   "max_hops": 8,
-  "beam_width": 64,
+  "beam_width": 128,
   "min_neg_log_threshold": 0.0002,
   "sizing_iters": 24,
   "sizing_grid_points": 16,
@@ -11,8 +11,8 @@
   "market_spread": 500.0,
   "max_cycles_per_tx": 32,
   "max_candidates": 256,
-  "size_top_k": 160,
-  "max_resizes": 1536,
+  "size_top_k": 256,
+  "max_resizes": 2048,
   "min_trade_wei": 10000000000000,
   "slippage_floor_bps": 3000,
   "prefer_balancer_flash": false,

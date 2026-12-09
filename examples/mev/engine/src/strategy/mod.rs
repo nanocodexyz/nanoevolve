@@ -23,7 +23,9 @@ pub use hot_reload::{HotStrategy, ParamsReloader, ReloadOutcome};
 pub use search::plan;
 
 /// Maximum beam width the arena is provisioned for.
-pub const MAX_BEAM_WIDTH: usize = 64;
+pub const MAX_BEAM_WIDTH: usize = 128;
+/// Top-K walks kept per (layer, token) in deep layered Bellman-Ford.
+pub const LAYER_TOP_K: usize = 3;
 /// Sentinel for "no edge" in u16 edge-index arrays.
 pub const NO_EDGE: u16 = u16::MAX;
 /// Edges with a cost at or above this are dead (zero liquidity / inactive) and never searched.
@@ -462,6 +464,9 @@ pub struct SearchArena {
     // --- hop-layered Bellman-Ford (exact best <=MAX_HOPS closed walks through WETH) ---
     pub layer_dist: [[f64; MAX_TOKENS]; MAX_HOPS + 1],
     pub layer_edge: [[u16; MAX_TOKENS]; MAX_HOPS + 1],
+    pub layer_dist_k: [[[f64; LAYER_TOP_K]; MAX_TOKENS]; MAX_HOPS + 1],
+    pub layer_edge_k: [[[u16; LAYER_TOP_K]; MAX_TOKENS]; MAX_HOPS + 1],
+    pub layer_prev_k: [[[u8; LAYER_TOP_K]; MAX_TOKENS]; MAX_HOPS + 1],
     // --- beam ---
     pub beam_cur: [BeamNode; MAX_BEAM_WIDTH],
     pub beam_next: [BeamNode; MAX_BEAM_WIDTH],
@@ -524,6 +529,9 @@ impl SearchArena {
             tok_deep: [false; MAX_TOKENS],
             layer_dist: [[f64::INFINITY; MAX_TOKENS]; MAX_HOPS + 1],
             layer_edge: [[NO_EDGE; MAX_TOKENS]; MAX_HOPS + 1],
+            layer_dist_k: [[[f64::INFINITY; LAYER_TOP_K]; MAX_TOKENS]; MAX_HOPS + 1],
+            layer_edge_k: [[[NO_EDGE; LAYER_TOP_K]; MAX_TOKENS]; MAX_HOPS + 1],
+            layer_prev_k: [[[0; LAYER_TOP_K]; MAX_TOKENS]; MAX_HOPS + 1],
             beam_cur: [BeamNode::EMPTY; MAX_BEAM_WIDTH],
             beam_next: [BeamNode::EMPTY; MAX_BEAM_WIDTH],
             cands: CandidateSet::new(),

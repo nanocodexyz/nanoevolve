@@ -142,10 +142,12 @@ pub fn size_cycle<M: VenueMath>(
             best_i = i;
         }
         // Concave profit: two grid points past the peak means the peak is bracketed.
+        // Only early-break unprofitable cycles once x >= 0.1 WETH so high-unit tokens (e.g. 8-dec WBTC)
+        // are never dropped due to tiny-probe integer rounding.
         if i >= best_i + 2 && best_p > 0 {
             break;
         }
-        if i >= best_i + 3 && best_p <= 0 {
+        if i >= best_i + 3 && best_p <= 0 && x >= U256::from(100_000_000_000_000_000u128) {
             break;
         }
     }

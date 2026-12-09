@@ -7,8 +7,8 @@
 use super::fast_math::{HybridMath, cl_walk_state_f64, f64_to_u256, u256_to_f64, v2_out_reserves};
 use super::sizing::{BASE_GAS, optimal_bid_bps_net, pool_state, simulate_cycle, size_cycle, step_gas};
 use super::{
-    CAND_DEAD, CAND_FRESH, CAND_SIZED, CAND_USED, CandidateCycle, DEAD_EDGE_COST, MAX_BEAM_WIDTH, MAX_RESIZES_CAP,
-    NO_EDGE, SearchArena, SelectedCycle, StrategyParams, VenueMath,
+    CAND_DEAD, CAND_FRESH, CAND_SIZED, CAND_USED, CandidateCycle, DEAD_EDGE_COST, LAYER_TOP_K, MAX_BEAM_WIDTH,
+    MAX_RESIZES_CAP, NO_EDGE, SearchArena, SelectedCycle, StrategyParams, VenueMath,
 };
 use crate::graph::{Edge, PoolGraph};
 use crate::limits::*;
@@ -168,7 +168,7 @@ fn consider<M: VenueMath>(
             let gm12 = probe_cycle_ro(graph, overlay, math, edges, pm12).saturating_sub(pm12);
             best = best.max(gm12);
         }
-        if g3 > g2.saturating_mul(U256::from(5u64)) {
+        if g3 > g2.saturating_mul(U256::from(2u64)) {
             let g3_eth = super::fast_math::u256_to_f64(g3) / 1e18;
             if arena_cands.accepts(-(6.0 * g3_eth)) {
                 let p4 = U256::from(300_000_000_000_000_000_000u128);
@@ -286,7 +286,8 @@ pub fn plan<M: VenueMath>(
         // Fast idle-block gate on spot rates (~7 us on quiet blocks): skip everything if no negative cycle exists.
         let gate_ok = !(p.spfa_gate && spfa_converged(graph, arena));
         if gate_ok {
-            compute_token_units(graph, &hy, arena, weth);
+            let step_bound_init = st.max_cycles * 4 > MAX_STEPS_PER_TX;
+            compute_token_units(graph, &hy, arena, weth, step_bound_init);
             // Multi-pass: each pass searches at liquidity-aware scales (deep -> spot) so dust pools
             // cannot poison shortest-path/beam searches, then stacks and reprices dirty pools.
             // Multi-round unified-scale search with step reservation:
@@ -294,9 +295,9 @@ pub fn plan<M: VenueMath>(
             // - Round 1 (only when Round 0 stacked cycles): post-overlay 5 WETH scale pass so dust pools cannot
             //   hide newly exposed medium/deep arbs; skipped with zero overhead on small/noisy blocks.
             // - Subsequent rounds: spot discovery with dirty-edge repricing fills remaining steps to MAX_STEPS_PER_TX.
-            const ROUND0_SCALES_DEEP: [(u128, u128); 3] = [(100, 1), (25, 1), (5, 1)];
+            const ROUND0_SCALES_DEEP: [(u128, u128); 4] = [(300, 1), (100, 1), (25, 1), (5, 1)];
             const ROUND0_SCALES_STD: [(u128, u128); 2] = [(25, 1), (5, 1)];
-            const ROUND1_SCALES_DEEP: [(u128, u128); 2] = [(25, 1), (5, 1)];
+            const ROUND1_SCALES_DEEP: [(u128, u128); 3] = [(100, 1), (25, 1), (5, 1)];
             const ROUND1_SCALES_STD: [(u128, u128); 1] = [(5, 1)];
             const ROUND2_SCALES: [(u128, u128); 2] = [(1, 1), (1, 4)];
             let step_bound = st.max_cycles * 4 > MAX_STEPS_PER_TX;
@@ -394,7 +395,7 @@ pub fn plan<M: VenueMath>(
                 evaluated += sevals;
                 let added = arena.selected_count > before;
                 if added && arena.selected_count >= 2 {
-                    let (sweeps, cap) = if step_bound { (6, 1024) } else { (4, 512) };
+                    let (sweeps, cap) = if step_bound { (8, 3072) } else { (4, 512) };
                     let (opt_evals, _) = reoptimize_selected(graph, ctx, &p, math, &hy, arena, &mut st, before, sweeps, cap);
                     evaluated += opt_evals;
                 }
@@ -407,7 +408,7 @@ pub fn plan<M: VenueMath>(
                 }
             }
             if step_bound && arena.selected_count >= 2 {
-                let (opt_evals, _) = reoptimize_selected(graph, ctx, &p, math, &hy, arena, &mut st, 0, 6, 1024);
+                let (opt_evals, _) = reoptimize_selected(graph, ctx, &p, math, &hy, arena, &mut st, 0, 8, 4096);
                 evaluated += opt_evals;
             }
         }
@@ -442,7 +443,7 @@ fn reprice_dirty_edges<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut Se
 /// Estimate the raw token amount equivalent to 1 WETH for every token within 2 hops of WETH.
 /// Zero allocation, O(E) bounded by MAX_EDGES. Prefers deep pools (10 WETH quote >= 5x 1 WETH quote)
 /// so dust pools cannot distort token unit scales.
-fn compute_token_units<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchArena, weth: TokenId) {
+fn compute_token_units<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchArena, weth: TokenId, hop3: bool) {
     let tc = graph.token_count;
     for t in 0..tc {
         arena.tok_unit[t] = U256::ZERO;
@@ -490,6 +491,40 @@ fn compute_token_units<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut Se
         let u = e.from_token.0 as usize;
         let v = e.to_token.0 as usize;
         if !hop1_reached[u] || hop1_reached[v] {
+            continue;
+        }
+        let unit_u = arena.tok_unit[u];
+        let pool = graph.pool(e.pool_id);
+        if !pool.active {
+            continue;
+        }
+        let out1 = math.quote(pool, e, unit_u);
+        if out1.is_zero() {
+            continue;
+        }
+        let is_deep = arena.tok_deep[u];
+        if (is_deep && !arena.tok_deep[v]) || (is_deep == arena.tok_deep[v] && out1 > arena.tok_unit[v]) {
+            arena.tok_unit[v] = out1;
+            arena.tok_deep[v] = is_deep;
+        }
+    }
+
+    // Hop 3: propagate 1-WETH unit to tokens 3 hops from WETH (e.g. ERC-4626 / Curve / stablecoin chains).
+    if !hop3 {
+        return;
+    }
+    let mut hop2_reached = [false; MAX_TOKENS];
+    for t in 0..tc {
+        hop2_reached[t] = !arena.tok_unit[t].is_zero();
+    }
+    for i in 0..graph.edge_count {
+        let e = &graph.edges[i];
+        if !e.active || e.from_token == weth || e.to_token == weth {
+            continue;
+        }
+        let u = e.from_token.0 as usize;
+        let v = e.to_token.0 as usize;
+        if !hop2_reached[u] || hop2_reached[v] {
             continue;
         }
         let unit_u = arena.tok_unit[u];
@@ -608,7 +643,11 @@ fn search_candidates<M: VenueMath>(graph: &PoolGraph, math: &M, p: &StrategyPara
         touched_scan(graph, math, arena, weth, thr, maxh, deep, probe_mode);
     }
     if p.enable_bellman {
-        layered_bellman_ford(graph, math, arena, weth, thr, maxh, probe_mode);
+        if deep {
+            layered_bellman_ford_topk(graph, math, arena, weth, thr, maxh, probe_mode);
+        } else {
+            layered_bellman_ford(graph, math, arena, weth, thr, maxh, probe_mode);
+        }
     }
     if p.enable_beam && maxh >= 3 {
         beam_search(graph, math, arena, weth, thr, maxh, p.beam_width as usize, probe_mode);
@@ -971,6 +1010,119 @@ fn layered_bellman_ford<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut S
     }
 }
 
+/// Top-K hop-layered Bellman-Ford from WETH (deep mode): keeps up to LAYER_TOP_K distinct-last-pool
+/// cheapest k-hop walks per token so dominant pools cannot shadow alternative multi-hop paths or cause
+/// closing-edge pool collisions.
+fn layered_bellman_ford_topk<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchArena, weth: TokenId, thr: f64, maxh: usize, probe_mode: u8) {
+    let tc = graph.token_count;
+    let w = weth.0 as usize;
+    assert!(maxh <= MAX_HOPS);
+    for t in 0..tc {
+        arena.layer_dist_k[0][t] = [INF; LAYER_TOP_K];
+        arena.layer_edge_k[0][t] = [NO_EDGE; LAYER_TOP_K];
+        arena.layer_prev_k[0][t] = [0; LAYER_TOP_K];
+    }
+    arena.layer_dist_k[0][w][0] = 0.0;
+    let mut tmp = [0u16; MAX_HOPS];
+    for k in 1..=maxh {
+        for t in 0..tc {
+            arena.layer_dist_k[k][t] = [INF; LAYER_TOP_K];
+            arena.layer_edge_k[k][t] = [NO_EDGE; LAYER_TOP_K];
+            arena.layer_prev_k[k][t] = [0; LAYER_TOP_K];
+        }
+        let mut any = false;
+        for u in 0..tc {
+            for s in 0..LAYER_TOP_K {
+                let d = arena.layer_dist_k[k - 1][u][s];
+                if d == INF {
+                    break;
+                }
+                let prev_edge = if k >= 2 { arena.layer_edge_k[k - 1][u][s] } else { NO_EDGE };
+                let prev_pool = if prev_edge != NO_EDGE { Some(graph.edges[prev_edge as usize].pool_id) } else { None };
+                for &ei in graph.outgoing_edges(TokenId(u as u16)) {
+                    let e = &graph.edges[ei as usize];
+                    let ec = arena.eff[ei as usize];
+                    if !usable(e, ec) {
+                        continue;
+                    }
+                    if prev_pool == Some(e.pool_id) {
+                        continue;
+                    }
+                    let nd = d + ec;
+                    let v = e.to_token.0 as usize;
+                    if v == w {
+                        if k >= 2 && nd < -thr {
+                            let mut t = u;
+                            let mut slot = s;
+                            let mut ok = true;
+                            for j in (1..k).rev() {
+                                let pe = arena.layer_edge_k[j][t][slot];
+                                if pe == NO_EDGE {
+                                    ok = false;
+                                    break;
+                                }
+                                tmp[j - 1] = pe;
+                                slot = arena.layer_prev_k[j][t][slot] as usize;
+                                t = graph.edges[pe as usize].from_token.0 as usize;
+                            }
+                            if ok && t == w {
+                                tmp[k - 1] = ei;
+                                consider(graph, math, &mut arena.cands, &arena.touched_mark, &arena.overlay, &arena.eff, weth, &tmp[..k], thr, probe_mode);
+                            }
+                        }
+                        continue;
+                    }
+                    if k == maxh {
+                        continue;
+                    }
+                    // Insert into top-K walks at (k, v), deduplicated by last-edge pool_id.
+                    let dists = &mut arena.layer_dist_k[k][v];
+                    let edges = &mut arena.layer_edge_k[k][v];
+                    let prevs = &mut arena.layer_prev_k[k][v];
+                    let mut same_slot = None;
+                    for q in 0..LAYER_TOP_K {
+                        if edges[q] != NO_EDGE && graph.edges[edges[q] as usize].pool_id == e.pool_id {
+                            same_slot = Some(q);
+                            break;
+                        }
+                    }
+                    if let Some(sq) = same_slot {
+                        if nd < dists[sq] {
+                            dists[sq] = nd;
+                            edges[sq] = ei;
+                            prevs[sq] = s as u8;
+                            let mut q = sq;
+                            while q > 0 && dists[q] < dists[q - 1] {
+                                dists.swap(q, q - 1);
+                                edges.swap(q, q - 1);
+                                prevs.swap(q, q - 1);
+                                q -= 1;
+                            }
+                            any = true;
+                        }
+                    } else if nd < dists[LAYER_TOP_K - 1] {
+                        let last = LAYER_TOP_K - 1;
+                        dists[last] = nd;
+                        edges[last] = ei;
+                        prevs[last] = s as u8;
+                        let mut q = last;
+                        while q > 0 && dists[q] < dists[q - 1] {
+                            dists.swap(q, q - 1);
+                            edges.swap(q, q - 1);
+                            prevs.swap(q, q - 1);
+                            q -= 1;
+                        }
+                        any = true;
+                    }
+                }
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+}
+
 /// Beam search from WETH ranked by (cost so far + backward potential of the frontier token); nodes that
 /// cannot possibly close below the threshold are pruned, so the beam only follows promising chains.
 fn beam_search<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchArena, weth: TokenId, thr: f64, maxh: usize, width: usize, probe_mode: u8) {
@@ -980,7 +1132,13 @@ fn beam_search<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchAren
     arena.beam_cur[0].tok = weth.0;
     let mut tmp = [0u16; MAX_HOPS];
     let mut tok_cnts = [0u8; MAX_TOKENS];
-    let tok_cap = if width >= 48 { if probe_mode == 2 { 4u8 } else { 6u8 } } else { 3u8 };
+    let tok_cap = if width >= 96 {
+        if probe_mode == 2 { 6u8 } else { 10u8 }
+    } else if width >= 48 {
+        if probe_mode == 2 { 4u8 } else { 6u8 }
+    } else {
+        3u8
+    };
     let tc = graph.token_count;
     for depth in 0..maxh {
         let mut next_len = 0usize;
@@ -1388,7 +1546,7 @@ fn reoptimize_selected<M: VenueMath>(
     opt_sweeps: usize,
     opt_probe_cap: u32,
 ) -> (u32, bool) {
-    const COARSE_NUMS: [u64; 10] = [0, 20, 45, 70, 90, 120, 165, 250, 400, 800];
+    const COARSE_NUMS: [u64; 11] = [0, 20, 45, 70, 90, 120, 165, 250, 400, 800, 1400];
     const FINE_NUMS: [u64; 4] = [94, 97, 103, 106];
     const ULTRA_NUMS: [u64; 4] = [985, 993, 1007, 1015];
 
@@ -1580,7 +1738,7 @@ fn reoptimize_selected<M: VenueMath>(
             }
             // Test swapping execution order with the next coupled cycle sharing a pool:
             // non-commutative AMM paths (e.g. opposite-direction refill or tick crossing) can earn more reversed.
-            if sweep <= 1 && (cycle_mask[i] & active_pools) != 0 && probes + 4 < opt_probe_cap {
+            if sweep <= 3 && (cycle_mask[i] & active_pools) != 0 && probes + 4 < opt_probe_cap {
                 let mut next_coupled = None;
                 for pos2 in (pos + 1)..m {
                     let j = perm[pos2];
