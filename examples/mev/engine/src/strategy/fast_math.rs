@@ -557,6 +557,112 @@ pub fn cl_walk_out_f64(
     out
 }
 
+/// f64 tick-walking exact-in swap that also returns the post-swap `(sqrt_price_x96, liquidity, tick)` so
+/// search-time multi-cycle re-optimization can advance CL state without running exact integer swaps.
+pub fn cl_walk_state_f64(
+    sqrt_x96: U256,
+    liquidity: u128,
+    tick: i32,
+    fee_ppm: u32,
+    ticks: &[TickEntry],
+    zfo: bool,
+    x: f64,
+) -> (f64, U256, u128, i32) {
+    let n = ticks.len();
+    let gamma = 1.0 - fee_ppm as f64 / PPM as f64;
+    let mut s = u256_to_f64(sqrt_x96) / P96;
+    if !(s > 0.0) || !(gamma > 0.0) || !(x > 0.0) {
+        return (0.0, sqrt_x96, liquidity, tick);
+    }
+    let mut liq = liquidity;
+    let mut cur_tick = tick;
+    let first_gt = ticks.partition_point(|t| t.tick <= tick);
+    let mut cursor: isize = if zfo { first_gt as isize - 1 } else { first_gt as isize };
+    let mut rem = x;
+    let mut out = 0.0f64;
+    for _ in 0..(n + 3) {
+        let (tn, init) = if zfo {
+            if cursor >= 0 { (ticks[cursor as usize].tick, true) } else { (MIN_TICK_F, false) }
+        } else if (cursor as usize) < n {
+            (ticks[cursor as usize].tick, true)
+        } else {
+            (MAX_TICK_F, false)
+        };
+        let tn = tn.clamp(MIN_TICK_F, MAX_TICK_F);
+        let mut st = sqrt_at_tick_f64(tn);
+        if zfo && st > s {
+            if st > s * (1.0 + 1.0e-12) {
+                break;
+            }
+            st = s;
+        } else if !zfo && st < s {
+            if st < s * (1.0 - 1.0e-12) {
+                break;
+            }
+            st = s;
+        }
+        let l = liq as f64;
+        if zfo {
+            let need = l * (1.0 / st - 1.0 / s) / gamma;
+            if rem >= need {
+                out += l * (s - st);
+                rem -= need;
+            } else {
+                let xe = rem * gamma;
+                let denom = 1.0 + xe * s / l;
+                out += xe * s * s / denom;
+                s /= denom;
+                let est = (2.0 * s.ln() / LN_1P0001).floor() as i32;
+                cur_tick = est.clamp(tn, cur_tick.max(tn));
+                break;
+            }
+        } else {
+            let need = l * (st - s) / gamma;
+            if rem >= need {
+                out += l * (1.0 / s - 1.0 / st);
+                rem -= need;
+            } else {
+                let xe = rem * gamma;
+                out += xe / (s * s + s * xe / l);
+                s += xe / l;
+                let est = (2.0 * s.ln() / LN_1P0001).floor() as i32;
+                let hi = tn.saturating_sub(1).max(MIN_TICK_F);
+                cur_tick = est.clamp(cur_tick.min(hi), hi);
+                break;
+            }
+        }
+        s = st;
+        if !init {
+            cur_tick = tn;
+            break;
+        }
+        let net = ticks[cursor as usize].liquidity_net;
+        let signed = if zfo {
+            match net.checked_neg() {
+                Some(d) => d,
+                None => break,
+            }
+        } else {
+            net
+        };
+        let next = if signed >= 0 {
+            liq.checked_add(signed as u128)
+        } else {
+            liq.checked_sub(signed.unsigned_abs())
+        };
+        match next {
+            Some(v) => liq = v,
+            None => break,
+        }
+        cur_tick = if zfo { tn.saturating_sub(1).max(MIN_TICK_F) } else { tn };
+        cursor += if zfo { -1 } else { 1 };
+        if !(rem > 0.0) {
+            break;
+        }
+    }
+    (out, f64_to_u256(s * P96), liq, cur_tick)
+}
+
 const MIN_TICK_F: i32 = -887_272;
 const MAX_TICK_F: i32 = 887_272;
 
@@ -568,6 +674,19 @@ fn view_ticks(t: &[TickEntry; MAX_TICKS_PER_POOL], count: u16) -> &[TickEntry] {
 /// Search/sizing math: tick-walking f64 quotes for UniV3/UniV4 (the dominant cost of exact quoting), the wrapped
 /// exact math for every other venue; apply and spot rates always delegate to the wrapped math.
 pub struct HybridMath<'a, M: VenueMath>(pub &'a M);
+
+/// Fast UniV2 exact-in quote directly from mutable reserves without constructing a `PoolEntry`.
+#[inline]
+pub fn v2_out_reserves(reserve0: u128, reserve1: u128, fee_ppm: u32, zfo: bool, amount_in: U256) -> U256 {
+    let (rin, rout) = if zfo { (reserve0, reserve1) } else { (reserve1, reserve0) };
+    if rin == 0 || rout == 0 || fee_ppm as u64 >= PPM || amount_in.is_zero() {
+        return U256::ZERO;
+    }
+    let x = u256_to_f64(amount_in);
+    let in_fee = x * ((PPM - fee_ppm as u64) as f64);
+    let den = (rin as f64) * (PPM as f64) + in_fee;
+    f64_to_u256(in_fee * (rout as f64) / den)
+}
 
 impl<M: VenueMath> VenueMath for HybridMath<'_, M> {
     #[inline]
@@ -643,8 +762,23 @@ mod hybrid_tests {
         for zfo in [true, false] {
             for exp in [12u32, 14, 16, 17, 18, 19, 20, 21] {
                 let amt = U256::from(10u64).pow(U256::from(exp));
-                let exact = u256_to_f64(swap_exact_in(&v, zfo, amt).amount_out);
+                let exact_res = swap_exact_in(&v, zfo, amt);
+                let exact = u256_to_f64(exact_res.amount_out);
                 let fast = cl_walk_out_f64(sqrt, liquidity, cur_tick, 500, &ticks, zfo, u256_to_f64(amt));
+                let (fast_s, sq_s, liq_s, tk_s) =
+                    cl_walk_state_f64(sqrt, liquidity, cur_tick, 500, &ticks, zfo, u256_to_f64(amt));
+                assert_eq!(liq_s, exact_res.liquidity, "zfo={zfo} amt=1e{exp}: liquidity mismatch");
+                assert!((tk_s - exact_res.tick).abs() <= 1, "zfo={zfo} amt=1e{exp}: tick mismatch {tk_s} vs {}", exact_res.tick);
+                let sq_exact = u256_to_f64(exact_res.sqrt_price_x96);
+                let sq_fast = u256_to_f64(sq_s);
+                assert!(
+                    (sq_exact - sq_fast).abs() <= 1e-9 * sq_exact.max(1.0) + 2.0,
+                    "zfo={zfo} amt=1e{exp}: sqrt mismatch {sq_fast} vs {sq_exact}"
+                );
+                assert!(
+                    (exact - fast_s).abs() <= 1e-9 * exact.max(1.0) + 2.0,
+                    "zfo={zfo} amt=1e{exp}: state out mismatch exact={exact} fast_s={fast_s}"
+                );
                 assert!(
                     (exact - fast).abs() <= 1e-9 * exact.max(1.0) + 2.0,
                     "zfo={zfo} amt=1e{exp}: exact={exact} fast={fast}"

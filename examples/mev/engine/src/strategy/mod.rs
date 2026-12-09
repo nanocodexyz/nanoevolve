@@ -425,6 +425,11 @@ pub struct SearchArena {
     // --- stacking output ---
     pub selected: [SelectedCycle; MAX_CYCLES_PER_PLAN],
     pub selected_count: usize,
+    // --- joint multi-cycle re-optimization scratch (allocated once at startup) ---
+    pub opt_pool_idx: [u8; MAX_POOLS],
+    pub opt_pids: [PoolId; MAX_STEPS_PER_TX],
+    pub opt_prefix: Box<[Option<PoolEntry>; MAX_STEPS_PER_TX]>,
+    pub opt_work: Box<[Option<PoolEntry>; MAX_STEPS_PER_TX]>,
 }
 
 impl SearchArena {
@@ -437,6 +442,15 @@ impl SearchArena {
         }
         let overlay: Box<[Option<PoolEntry>; MAX_POOLS]> =
             v.into_boxed_slice().try_into().unwrap_or_else(|_| panic!("overlay length"));
+        let alloc_opt_buf = || -> Box<[Option<PoolEntry>; MAX_STEPS_PER_TX]> {
+            let mut buf: Vec<Option<PoolEntry>> = Vec::with_capacity(MAX_STEPS_PER_TX);
+            for _ in 0..MAX_STEPS_PER_TX {
+                buf.push(None);
+            }
+            buf.into_boxed_slice().try_into().unwrap_or_else(|_| panic!("opt buf length"))
+        };
+        let opt_prefix = alloc_opt_buf();
+        let opt_work = alloc_opt_buf();
         Box::new(Self {
             dist: [0.0; MAX_TOKENS],
             parent_edge: [NO_EDGE; MAX_TOKENS],
@@ -468,6 +482,10 @@ impl SearchArena {
             eff: [f64::INFINITY; MAX_EDGES],
             selected: [SelectedCycle::EMPTY; MAX_CYCLES_PER_PLAN],
             selected_count: 0,
+            opt_pool_idx: [u8::MAX; MAX_POOLS],
+            opt_pids: [PoolId(0); MAX_STEPS_PER_TX],
+            opt_prefix,
+            opt_work,
         })
     }
 

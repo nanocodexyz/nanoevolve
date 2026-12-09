@@ -4,7 +4,7 @@
 //! `plan()` performs ZERO heap allocations: all scratch is in the caller's [`SearchArena`] and every loop
 //! is bounded by a constant from [`crate::limits`].
 
-use super::fast_math::HybridMath;
+use super::fast_math::{HybridMath, cl_walk_state_f64, f64_to_u256, u256_to_f64, v2_out_reserves};
 use super::sizing::{BASE_GAS, optimal_bid_bps_net, pool_state, simulate_cycle, size_cycle, step_gas};
 use super::{
     CAND_DEAD, CAND_FRESH, CAND_SIZED, CAND_USED, CandidateCycle, DEAD_EDGE_COST, MAX_BEAM_WIDTH, MAX_RESIZES_CAP,
@@ -299,7 +299,12 @@ pub fn plan<M: VenueMath>(
                     (MAX_STEPS_PER_TX, 0)
                 };
                 evaluated += stack_cycles(graph, ctx, &p, math, &hy, arena, &mut st, pass, reserve_steps, tail_floor_wei);
-                if (arena.selected_count == before && is_spot_pass)
+                let added = arena.selected_count > before;
+                if added && arena.selected_count >= 2 {
+                    let (opt_evals, _) = reoptimize_selected(graph, ctx, &p, math, &hy, arena, &mut st, before, 3, 384);
+                    evaluated += opt_evals;
+                }
+                if (!added && is_spot_pass)
                     || st.applied >= st.max_cycles
                     || st.steps_used + 2 > MAX_STEPS_PER_TX
                     || st.resizes_left == 0
@@ -419,6 +424,14 @@ fn reprice_at_scale<M: VenueMath>(
     assert!(scale_num > 0 && scale_den > 0);
     let num = U256::from(scale_num);
     let den = U256::from(scale_den);
+    let scale_f = (scale_num as f64) / (scale_den as f64);
+    let mut tok_unit_f = [0.0f64; MAX_TOKENS];
+    for t in 0..graph.token_count {
+        let u = arena.tok_unit[t];
+        if !u.is_zero() {
+            tok_unit_f[t] = u256_to_f64(u);
+        }
+    }
     for i in 0..graph.edge_count {
         let e = &graph.edges[i];
         let pool = pool_state(graph, &arena.overlay, e.pool_id);
@@ -426,7 +439,8 @@ fn reprice_at_scale<M: VenueMath>(
             arena.eff[i] = DEAD_EDGE_COST;
             continue;
         }
-        let unit = arena.tok_unit[e.from_token.0 as usize];
+        let from_idx = e.from_token.0 as usize;
+        let unit = arena.tok_unit[from_idx];
         if unit.is_zero() {
             arena.eff[i] = if arena.overlay[e.pool_id.0 as usize].is_some() {
                 math.spot_neg_log_rate(pool, e)
@@ -435,7 +449,24 @@ fn reprice_at_scale<M: VenueMath>(
             };
             continue;
         }
-        let amt_in = unit.saturating_mul(num) / den;
+        if let PoolData::UniV2(s) = &pool.data {
+            let in_f = tok_unit_f[from_idx] * scale_f;
+            let (rin, rout) = if e.zero_for_one { (s.reserve0, s.reserve1) } else { (s.reserve1, s.reserve0) };
+            if !(in_f >= 1.0) || rin == 0 || rout == 0 || s.fee_ppm >= 1_000_000 {
+                arena.eff[i] = DEAD_EDGE_COST;
+                continue;
+            }
+            let fee_num = (1_000_000u64 - s.fee_ppm as u64) as f64;
+            let r = (rout as f64) * fee_num / ((rin as f64) * 1_000_000.0 + in_f * fee_num);
+            if !(r > 0.0 && r * in_f >= 1.0 && r.is_finite()) {
+                arena.eff[i] = DEAD_EDGE_COST;
+                continue;
+            }
+            let c = -r.ln();
+            arena.eff[i] = if c.is_finite() { c } else { DEAD_EDGE_COST };
+            continue;
+        }
+        let amt_in = if scale_den == 1 { unit.saturating_mul(num) } else { unit.saturating_mul(num) / den };
         if amt_in.is_zero() {
             arena.eff[i] = DEAD_EDGE_COST;
             continue;
@@ -445,8 +476,8 @@ fn reprice_at_scale<M: VenueMath>(
             arena.eff[i] = DEAD_EDGE_COST;
             continue;
         }
-        let in_f = super::fast_math::u256_to_f64(amt_in);
-        let out_f = super::fast_math::u256_to_f64(amt_out);
+        let in_f = u256_to_f64(amt_in);
+        let out_f = u256_to_f64(amt_out);
         let r = out_f / in_f;
         let c = if r > 0.0 && r.is_finite() { -r.ln() } else { DEAD_EDGE_COST };
         arena.eff[i] = if c.is_finite() { c } else { DEAD_EDGE_COST };
@@ -839,8 +870,12 @@ fn beam_search<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchAren
     arena.beam_cur[0] = super::BeamNode::EMPTY;
     arena.beam_cur[0].tok = weth.0;
     let mut tmp = [0u16; MAX_HOPS];
+    let mut tok_cnts = [0u8; MAX_TOKENS];
+    let tok_cap = if width >= 48 { 4u8 } else { 3u8 };
+    let tc = graph.token_count;
     for depth in 0..maxh {
         let mut next_len = 0usize;
+        tok_cnts[..tc].fill(0);
         for bi in 0..cur_len {
             let node = arena.beam_cur[bi];
             let nlen = node.len as usize;
@@ -887,17 +922,16 @@ fn beam_search<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchAren
                     continue;
                 }
                 // Limit per-token fanout in beam_next so one token with many pools cannot crowd out others.
-                let tok_cap = if width >= 48 { 4 } else { 3 };
-                let mut tok_cnt = 0usize;
-                let mut worst_same = None;
-                for q in 0..next_len {
-                    if arena.beam_next[q].tok == v.0 {
-                        tok_cnt += 1;
-                        worst_same = Some(q);
+                let v_idx = v.0 as usize;
+                if tok_cnts[v_idx] >= tok_cap {
+                    let mut ws = next_len;
+                    for q in (0..next_len).rev() {
+                        if arena.beam_next[q].tok == v.0 {
+                            ws = q;
+                            break;
+                        }
                     }
-                }
-                if tok_cnt >= tok_cap {
-                    let ws = worst_same.unwrap();
+                    assert!(ws < next_len);
                     if score >= arena.beam_next[ws].score {
                         continue;
                     }
@@ -915,8 +949,9 @@ fn beam_search<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchAren
                     arena.beam_next[pos] = nn;
                     continue;
                 }
-                if next_len == width && score >= arena.beam_next[next_len - 1].score {
-                    continue;
+                if next_len == width {
+                    let evicted = arena.beam_next[width - 1].tok as usize;
+                    tok_cnts[evicted] = tok_cnts[evicted].saturating_sub(1);
                 }
                 let mut pos = if next_len < width { next_len } else { width - 1 };
                 while pos > 0 && arena.beam_next[pos - 1].score > score {
@@ -930,6 +965,7 @@ fn beam_search<M: VenueMath>(graph: &PoolGraph, math: &M, arena: &mut SearchAren
                 nn.score = score;
                 nn.edges[nlen] = ei;
                 arena.beam_next[pos] = nn;
+                tok_cnts[v_idx] = tok_cnts[v_idx].saturating_add(1);
                 if next_len < width {
                     next_len += 1;
                 }
@@ -1141,6 +1177,573 @@ fn stack_cycles<M: VenueMath>(
     evaluated
 }
 
+/// Copy only the mutable reserve/price fields between two snapshots of the same pool,
+/// avoiding multi-KB `TickEntry` array copies inside search-time re-optimization probes.
+#[inline]
+fn copy_pool_mutable(dst: &mut PoolEntry, src: &PoolEntry) {
+    debug_assert_eq!(dst.id, src.id);
+    match (&mut dst.data, &src.data) {
+        (PoolData::UniV2(d), PoolData::UniV2(s)) => {
+            d.reserve0 = s.reserve0;
+            d.reserve1 = s.reserve1;
+        }
+        (PoolData::RingV2(d), PoolData::RingV2(s)) => {
+            d.v2.reserve0 = s.v2.reserve0;
+            d.v2.reserve1 = s.v2.reserve1;
+            d.backing0 = s.backing0;
+            d.backing1 = s.backing1;
+        }
+        (PoolData::UniV3(d), PoolData::UniV3(s)) => {
+            d.sqrt_price_x96 = s.sqrt_price_x96;
+            d.liquidity = s.liquidity;
+            d.tick = s.tick;
+        }
+        (PoolData::UniV4(d), PoolData::UniV4(s)) => {
+            d.sqrt_price_x96 = s.sqrt_price_x96;
+            d.liquidity = s.liquidity;
+            d.tick = s.tick;
+        }
+        (PoolData::CurveStable(d), PoolData::CurveStable(s)) => {
+            d.balances = s.balances;
+        }
+        (PoolData::CurveCrypto(d), PoolData::CurveCrypto(s)) => {
+            d.balances = s.balances;
+            d.price_scales = s.price_scales;
+            d.d = s.d;
+        }
+        (PoolData::BalancerV2(d), PoolData::BalancerV2(s)) => {
+            d.balances = s.balances;
+        }
+        (PoolData::Erc4626(d), PoolData::Erc4626(s)) => {
+            d.total_assets = s.total_assets;
+            d.total_supply = s.total_supply;
+        }
+        (PoolData::LitePsm(d), PoolData::LitePsm(s)) => {
+            d.gem_balance = s.gem_balance;
+            d.dai_balance = s.dai_balance;
+        }
+        _ => *dst = *src,
+    }
+}
+
+#[inline]
+fn profit_wei_i128(amount_in: U256, amount_out: U256) -> i128 {
+    if amount_out > amount_in {
+        let d = amount_out - amount_in;
+        if d > U256::from(i128::MAX as u128) { i128::MAX } else { d.to::<u128>() as i128 }
+    } else {
+        0
+    }
+}
+
+/// Jointly re-optimize sizes across selected cycles that share at least one pool, pruning
+/// cycles that become redundant or net-negative (e.g. reverse unwinding after overshoot).
+/// Zero heap allocations; bounded sweeps/probes; commits only on strict exact-math improvement.
+fn reoptimize_selected<M: VenueMath>(
+    graph: &PoolGraph,
+    ctx: &PlanContext,
+    p: &StrategyParams,
+    math: &M,
+    fast: &HybridMath<'_, M>,
+    arena: &mut SearchArena,
+    st: &mut StackState,
+    new_from: usize,
+    opt_sweeps: usize,
+    opt_probe_cap: u32,
+) -> (u32, bool) {
+    const COARSE_NUMS: [u64; 8] = [0, 20, 45, 70, 90, 120, 165, 250];
+    const FINE_NUMS: [u64; 4] = [94, 97, 103, 106];
+
+    let m = arena.selected_count;
+    if m < 2 {
+        return (0, false);
+    }
+    assert!(m <= MAX_CYCLES_PER_PLAN && MAX_CYCLES_PER_PLAN <= 64);
+
+    let gas_price = ctx.base_fee_wei.saturating_add(ctx.priority_fee_wei);
+    let min_in = U256::from(p.min_trade_wei);
+    let max_in = ctx.max_flash_weth;
+    if max_in < min_in {
+        return (0, false);
+    }
+
+    // Map unique pools touched across selected[0..m] into dense local indices 0..d (d <= MAX_STEPS_PER_TX = 64).
+    let mut d = 0usize;
+    let mut pool_uses = [0u8; MAX_STEPS_PER_TX];
+    let mut cycle_mask = [0u64; MAX_CYCLES_PER_PLAN];
+    let mut cycle_gas = [0i128; MAX_CYCLES_PER_PLAN];
+    let mut old_total_net = 0i128;
+    for i in 0..m {
+        let c = &arena.selected[i];
+        let mut g = 0u32;
+        let mut mask = 0u64;
+        for q in 0..c.len as usize {
+            let pid = graph.edges[c.edges[q] as usize].pool_id;
+            let raw = pid.0 as usize;
+            let mut local = arena.opt_pool_idx[raw];
+            if local == u8::MAX {
+                assert!(d < MAX_STEPS_PER_TX);
+                local = d as u8;
+                arena.opt_pool_idx[raw] = local;
+                arena.opt_pids[d] = pid;
+                d += 1;
+            }
+            let li = local as usize;
+            pool_uses[li] = pool_uses[li].saturating_add(1);
+            mask |= 1u64 << li;
+            g += step_gas(graph.pool(pid).kind);
+        }
+        cycle_mask[i] = mask;
+        let gc = (g as u128).saturating_mul(gas_price);
+        cycle_gas[i] = if gc > i128::MAX as u128 { i128::MAX } else { gc as i128 };
+        old_total_net = old_total_net.saturating_add(profit_wei_i128(c.amount_in, c.amount_out).saturating_sub(cycle_gas[i]));
+    }
+
+    let mut shared_mask = 0u64;
+    for k in 0..d {
+        if pool_uses[k] >= 2 {
+            shared_mask |= 1u64 << k;
+        }
+    }
+    // Restrict re-optimization to shared components touched by cycles added since new_from.
+    let mut active_pools = 0u64;
+    if new_from == 0 {
+        active_pools = shared_mask;
+    } else {
+        for i in new_from.min(m)..m {
+            active_pools |= cycle_mask[i];
+        }
+        for _ in 0..m {
+            let prev = active_pools;
+            for i in 0..m {
+                if (cycle_mask[i] & active_pools) != 0 {
+                    active_pools |= cycle_mask[i];
+                }
+            }
+            if active_pools == prev {
+                break;
+            }
+        }
+        active_pools &= shared_mask;
+    }
+    if active_pools == 0 {
+        for k in 0..d {
+            arena.opt_pool_idx[arena.opt_pids[k].0 as usize] = u8::MAX;
+        }
+        return (0, false);
+    }
+
+    let mut x = [U256::ZERO; MAX_CYCLES_PER_PLAN];
+    for i in 0..m {
+        x[i] = arena.selected[i].amount_in;
+    }
+
+    // Compact L1-resident mutable state for UniV2/UniV3/UniV4 (zero tick-array copies); fallback to opt_prefix/opt_work only for other venues.
+    #[derive(Clone, Copy)]
+    enum OptFast {
+        UniV2 { r0: u128, r1: u128 },
+        Cl { sqrt: U256, liq: u128, tick: i32 },
+        Other,
+    }
+    let mut base_fast = [OptFast::Other; MAX_STEPS_PER_TX];
+    let mut prefix_fast = [OptFast::Other; MAX_STEPS_PER_TX];
+    let mut work_fast = [OptFast::Other; MAX_STEPS_PER_TX];
+    for k in 0..d {
+        let base = graph.pool(arena.opt_pids[k]);
+        let st_fast = match &base.data {
+            PoolData::UniV2(s) => OptFast::UniV2 { r0: s.reserve0, r1: s.reserve1 },
+            PoolData::UniV3(s) => OptFast::Cl { sqrt: s.sqrt_price_x96, liq: s.liquidity, tick: s.tick },
+            PoolData::UniV4(s) => OptFast::Cl { sqrt: s.sqrt_price_x96, liq: s.liquidity, tick: s.tick },
+            _ => {
+                arena.opt_prefix[k] = Some(*base);
+                arena.opt_work[k] = Some(*base);
+                OptFast::Other
+            }
+        };
+        base_fast[k] = st_fast;
+        prefix_fast[k] = st_fast;
+        work_fast[k] = st_fast;
+    }
+
+    #[inline]
+    fn opt_quote<M: VenueMath>(
+        graph: &PoolGraph,
+        fast: &HybridMath<'_, M>,
+        e: &Edge,
+        li: usize,
+        amt: U256,
+        slot: OptFast,
+        other: &Option<PoolEntry>,
+    ) -> (U256, OptFast) {
+        if amt.is_zero() {
+            return (U256::ZERO, slot);
+        }
+        let base = graph.pool(e.pool_id);
+        if !base.active {
+            return (U256::ZERO, slot);
+        }
+        match (slot, &base.data) {
+            (OptFast::UniV2 { r0, r1 }, PoolData::UniV2(s)) => {
+                let outq = v2_out_reserves(r0, r1, s.fee_ppm, e.zero_for_one, amt);
+                let (din, dout) = (amt.saturating_to::<u128>(), outq.saturating_to::<u128>());
+                let next = if e.zero_for_one {
+                    OptFast::UniV2 { r0: r0.saturating_add(din), r1: r1.saturating_sub(dout) }
+                } else {
+                    OptFast::UniV2 { r0: r0.saturating_sub(dout), r1: r1.saturating_add(din) }
+                };
+                (outq, next)
+            }
+            (OptFast::Cl { sqrt, liq, tick }, PoolData::UniV3(s)) => {
+                let tc = (s.tick_count as usize).min(MAX_TICKS_PER_POOL);
+                let (outf, sq, lq, tk) = cl_walk_state_f64(
+                    sqrt, liq, tick, s.fee_ppm, &s.ticks[..tc], e.zero_for_one, u256_to_f64(amt),
+                );
+                (f64_to_u256(outf), OptFast::Cl { sqrt: sq, liq: lq, tick: tk })
+            }
+            (OptFast::Cl { sqrt, liq, tick }, PoolData::UniV4(s)) => {
+                let tc = (s.tick_count as usize).min(MAX_TICKS_PER_POOL);
+                let (outf, sq, lq, tk) = cl_walk_state_f64(
+                    sqrt, liq, tick, s.effective_fee_ppm(), &s.ticks[..tc], e.zero_for_one, u256_to_f64(amt),
+                );
+                (f64_to_u256(outf), OptFast::Cl { sqrt: sq, liq: lq, tick: tk })
+            }
+            _ => {
+                let _ = li;
+                let pool = other.as_ref().expect("opt pool initialized");
+                (fast.quote(pool, e, amt), OptFast::Other)
+            }
+        }
+    }
+
+    let mut probes = 0u32;
+    let mut all_changed_pools = 0u64;
+
+    for sweep in 0..opt_sweeps {
+        if sweep > 0 {
+            for k in 0..d {
+                prefix_fast[k] = base_fast[k];
+                if matches!(base_fast[k], OptFast::Other) {
+                    let dst = arena.opt_prefix[k].as_mut().expect("opt_prefix initialized");
+                    copy_pool_mutable(dst, graph.pool(arena.opt_pids[k]));
+                }
+            }
+        }
+        let mut sweep_changed = false;
+        let mut changed_pools = if sweep == 0 { 0u64 } else { active_pools };
+
+        for i in 0..m {
+            if x[i].is_zero() {
+                continue;
+            }
+            if (cycle_mask[i] & active_pools) != 0 && probes < opt_probe_cap {
+                // Only pools & downstream cycles transitively coupled to cycle i are affected by x[i].
+                let mut dep_pools = cycle_mask[i];
+                let mut dep_cycles = 1u64 << i;
+                for j in (i + 1)..m {
+                    if !x[j].is_zero() && (cycle_mask[j] & dep_pools) != 0 {
+                        dep_cycles |= 1u64 << j;
+                        dep_pools |= cycle_mask[j];
+                    }
+                }
+                let has_downstream = dep_cycles != (1u64 << i);
+                if has_downstream || (cycle_mask[i] & changed_pools) != 0 {
+                    let eval_comp = |cand_x: U256,
+                                     x_cur: &[U256; MAX_CYCLES_PER_PLAN],
+                                     prefix_fast: &[OptFast; MAX_STEPS_PER_TX],
+                                     work_fast: &mut [OptFast; MAX_STEPS_PER_TX],
+                                     arena: &mut SearchArena| -> Option<i128> {
+                        let mut pm = dep_pools;
+                        while pm != 0 {
+                            let k = pm.trailing_zeros() as usize;
+                            pm &= pm - 1;
+                            work_fast[k] = prefix_fast[k];
+                            if matches!(prefix_fast[k], OptFast::Other) {
+                                let src = arena.opt_prefix[k].as_ref().expect("opt_prefix initialized");
+                                let dst = arena.opt_work[k].as_mut().expect("opt_work initialized");
+                                copy_pool_mutable(dst, src);
+                            }
+                        }
+                        let mut total = 0i128;
+                        let mut cm = dep_cycles;
+                        while cm != 0 {
+                            let j = cm.trailing_zeros() as usize;
+                            cm &= cm - 1;
+                            let amt_in = if j == i { cand_x } else { x_cur[j] };
+                            if amt_in.is_zero() {
+                                continue;
+                            }
+                            let cj = &arena.selected[j];
+                            let len = cj.len as usize;
+                            let mut leg_outs = [U256::ZERO; MAX_HOPS];
+                            let mut leg_next = [OptFast::Other; MAX_HOPS];
+                            let mut amt = amt_in;
+                            for q in 0..len {
+                                let e = &graph.edges[cj.edges[q] as usize];
+                                let li = arena.opt_pool_idx[e.pool_id.0 as usize] as usize;
+                                let (outq, next_st) = opt_quote(graph, fast, e, li, amt, work_fast[li], &arena.opt_work[li]);
+                                leg_outs[q] = outq;
+                                leg_next[q] = next_st;
+                                amt = outq;
+                                if amt.is_zero() {
+                                    break;
+                                }
+                            }
+                            let net_j = profit_wei_i128(amt_in, amt).saturating_sub(cycle_gas[j]);
+                            if net_j <= 0 {
+                                if j == i {
+                                    return None;
+                                }
+                                continue;
+                            }
+                            let mut cur_in = amt_in;
+                            for q in 0..len {
+                                let e = &graph.edges[cj.edges[q] as usize];
+                                let li = arena.opt_pool_idx[e.pool_id.0 as usize] as usize;
+                                let outq = leg_outs[q];
+                                if matches!(work_fast[li], OptFast::Other) {
+                                    let pool = arena.opt_work[li].as_mut().expect("opt_work initialized");
+                                    fast.apply(pool, e, cur_in, outq);
+                                } else {
+                                    work_fast[li] = leg_next[q];
+                                }
+                                cur_in = outq;
+                            }
+                            total = total.saturating_add(net_j);
+                        }
+                        Some(total)
+                    };
+
+                    let cur_x = x[i];
+                    probes += 1;
+                    let (mut best_x, mut best_val) = match eval_comp(cur_x, &x, &prefix_fast, &mut work_fast, arena) {
+                        Some(v) => (cur_x, v),
+                        None => {
+                            probes += 1;
+                            (U256::ZERO, eval_comp(U256::ZERO, &x, &prefix_fast, &mut work_fast, arena).unwrap_or(i128::MIN))
+                        }
+                    };
+
+                    for &num in &COARSE_NUMS {
+                        if probes >= opt_probe_cap {
+                            break;
+                        }
+                        let cand_x = if num == 0 {
+                            U256::ZERO
+                        } else {
+                            let scaled = cur_x.saturating_mul(U256::from(num)) / U256::from(100u64);
+                            scaled.clamp(min_in, max_in)
+                        };
+                        if cand_x == best_x || cand_x == cur_x {
+                            continue;
+                        }
+                        probes += 1;
+                        if let Some(v) = eval_comp(cand_x, &x, &prefix_fast, &mut work_fast, arena) {
+                            if v > best_val {
+                                best_val = v;
+                                best_x = cand_x;
+                            }
+                        }
+                    }
+
+                    if !best_x.is_zero() && probes < opt_probe_cap {
+                        let anchor = best_x;
+                        for &num in &FINE_NUMS {
+                            if probes >= opt_probe_cap {
+                                break;
+                            }
+                            let cand_x = (anchor.saturating_mul(U256::from(num)) / U256::from(100u64)).clamp(min_in, max_in);
+                            if cand_x == best_x {
+                                continue;
+                            }
+                            probes += 1;
+                            if let Some(v) = eval_comp(cand_x, &x, &prefix_fast, &mut work_fast, arena) {
+                                if v > best_val {
+                                    best_val = v;
+                                    best_x = cand_x;
+                                }
+                            }
+                        }
+                    }
+
+                    if best_x != x[i] {
+                        x[i] = best_x;
+                        changed_pools |= cycle_mask[i];
+                        all_changed_pools |= cycle_mask[i];
+                        sweep_changed = true;
+                    }
+                }
+            }
+
+            // Advance prefix state through cycle i with updated x[i].
+            let amt_in = x[i];
+            if amt_in.is_zero() {
+                continue;
+            }
+            let ci = &arena.selected[i];
+            let len = ci.len as usize;
+            let mut leg_outs = [U256::ZERO; MAX_HOPS];
+            let mut leg_next = [OptFast::Other; MAX_HOPS];
+            let mut amt = amt_in;
+            for q in 0..len {
+                let e = &graph.edges[ci.edges[q] as usize];
+                let li = arena.opt_pool_idx[e.pool_id.0 as usize] as usize;
+                let (outq, next_st) = opt_quote(graph, fast, e, li, amt, prefix_fast[li], &arena.opt_prefix[li]);
+                leg_outs[q] = outq;
+                leg_next[q] = next_st;
+                amt = outq;
+                if amt.is_zero() {
+                    break;
+                }
+            }
+            if profit_wei_i128(amt_in, amt).saturating_sub(cycle_gas[i]) > 0 {
+                let mut cur_in = amt_in;
+                for q in 0..len {
+                    let e = &graph.edges[ci.edges[q] as usize];
+                    let li = arena.opt_pool_idx[e.pool_id.0 as usize] as usize;
+                    let outq = leg_outs[q];
+                    if matches!(prefix_fast[li], OptFast::Other) {
+                        let pool = arena.opt_prefix[li].as_mut().expect("opt_prefix initialized");
+                        fast.apply(pool, e, cur_in, outq);
+                    } else {
+                        prefix_fast[li] = leg_next[q];
+                    }
+                    cur_in = outq;
+                }
+            } else {
+                x[i] = U256::ZERO;
+                changed_pools |= cycle_mask[i];
+                all_changed_pools |= cycle_mask[i];
+                sweep_changed = true;
+            }
+        }
+
+        if !sweep_changed || probes >= opt_probe_cap {
+            break;
+        }
+    }
+
+    let mut committed = false;
+    if all_changed_pools != 0 {
+        // Exact-math replay ONLY for connected components that actually changed; untouched components stay exact as-is.
+        let mut changed_comp = all_changed_pools;
+        for _ in 0..m {
+            let prev = changed_comp;
+            for i in 0..m {
+                if (cycle_mask[i] & changed_comp) != 0 {
+                    changed_comp |= cycle_mask[i];
+                }
+            }
+            if changed_comp == prev {
+                break;
+            }
+        }
+        let mut pm = changed_comp;
+        while pm != 0 {
+            let k = pm.trailing_zeros() as usize;
+            pm &= pm - 1;
+            arena.opt_work[k] = Some(*graph.pool(arena.opt_pids[k]));
+        }
+        let mut new_sel = [SelectedCycle::EMPTY; MAX_CYCLES_PER_PLAN];
+        let mut new_m = 0usize;
+        let mut new_steps = 0usize;
+        let mut new_total_net = 0i128;
+        let mut touched_changed = 0u64;
+
+        for i in 0..m {
+            let ci = arena.selected[i];
+            let len = ci.len as usize;
+            if (cycle_mask[i] & changed_comp) == 0 {
+                new_sel[new_m] = ci;
+                new_m += 1;
+                new_steps += len;
+                new_total_net = new_total_net.saturating_add(profit_wei_i128(ci.amount_in, ci.amount_out).saturating_sub(cycle_gas[i]));
+                continue;
+            }
+            let amt_in = x[i];
+            if amt_in.is_zero() {
+                continue;
+            }
+            let mut leg_outs = [U256::ZERO; MAX_HOPS];
+            let mut amt = amt_in;
+            for q in 0..len {
+                let e = &graph.edges[ci.edges[q] as usize];
+                let li = arena.opt_pool_idx[e.pool_id.0 as usize] as usize;
+                let pool = arena.opt_work[li].as_ref().expect("opt_work initialized");
+                let outq = math.quote(pool, e, amt);
+                leg_outs[q] = outq;
+                amt = outq;
+                if amt.is_zero() {
+                    break;
+                }
+            }
+            let net_i = profit_wei_i128(amt_in, amt).saturating_sub(cycle_gas[i]);
+            if amt > amt_in && net_i > 0 {
+                let mut cur_in = amt_in;
+                for q in 0..len {
+                    let e = &graph.edges[ci.edges[q] as usize];
+                    let li = arena.opt_pool_idx[e.pool_id.0 as usize] as usize;
+                    let outq = leg_outs[q];
+                    let pool = arena.opt_work[li].as_mut().expect("opt_work initialized");
+                    math.apply(pool, e, cur_in, outq);
+                    cur_in = outq;
+                }
+                new_sel[new_m] = SelectedCycle { len: ci.len, edges: ci.edges, amount_in: amt_in, amount_out: amt };
+                new_m += 1;
+                new_steps += len;
+                new_total_net = new_total_net.saturating_add(net_i);
+                touched_changed |= cycle_mask[i];
+            }
+        }
+
+        if new_m > 0 && (new_total_net > old_total_net || (new_total_net == old_total_net && new_m < m)) {
+            for i in 0..new_m {
+                arena.selected[i] = new_sel[i];
+            }
+            arena.selected_count = new_m;
+            // Update only pools in changed_comp; untouched pools stay intact in arena.overlay.
+            let mut um = changed_comp;
+            while um != 0 {
+                let k = um.trailing_zeros() as usize;
+                um &= um - 1;
+                let pid = arena.opt_pids[k];
+                let raw = pid.0 as usize;
+                if ((touched_changed >> k) & 1) != 0 {
+                    let was_dirty = arena.overlay[raw].is_some();
+                    arena.overlay[raw] = arena.opt_work[k];
+                    if !was_dirty {
+                        assert!(arena.dirty_count < MAX_STEPS_PER_TX);
+                        arena.dirty_pools[arena.dirty_count] = pid;
+                        arena.dirty_count += 1;
+                    }
+                    arena.pool_epoch[raw] = new_m as u16;
+                } else {
+                    arena.overlay[raw] = None;
+                    arena.pool_epoch[raw] = 0;
+                }
+            }
+            // Compact dirty_pools if any pool was pruned out of the overlay.
+            let mut w = 0usize;
+            for r in 0..arena.dirty_count {
+                let pid = arena.dirty_pools[r];
+                if arena.overlay[pid.0 as usize].is_some() {
+                    arena.dirty_pools[w] = pid;
+                    arena.pool_epoch[pid.0 as usize] = new_m as u16;
+                    w += 1;
+                }
+            }
+            arena.dirty_count = w;
+            st.applied = new_m;
+            st.steps_used = new_steps;
+            committed = true;
+        }
+    }
+
+    for k in 0..d {
+        arena.opt_pool_idx[arena.opt_pids[k].0 as usize] = u8::MAX;
+    }
+    (probes, committed)
+}
+
 fn build_step(graph: &PoolGraph, e: &Edge, amount_override: U256) -> SwapStep {
     let pool = graph.pool(e.pool_id);
     let mut s = SwapStep::default();
@@ -1201,9 +1804,14 @@ fn assemble_route(graph: &PoolGraph, ctx: &PlanContext, p: &StrategyParams, aren
         }
     }
     flash = flash.min(ctx.max_flash_weth);
-    let gas_cost = (gas as u128).saturating_mul(ctx.base_fee_wei.saturating_add(ctx.priority_fee_wei));
+    let gas_price = ctx.base_fee_wei.saturating_add(ctx.priority_fee_wei);
+    let gas_cost = (gas as u128).saturating_mul(gas_price);
+    // Short routes incur cold-slot + multi-tick overhead above static per-step estimates;
+    // long routes amortise warm storage slots so exact gas_cost stays well-calibrated.
+    let cold_gas_margin: u64 = if steps <= 4 { 260_000 } else { 0 };
+    let bid_gas_cost = (gas.saturating_add(cold_gas_margin) as u128).saturating_mul(gas_price);
     let gross_f = super::fast_math::u256_to_f64(gross);
-    let bid = optimal_bid_bps_net(gross_f, gas_cost as f64, p);
+    let bid = optimal_bid_bps_net(gross_f, bid_gas_cost as f64, p);
     let ev = super::sizing::p_land(bid as f64, p) * (gross_f * (1.0 - bid as f64 / 10_000.0) - gas_cost as f64);
     if !(ev > 0.0) {
         return; // not worth landing at any admissible bid
@@ -1233,10 +1841,12 @@ fn assemble_route(graph: &PoolGraph, ctx: &PlanContext, p: &StrategyParams, aren
                 g_single += step_gas(kind) as u64;
                 r.steps[q] = build_step(graph, e, U256::ZERO);
             }
-            let g_cost = (g_single as u128).saturating_mul(ctx.base_fee_wei.saturating_add(ctx.priority_fee_wei));
+            let g_cost = (g_single as u128).saturating_mul(gas_price);
+            let s_cold: u64 = if (c.len as usize) <= 4 { 260_000 } else { 0 };
+            let b_cost = (g_single.saturating_add(s_cold) as u128).saturating_mul(gas_price);
             let gr = c.amount_out.saturating_sub(c.amount_in);
             let gr_f = super::fast_math::u256_to_f64(gr);
-            let b = optimal_bid_bps_net(gr_f, g_cost as f64, p);
+            let b = optimal_bid_bps_net(gr_f, b_cost as f64, p);
             r.step_count = c.len as usize;
             r.flash_source = if p.prefer_balancer_flash && !uses_bal { FlashSource::BalancerV2 } else { FlashSource::MorphoBlue };
             r.flash_token = crate::limits::addrs::WETH;
