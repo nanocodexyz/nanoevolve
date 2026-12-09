@@ -362,6 +362,8 @@ pub fn plan<M: VenueMath>(
             let pass_limit = if step_bound { MAX_PASSES } else { 10 };
             let mut eff_scale: (u128, u128) = (0, 0);
             let mut full_evict_passes = 0usize;
+            let mut diverse_spot_tried = false;
+            let mut force_diverse_spot = false;
             for pass in 0..pass_limit {
                 let mut cur_gross = U256::ZERO;
                 if pass == 1 || pass == 2 {
@@ -373,7 +375,9 @@ pub fn plan<M: VenueMath>(
                 let is_post_scale_pass = pass == 1 && arena.selected_count > 0 && cur_gross >= U256::from(500_000_000_000_000_000u128);
                 let is_mid_scale_pass = pass == 2 && step_bound && arena.selected_count > 0 && cur_gross >= U256::from(500_000_000_000_000_000u128);
                 let is_spot_pass = pass >= 1 && !is_post_scale_pass && !is_mid_scale_pass;
-                let bucket_cap: u8 = if step_bound && !is_spot_pass { 6 } else { 0 };
+                let use_diverse_spot = force_diverse_spot && is_spot_pass;
+                force_diverse_spot = false;
+                let bucket_cap: u8 = if step_bound && (!is_spot_pass || use_diverse_spot) { 6 } else { 0 };
                 let had_touched = ctx.touched_count > 0 || arena.dirty_count > 0;
                 arena.cands.reset_with_bucket_cap(p.max_candidates as usize, bucket_cap);
                 for i in 0..arena.dirty_count {
@@ -464,7 +468,26 @@ pub fn plan<M: VenueMath>(
                     let (opt_evals, _) = reoptimize_selected(graph, ctx, &p, math, &hy, arena, &mut st, new_from, sweeps, cap);
                     evaluated += opt_evals;
                 }
-                if (!changed && is_spot_pass) || st.applied >= st.max_cycles || st.resizes_left == 0 {
+                if st.applied >= st.max_cycles || st.resizes_left == 0 {
+                    break;
+                }
+                if !changed && is_spot_pass {
+                    let mut total_gross = U256::ZERO;
+                    for i in 0..arena.selected_count {
+                        let sc = &arena.selected[i];
+                        if sc.amount_out > sc.amount_in {
+                            total_gross = total_gross.saturating_add(sc.amount_out - sc.amount_in);
+                        }
+                    }
+                    if step_bound
+                        && !diverse_spot_tried
+                        && st.steps_used + 2 <= MAX_STEPS_PER_TX
+                        && total_gross >= U256::from(500_000_000_000_000_000u128)
+                    {
+                        diverse_spot_tried = true;
+                        force_diverse_spot = true;
+                        continue;
+                    }
                     break;
                 }
                 if st.steps_used + 2 > MAX_STEPS_PER_TX {
@@ -482,19 +505,40 @@ pub fn plan<M: VenueMath>(
                 let (opt_evals, committed) = reoptimize_selected(graph, ctx, &p, math, &hy, arena, &mut st, 0, f_sweeps, f_cap);
                 evaluated += opt_evals;
                 let freed_steps = st.steps_used < steps_before_opt && st.steps_used + 2 <= MAX_STEPS_PER_TX;
-                if near_cap
-                    && committed
+                let has_room = st.steps_used + 2 <= MAX_STEPS_PER_TX;
+                let mut total_gross = U256::ZERO;
+                for i in 0..arena.selected_count {
+                    let sc = &arena.selected[i];
+                    if sc.amount_out > sc.amount_in {
+                        total_gross = total_gross.saturating_add(sc.amount_out - sc.amount_in);
+                    }
+                }
+                let deep_room_refill = has_room && total_gross >= U256::from(500_000_000_000_000_000u128);
+                if (deep_room_refill || (near_cap && committed))
                     && st.applied < st.max_cycles
                     && st.resizes_left > 0
                 {
-                    let refill_rounds = if freed_steps { 2usize } else { 1usize };
+                    const REFILL_SCALES: [(u128, u128); 3] = [(5, 1), (1, 1), (1, 4)];
+                    let refill_rounds = if deep_room_refill || freed_steps { 2usize } else { 1usize };
+                    let refill_bcap: u8 = if deep_room_refill { 6 } else { 0 };
                     for refill in 0..refill_rounds {
                         let had_touched = ctx.touched_count > 0 || arena.dirty_count > 0;
-                        arena.cands.reset_with_bucket_cap(p.max_candidates as usize, 0);
+                        arena.cands.reset_with_bucket_cap(p.max_candidates as usize, refill_bcap);
                         for i in 0..arena.dirty_count {
                             arena.touched_mark[arena.dirty_pools[i].0 as usize] = true;
                         }
-                        if refill == 0 {
+                        if deep_room_refill {
+                            let rscales: &[(u128, u128)] = if refill == 0 { &REFILL_SCALES } else { &[(1, 1)] };
+                            for &(sn, sd) in rscales {
+                                let only_overlay = eff_scale == (sn, sd);
+                                reprice_at_scale(graph, &hy, arena, sn, sd, only_overlay);
+                                eff_scale = (sn, sd);
+                                let probe_mode = if sn <= 2 * sd { 1u8 } else { 0u8 };
+                                if !(p.spfa_gate && spfa_converged(graph, arena)) {
+                                    search_candidates(graph, &hy, &p, arena, weth, had_touched, probe_mode);
+                                }
+                            }
+                        } else if refill == 0 {
                             let only_overlay = eff_scale == (1, 1);
                             reprice_at_scale(graph, &hy, arena, 1, 1, only_overlay);
                             eff_scale = (1, 1);
@@ -535,7 +579,7 @@ pub fn plan<M: VenueMath>(
                             let (oe, _) = reoptimize_selected(graph, ctx, &p, math, &hy, arena, &mut st, 0, 8, 4096);
                             evaluated += oe;
                         }
-                        if st.applied >= st.max_cycles || st.resizes_left == 0 || (freed_steps && st.steps_used + 2 > MAX_STEPS_PER_TX) {
+                        if st.applied >= st.max_cycles || st.resizes_left == 0 || ((freed_steps || deep_room_refill) && st.steps_used + 2 > MAX_STEPS_PER_TX) {
                             break;
                         }
                     }

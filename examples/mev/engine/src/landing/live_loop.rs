@@ -282,6 +282,17 @@ impl PhantomTobCache {
         Self { entries: [PhantomTobEntry::default(); PHANTOM_TOB_CAP], next_slot: 0 }
     }
 
+    /// Step count of the first sub-cycle in a (possibly stacked) route.
+    pub fn first_cycle_len(route: &crate::types::PlannedRoute) -> usize {
+        let n = route.step_count.min(crate::limits::MAX_STEPS_PER_TX);
+        for i in 1..n {
+            if !route.steps[i].amount_override.is_zero() {
+                return i;
+            }
+        }
+        n
+    }
+
     /// Deterministic FNV-1a signature over a route's step pools, venues, and directions.
     pub fn route_sig(route: &crate::types::PlannedRoute) -> u64 {
         let mut h: u64 = 0xcbf29ce484222325;
@@ -296,6 +307,23 @@ impl PhantomTobCache {
             h = h.wrapping_mul(0x100000001b3);
         }
         h ^ (n as u64)
+    }
+
+    /// Deterministic FNV-1a signature over only the first sub-cycle's pools, venues, and directions.
+    /// Prevents a broken phantom leading cycle from bypassing the cache whenever trailing stacked cycles rotate.
+    pub fn first_cycle_sig(route: &crate::types::PlannedRoute) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let n = Self::first_cycle_len(route);
+        for i in 0..n {
+            let s = &route.steps[i];
+            for &b in s.pool.as_slice() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h ^= (s.kind as u64) | (u64::from(s.zero_for_one) << 8);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^ (n as u64) ^ 0x51a7_c1c1_e000_0001u64
     }
 
     pub fn is_suppressed(&self, sig: u64, block: u64) -> bool {
@@ -330,6 +358,29 @@ impl PhantomTobCache {
             ..PhantomTobEntry::default()
         };
         let n = route.step_count.min(PHANTOM_TOB_POOLS);
+        for i in 0..n {
+            entry.pools[i] = route.steps[i].pool;
+        }
+        entry.pool_count = n as u8;
+        self.entries[self.next_slot] = entry;
+        self.next_slot = (self.next_slot + 1) % PHANTOM_TOB_CAP;
+    }
+
+    /// Insert a first-cycle phantom entry whose pool invalidation list covers only the first sub-cycle.
+    pub fn insert_first_cycle_with_ttl(&mut self, sig: u64, route: &crate::types::PlannedRoute, block: u64, ttl_blocks: u64) {
+        for i in 0..PHANTOM_TOB_CAP {
+            if self.entries[i].active && self.entries[i].sig == sig {
+                self.entries[i].cooldown_until_block = block.saturating_add(ttl_blocks);
+                return;
+            }
+        }
+        let mut entry = PhantomTobEntry {
+            active: true,
+            sig,
+            cooldown_until_block: block.saturating_add(ttl_blocks),
+            ..PhantomTobEntry::default()
+        };
+        let n = Self::first_cycle_len(route).min(PHANTOM_TOB_POOLS);
         for i in 0..n {
             entry.pools[i] = route.steps[i].pool;
         }

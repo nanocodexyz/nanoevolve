@@ -1321,13 +1321,28 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         let tob_routes = po.route_count;
         let mut tob_sent = 0usize;
         let t_tob = Instant::now();
-        if po.route_count > 0 && po.routes[0].step_count <= LIVE_MAX_ROUTE_STEPS && now_ms() < send_cutoff_ms {
-            let top_sig = mevbot::landing::live_loop::PhantomTobCache::route_sig(&po.routes[0]);
-            if !phantom_tob.is_suppressed(top_sig, head) {
-                let mut cand_route = po.routes[0];
-                let est_gross = u128::try_from(cand_route.expected_gross_profit).unwrap_or(0);
-                let est_gas_cost = next_gp.saturating_mul(cand_route.estimated_gas.max(120_000) as u128);
-                let pre_bid = auction.optimal_bid_bps(est_gross, est_gas_cost, 0).clamp(min_bid_bps, max_bid_bps);
+        let tob_cutoff_ms = head_ts_ms.saturating_add(3_000).min(send_cutoff_ms);
+        let mut tob_choice: Option<(mevbot::types::PlannedRoute, u64, u64)> = None;
+        if po.route_count > 0 && now_ms() < tob_cutoff_ms {
+            for ri in 0..po.route_count.min(MAX_CALLS_PER_PLAN) {
+                let r = po.routes[ri];
+                if r.step_count == 0 || r.step_count > LIVE_MAX_ROUTE_STEPS {
+                    continue;
+                }
+                let r_sig = mevbot::landing::live_loop::PhantomTobCache::route_sig(&r);
+                let f_sig = mevbot::landing::live_loop::PhantomTobCache::first_cycle_sig(&r);
+                if phantom_tob.is_suppressed(r_sig, head) || phantom_tob.is_suppressed(f_sig, head) {
+                    continue;
+                }
+                tob_choice = Some((r, r_sig, f_sig));
+                break;
+            }
+        }
+        if let Some((mut cand_route, top_sig, first_sig)) = tob_choice {
+            let est_gross = u128::try_from(cand_route.expected_gross_profit).unwrap_or(0);
+            let est_gas_cost = next_gp.saturating_mul(cand_route.estimated_gas.max(120_000) as u128);
+            let pre_bid = auction.optimal_bid_bps_in_range(est_gross, est_gas_cost, 0, min_bid_bps, max_bid_bps);
+            if pre_bid != mevbot::landing::auction::NO_PROFITABLE_BID_BPS {
                 cand_route.bid_bps = pre_bid;
                 cand_route.min_profit = U256::from(est_gas_cost);
 
@@ -1366,24 +1381,29 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                     None => Executor::Initcode(initcode.clone()),
                 };
                 let verifier = BundleVerifier::new_with_caller(&backend, head_env.spec_id, next_env, &fc, exec_spec, U256::ZERO, addrs::WETH, next_gp, signer_addr)?;
-                if let Some((mut route, vr)) = verify_live_candidates(&verifier, &cands, send_cutoff_ms) {
+                if let Some((mut route, vr)) = verify_live_candidates(&verifier, &cands, tob_cutoff_ms) {
                     let gas_cost = next_gp.saturating_mul(vr.gas_used as u128);
                     // Size builder bid from EVM-verified actual gross profit (net + coinbase + gas).
                     let actual_gross = (vr.profit_wei.max(0) as u128)
                         .saturating_add(u128::try_from(vr.coinbase_wei).unwrap_or(0))
                         .saturating_add(gas_cost);
-                    let bid_bps = auction.optimal_bid_bps(actual_gross, gas_cost, 0).clamp(min_bid_bps, max_bid_bps);
-                    let (final_cd, final_vr) = if bid_bps == route.bid_bps {
-                        (encode_execute_and_bid(&route), vr)
+                    let bid_bps = auction.optimal_bid_bps_in_range(actual_gross, gas_cost, 0, min_bid_bps, max_bid_bps);
+                    let final_pair = if bid_bps == mevbot::landing::auction::NO_PROFITABLE_BID_BPS {
+                        None
+                    } else if bid_bps == route.bid_bps {
+                        Some((encode_execute_and_bid(&route), vr))
                     } else {
                         route.bid_bps = bid_bps;
                         route.min_profit = U256::from(gas_cost);
                         let calldata = encode_execute_and_bid(&route);
                         let gl = (vr.gas_used * 13 / 10).min(MAX_TX_GAS);
                         let rv = verifier.verify(&[CandidateTx { calldata: calldata.clone(), gas_limit: gl }]);
-                        (calldata, rv)
+                        Some((calldata, rv))
                     };
-                    if final_vr.status && final_vr.profit_wei > 0 {
+                    if let Some((final_cd, final_vr)) = final_pair
+                        && final_vr.status
+                        && final_vr.profit_wei > 0
+                    {
                         let t_now_ms = now_ms();
                         let still_head = t_now_ms < send_cutoff_ms && rpc.head().unwrap_or(head) == head;
                         if !still_head {
@@ -1438,10 +1458,12 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                             }
                         }
                     } else {
-                        phantom_tob.insert_with_ttl(top_sig, &po.routes[0], head, 50);
+                        phantom_tob.insert_with_ttl(top_sig, &cand_route, head, 50);
+                        phantom_tob.insert_first_cycle_with_ttl(first_sig, &cand_route, head, 50);
                     }
                 } else {
-                    phantom_tob.insert_with_ttl(top_sig, &po.routes[0], head, 50);
+                    phantom_tob.insert_with_ttl(top_sig, &cand_route, head, 50);
+                    phantom_tob.insert_first_cycle_with_ttl(first_sig, &cand_route, head, 50);
                 }
             }
         }
@@ -1484,6 +1506,9 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                     continue;
                 }
 
+                if now_ms() >= send_cutoff_ms {
+                    break;
+                }
                 // Batch-prefetch exact block head accounts & storage slots for ALL sim_cap victims in ONE RTT (~105ms).
                 {
                     use alloy_consensus::Transaction as _;
@@ -1572,7 +1597,11 @@ fn cmd_live(a: &Args) -> Result<(), String> {
 
                     let est_v_gross = u128::try_from(best_v_route.expected_gross_profit).unwrap_or(0);
                     let est_v_gas = next_bf.saturating_mul(best_v_route.estimated_gas.max(120_000) as u128);
-                    best_v_route.bid_bps = auction.optimal_bid_bps(est_v_gross, est_v_gas, 0).clamp(min_bid_bps, max_bid_bps);
+                    let est_v_bid = auction.optimal_bid_bps_in_range(est_v_gross, est_v_gas, 0, min_bid_bps, max_bid_bps);
+                    if est_v_bid == mevbot::landing::auction::NO_PROFITABLE_BID_BPS {
+                        continue;
+                    }
+                    best_v_route.bid_bps = est_v_bid;
                     best_v_route.min_profit = U256::from(est_v_gas);
 
                     let v_cands = build_live_candidates(best_v_route, U256::from(est_v_gas));
@@ -1625,7 +1654,10 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                     let v_actual_gross = (v_vr.profit_wei.max(0) as u128)
                         .saturating_add(u128::try_from(v_vr.coinbase_wei).unwrap_or(0))
                         .saturating_add(v_gas_cost);
-                    let v_bid_bps = auction.optimal_bid_bps(v_actual_gross, v_gas_cost, 0).clamp(min_bid_bps, max_bid_bps);
+                    let v_bid_bps = auction.optimal_bid_bps_in_range(v_actual_gross, v_gas_cost, 0, min_bid_bps, max_bid_bps);
+                    if v_bid_bps == mevbot::landing::auction::NO_PROFITABLE_BID_BPS {
+                        continue;
+                    }
                     let (v_calldata, v_re) = if v_bid_bps == v_route.bid_bps {
                         (encode_execute_and_bid(&v_route), v_vr)
                     } else {

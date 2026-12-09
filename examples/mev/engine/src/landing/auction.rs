@@ -250,6 +250,85 @@ impl AuctionModel {
         best_bps
     }
 
+    /// Net-surplus-aware argmax over `[min_bps..=max_bps]` (in bps of gross profit) of expected
+    /// landed profit. Models unobserved rival bids as `rival_frac * (gross - gas)` rather than
+    /// `rival_frac * gross`, so small-margin live opportunities where gas consumes >50% of gross
+    /// still bid competitively on net surplus instead of returning 0 and collapsing to `min_bps`.
+    /// Returns [NO_PROFITABLE_BID_BPS] (0) if no bid in `[min_bps..=max_bps]` keeps net profit > 0.
+    pub fn optimal_bid_bps_in_range(
+        &self,
+        gross_profit_wei: u128,
+        gas_cost_wei: u128,
+        observed_rival_wei: u128,
+        min_bps: u16,
+        max_bps: u16,
+    ) -> u16 {
+        if gross_profit_wei == 0 || gross_profit_wei <= gas_cost_wei {
+            return NO_PROFITABLE_BID_BPS;
+        }
+        let lo = min_bps.clamp(1, 9_999);
+        let hi = max_bps.min(9_999);
+        if lo > hi {
+            return NO_PROFITABLE_BID_BPS;
+        }
+        let surplus = gross_profit_wei - gas_cost_wei;
+        let rival = if observed_rival_wei > 0 {
+            (observed_rival_wei as f64).max(1.0)
+        } else {
+            (self.rival_frac * surplus as f64).max(1.0)
+        };
+        let share = self.market_share();
+        let max_feasible_bps = surplus
+            .saturating_mul(10_000)
+            .checked_div(gross_profit_wei)
+            .unwrap_or(0)
+            .min(hi as u128) as u16;
+        if max_feasible_bps < lo {
+            return NO_PROFITABLE_BID_BPS;
+        }
+        let mut best_bps = NO_PROFITABLE_BID_BPS;
+        let mut best_e = f64::NEG_INFINITY;
+        let mut eval_bps = |bps: u16| {
+            let bid = Self::bid_wei_for_bps(gross_profit_wei, bps);
+            if bid == 0 {
+                return;
+            }
+            let spent = bid.saturating_add(gas_cost_wei);
+            if spent < gross_profit_wei {
+                let net = (gross_profit_wei - spent) as f64;
+                let p = share * self.p_beat(bid, rival) * self.p_floor(bid);
+                let e = p * net;
+                if e > best_e {
+                    best_e = e;
+                    best_bps = bps;
+                }
+            }
+        };
+        let mut bps = lo;
+        let mut iters = 0usize;
+        const MAX_RANGE_ITERS: usize = (10_000 / BID_BPS_STEP as usize) + 2;
+        while bps <= max_feasible_bps {
+            iters += 1;
+            assert!(iters <= MAX_RANGE_ITERS, "range bid grid bound");
+            eval_bps(bps);
+            match bps.checked_add(BID_BPS_STEP) {
+                Some(next) => bps = next,
+                None => break,
+            }
+        }
+        // Check the upper feasible boundary in case max_feasible_bps is not aligned to BID_BPS_STEP.
+        eval_bps(max_feasible_bps);
+        if max_feasible_bps > lo {
+            eval_bps(max_feasible_bps - 1);
+        }
+        if best_bps != NO_PROFITABLE_BID_BPS {
+            let bid = Self::bid_wei_for_bps(gross_profit_wei, best_bps);
+            assert!(bid.saturating_add(gas_cost_wei) < gross_profit_wei, "optimum must keep net profit > 0");
+            assert!((lo..=hi).contains(&best_bps), "optimum inside requested range");
+        }
+        best_bps
+    }
+
     /// Online update from one bundle outcome: `market_share` from every outcome, `rival_frac` only
     /// from contested outcomes (our builder built the block, no rival bid observed).
     pub fn observe(&mut self, o: &BidOutcome) {

@@ -689,6 +689,54 @@ mod tests {
     }
 
     #[test]
+    fn optimal_bid_in_range_bids_competitively_on_small_margin_live_backruns() {
+        let m = AuctionModel::default().with_rival_frac(0.85);
+        // Realistic live backrun: gross 0.000152 ETH, gas 0.000100 ETH -> net surplus 0.000052 ETH (~34% of gross).
+        // Old optimal_bid_bps returned 0 (clamped to 100 bps = 3% of surplus); optimal_bid_bps_in_range bids ~85-92% of surplus.
+        let gross = 152_000_000_000_000u128;
+        let gas = 100_000_000_000_000u128;
+        let bps = m.optimal_bid_bps_in_range(gross, gas, 0, 100, 9_200);
+        assert!((2_500..=3_350).contains(&bps), "expected competitive bid on net surplus, got {bps} bps");
+        let bid = AuctionModel::bid_wei_for_bps(gross, bps);
+        assert!(bid + gas < gross, "net profit must remain strictly positive");
+        // High-margin arb stays high inside [100..=9200].
+        let bps_hi = m.optimal_bid_bps_in_range(ETH / 25, ETH / 500, 0, 100, 9_200);
+        assert!((7_500..=9_200).contains(&bps_hi), "high-margin bid {bps_hi}");
+        // Unprofitable (gross <= gas) returns NO_PROFITABLE_BID_BPS (0).
+        assert_eq!(m.optimal_bid_bps_in_range(gas, gas, 0, 100, 9_200), NO_PROFITABLE_BID_BPS);
+        assert_eq!(m.optimal_bid_bps_in_range(gas - 1, gas, 0, 100, 9_200), NO_PROFITABLE_BID_BPS);
+    }
+
+    #[test]
+    fn phantom_tob_first_cycle_sig_suppresses_rotating_stacked_tails() {
+        use crate::landing::live_loop::PhantomTobCache;
+        use crate::types::{PlannedRoute, SwapStep};
+        use alloy_primitives::{Address, U256};
+        let mut r1 = PlannedRoute::default();
+        r1.step_count = 4;
+        r1.steps[0] = SwapStep { pool: Address::repeat_byte(0x11), ..SwapStep::default() };
+        r1.steps[1] = SwapStep { pool: Address::repeat_byte(0x22), ..SwapStep::default() };
+        r1.steps[2] = SwapStep { pool: Address::repeat_byte(0x33), amount_override: U256::from(100u64), ..SwapStep::default() };
+        r1.steps[3] = SwapStep { pool: Address::repeat_byte(0x44), ..SwapStep::default() };
+
+        let mut r2 = r1;
+        r2.steps[2].pool = Address::repeat_byte(0x55);
+        r2.steps[3].pool = Address::repeat_byte(0x66);
+
+        assert_ne!(PhantomTobCache::route_sig(&r1), PhantomTobCache::route_sig(&r2));
+        assert_eq!(PhantomTobCache::first_cycle_sig(&r1), PhantomTobCache::first_cycle_sig(&r2));
+
+        let mut cache = PhantomTobCache::new();
+        let fsig = PhantomTobCache::first_cycle_sig(&r1);
+        cache.insert_first_cycle_with_ttl(fsig, &r1, 100, 50);
+        assert!(cache.is_suppressed(PhantomTobCache::first_cycle_sig(&r2), 110));
+        // Touching only trailing pool does not invalidate first-cycle entry even after TTL.
+        assert_eq!(cache.invalidate_pools_after_ttl(&[Address::repeat_byte(0x33)], 200), 0);
+        // Touching first-cycle pool invalidates it after TTL.
+        assert_eq!(cache.invalidate_pools_after_ttl(&[Address::repeat_byte(0x11)], 200), 1);
+    }
+
+    #[test]
     fn auction_model_is_copy_and_serde_roundtrips() {
         fn assert_copy<T: Copy + Clone + serde::Serialize + serde::de::DeserializeOwned>() {}
         assert_copy::<AuctionModel>();
