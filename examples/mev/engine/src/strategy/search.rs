@@ -2519,6 +2519,45 @@ fn exact_selected_net(graph: &PoolGraph, gas_price: u128, arena: &SearchArena) -
     total_gross.saturating_sub(gw)
 }
 
+#[derive(Clone, Copy)]
+struct FullNetStats {
+    net: i128,
+    gas: u64,
+    cold_pools: u16,
+    cold_toks: u16,
+}
+
+/// Directional gas-risk commit guard for post-polish structural passes.
+/// Gas-neutral/gas-reducing improvements commit strictly on exact_selected_net and full-replay net;
+/// gas/cold-slot-increasing changes require a proportional unmodelled-EVM-gas margin.
+#[inline]
+fn struct_accept(
+    cur_net: i128,
+    best_net: i128,
+    cur: FullNetStats,
+    best: FullNetStats,
+    gas_price: u128,
+) -> bool {
+    if cur_net <= best_net {
+        return false;
+    }
+    let gas_inc = cur.gas.saturating_sub(best.gas);
+    let pool_inc = cur.cold_pools.saturating_sub(best.cold_pools) as u64;
+    let tok_inc = cur.cold_toks.saturating_sub(best.cold_toks) as u64;
+    if gas_inc == 0 && pool_inc == 0 && tok_inc == 0 {
+        return cur.net > best.net;
+    }
+    let extra_gas = gas_inc
+        .max(100_000)
+        .saturating_add(pool_inc.saturating_mul(50_000))
+        .saturating_add(tok_inc.saturating_mul(25_000))
+        .min(250_000);
+    let margin = (extra_gas as u128)
+        .saturating_mul(gas_price)
+        .min(i128::MAX as u128) as i128;
+    cur.net > best.net.saturating_add(margin)
+}
+
 /// Full exact replay net profit (wei) with per-step crossed-tick gas and cold non-WETH token gas.
 /// Used as a strict high-base-fee commit guard for post-polish structural passes (zero allocations).
 fn exact_selected_net_full<M: VenueMath>(
@@ -2527,7 +2566,7 @@ fn exact_selected_net_full<M: VenueMath>(
     math: &M,
     arena: &mut SearchArena,
     weth: TokenId,
-) -> i128 {
+) -> FullNetStats {
     const PER_STEP_TICK_GAS: u64 = 32_000;
     const COLD_TOKEN_GAS: u64 = 25_000;
     arena.reset_overlay();
@@ -2628,7 +2667,12 @@ fn exact_selected_net_full<M: VenueMath>(
     }
     let gc = (total_gas as u128).saturating_mul(gas_price);
     let gw = if gc > i128::MAX as u128 { i128::MAX } else { gc as i128 };
-    total_gross.saturating_sub(gw)
+    FullNetStats {
+        net: total_gross.saturating_sub(gw),
+        gas: total_gas,
+        cold_pools: seen_pn as u16,
+        cold_toks: seen_tn as u16,
+    }
 }
 
 /// Same as exact_selected_net, reading post-trade ticks from arena.opt_work (used in polish_shared_exact).
@@ -4449,14 +4493,12 @@ fn post_polish_refine<M: VenueMath>(
 ) -> u32 {
     let mut evaluated = 0u32;
     let gas_price = ctx.base_fee_wei.saturating_add(ctx.priority_fee_wei);
-    // Conservative unmodelled EVM gas margin (150k gas) for structural cycle/pool replacements
-    // so high-base-fee blocks never trade into higher-gas routes for a smaller gross gain.
-    let struct_margin = (150_000u128.saturating_mul(gas_price)).min(i128::MAX as u128) as i128;
     let mut best_full = exact_selected_net_full(graph, gas_price, math, arena, weth);
     let mut best_sel = arena.selected;
     let mut best_m = arena.selected_count;
     let mut best_st = *st;
     let mut best_net = exact_selected_net(graph, gas_price, arena);
+    let mut did_struct = false;
 
     // A. Post-polish refill if polish_shared_exact dropped a cycle and freed >= 2 steps.
     if steps_after_pol < steps_before_pol
@@ -4476,12 +4518,13 @@ fn post_polish_refine<M: VenueMath>(
         }
         let cur_full = exact_selected_net_full(graph, gas_price, math, arena, weth);
         let cur_net = exact_selected_net(graph, gas_price, arena);
-        if cur_net > best_net && cur_full > best_full.saturating_add(struct_margin) {
+        if struct_accept(cur_net, best_net, cur_full, best_full, gas_price) {
             best_sel = arena.selected;
             best_m = arena.selected_count;
             best_st = *st;
             best_net = cur_net;
             best_full = cur_full;
+            did_struct = true;
         } else {
             arena.selected = best_sel;
             arena.selected_count = best_m;
@@ -4506,12 +4549,13 @@ fn post_polish_refine<M: VenueMath>(
             }
             let cur_full = exact_selected_net_full(graph, gas_price, math, arena, weth);
             let cur_net = exact_selected_net(graph, gas_price, arena);
-            if cur_net > best_net && cur_full > best_full.saturating_add(struct_margin) {
+            if struct_accept(cur_net, best_net, cur_full, best_full, gas_price) {
                 best_sel = arena.selected;
                 best_m = arena.selected_count;
                 best_st = *st;
                 best_net = cur_net;
                 best_full = cur_full;
+                did_struct = true;
             } else {
                 arena.selected = best_sel;
                 arena.selected_count = best_m;
@@ -4542,40 +4586,60 @@ fn post_polish_refine<M: VenueMath>(
             }
             let cur_full = exact_selected_net_full(graph, gas_price, math, arena, weth);
             let cur_net = exact_selected_net(graph, gas_price, arena);
-            if cur_net > best_net && cur_full > best_full.saturating_add(struct_margin) {
+            if struct_accept(cur_net, best_net, cur_full, best_full, gas_price) {
                 best_sel = arena.selected;
                 best_m = arena.selected_count;
                 best_st = *st;
                 best_net = cur_net;
                 best_full = cur_full;
+                did_struct = true;
             } else {
                 arena.selected = best_sel;
                 arena.selected_count = best_m;
+                *st = best_st;
                 sync_overlay_exact(graph, math, arena);
             }
         } else {
             arena.selected = best_sel;
             arena.selected_count = best_m;
+            *st = best_st;
             sync_overlay_exact(graph, math, arena);
         }
     }
 
-    // D. Post-polish leave-one-out weak-tail replacement when step-capped.
-    let mut cur_steps = 0usize;
-    for i in 0..best_m {
-        cur_steps += best_sel[i].len as usize;
+    // D. Post-polish exact-marginal leave-1-out and leave-2-out weak-tail replacement when step-capped.
+    let mut p5 = *p;
+    if p5.max_hops < 5 {
+        p5.max_hops = 5;
     }
-    if cur_steps >= 56 && best_m >= 4 && best_st.resizes_left > 0 {
-        let mut weak_idx = [usize::MAX; 3];
-        let mut weak_dens = [U256::MAX; 3];
+    let mut weak_idx = [usize::MAX; 4];
+    for _drop_pass in 0..2usize {
+        let mut cur_steps = 0usize;
         for i in 0..best_m {
-            let sc = &best_sel[i];
-            let prof = sc.amount_out.saturating_sub(sc.amount_in);
-            let dens = prof / U256::from((sc.len as u64).max(1));
-            if dens < weak_dens[2] {
-                weak_dens[2] = dens;
-                weak_idx[2] = i;
-                let mut s = 2usize;
+            cur_steps += best_sel[i].len as usize;
+        }
+        if cur_steps < 56 || best_m < 4 || best_st.resizes_left == 0 {
+            break;
+        }
+        weak_idx = [usize::MAX; 4];
+        let mut weak_dens = [i128::MAX; 4];
+        for i in 0..best_m {
+            let mut kept = 0usize;
+            for idx in 0..best_m {
+                if idx != i {
+                    arena.selected[kept] = best_sel[idx];
+                    kept += 1;
+                }
+            }
+            arena.selected_count = kept;
+            sync_overlay_exact(graph, math, arena);
+            let without_i = exact_selected_net(graph, gas_price, arena);
+            let marg = best_net.saturating_sub(without_i);
+            let dens = marg / (best_sel[i].len as i128).max(1);
+            if dens < weak_dens[3] {
+                weak_dens[3] = dens;
+                weak_idx[3] = i;
+                let mut s = 3usize;
                 while s > 0 && weak_dens[s] < weak_dens[s - 1] {
                     weak_dens.swap(s, s - 1);
                     weak_idx.swap(s, s - 1);
@@ -4583,7 +4647,13 @@ fn post_polish_refine<M: VenueMath>(
                 }
             }
         }
-        for wi in 0..3usize {
+        arena.selected = best_sel;
+        arena.selected_count = best_m;
+        *st = best_st;
+        sync_overlay_exact(graph, math, arena);
+
+        let mut committed = false;
+        for wi in 0..4usize {
             let drop_i = weak_idx[wi];
             if drop_i == usize::MAX || drop_i >= best_m {
                 break;
@@ -4598,8 +4668,10 @@ fn post_polish_refine<M: VenueMath>(
             arena.selected_count = kept;
             let mut trial_st = best_st;
             let _ = rebuild_overlay_exact(graph, gas_price, math, arena, &mut trial_st);
+            let freed = MAX_STEPS_PER_TX.saturating_sub(trial_st.steps_used);
+            let p_ref = if freed >= 5 { &p5 } else { p };
             if trial_st.steps_used + 2 <= MAX_STEPS_PER_TX && trial_st.applied < trial_st.max_cycles && trial_st.resizes_left > 0 {
-                evaluated += post_freed_refill(graph, ctx, p, math, hy, arena, &mut trial_st, weth);
+                evaluated += post_freed_refill(graph, ctx, p_ref, math, hy, arena, &mut trial_st, weth);
             }
             if arena.selected_count >= 2 {
                 let (oe2, _) = reoptimize_selected(graph, ctx, p, math, hy, arena, &mut trial_st, 0, 6, 4096);
@@ -4611,17 +4683,115 @@ fn post_polish_refine<M: VenueMath>(
             }
             let cur_full = exact_selected_net_full(graph, gas_price, math, arena, weth);
             let cur_net = exact_selected_net(graph, gas_price, arena);
-            if cur_net > best_net && cur_full > best_full.saturating_add(struct_margin) {
+            if struct_accept(cur_net, best_net, cur_full, best_full, gas_price) {
                 best_sel = arena.selected;
                 best_m = arena.selected_count;
+                best_st = trial_st;
+                *st = best_st;
                 best_net = cur_net;
                 best_full = cur_full;
+                did_struct = true;
+                committed = true;
                 break;
             } else {
                 arena.selected = best_sel;
                 arena.selected_count = best_m;
+                *st = best_st;
                 sync_overlay_exact(graph, math, arena);
             }
+        }
+        if !committed {
+            break;
+        }
+    }
+
+    // D2. Leave-two-out weak-tail replacement (frees 5-8 steps for deep 4/5-hop or multi-cycle refill).
+    let mut cur_steps_2 = 0usize;
+    for i in 0..best_m {
+        cur_steps_2 += best_sel[i].len as usize;
+    }
+    if cur_steps_2 >= 56 && best_m >= 5 && best_st.resizes_left > 0 {
+        let pairs = [(weak_idx[0], weak_idx[1]), (weak_idx[0], weak_idx[2])];
+        for (d0, d1) in pairs {
+            if d0 == usize::MAX || d1 == usize::MAX || d0 == d1 || d0 >= best_m || d1 >= best_m {
+                continue;
+            }
+            let mut kept = 0usize;
+            for idx in 0..best_m {
+                if idx != d0 && idx != d1 {
+                    arena.selected[kept] = best_sel[idx];
+                    kept += 1;
+                }
+            }
+            arena.selected_count = kept;
+            let mut trial_st = best_st;
+            let _ = rebuild_overlay_exact(graph, gas_price, math, arena, &mut trial_st);
+            let freed = MAX_STEPS_PER_TX.saturating_sub(trial_st.steps_used);
+            let p_ref = if freed >= 5 { &p5 } else { p };
+            if trial_st.steps_used + 2 <= MAX_STEPS_PER_TX && trial_st.applied < trial_st.max_cycles && trial_st.resizes_left > 0 {
+                evaluated += post_freed_refill(graph, ctx, p_ref, math, hy, arena, &mut trial_st, weth);
+            }
+            if arena.selected_count >= 2 {
+                let (oe2, _) = reoptimize_selected(graph, ctx, p, math, hy, arena, &mut trial_st, 0, 6, 4096);
+                evaluated += oe2;
+            }
+            evaluated += polish_unshared_exact(graph, ctx, p, math, arena);
+            if arena.selected_count >= 2 {
+                evaluated += polish_shared_exact::<M, false>(graph, ctx, p, math, arena);
+            }
+            let cur_full = exact_selected_net_full(graph, gas_price, math, arena, weth);
+            let cur_net = exact_selected_net(graph, gas_price, arena);
+            if struct_accept(cur_net, best_net, cur_full, best_full, gas_price) {
+                best_sel = arena.selected;
+                best_m = arena.selected_count;
+                best_st = trial_st;
+                *st = best_st;
+                best_net = cur_net;
+                best_full = cur_full;
+                did_struct = true;
+                break;
+            } else {
+                arena.selected = best_sel;
+                arena.selected_count = best_m;
+                *st = best_st;
+                sync_overlay_exact(graph, math, arena);
+            }
+        }
+    }
+
+    // C2. One extra 1-opt / 2-to-1 leg mutation pass if any structural pass above improved the plan.
+    if did_struct && arena.selected_count >= 2 {
+        let (me2, did_mut2) = mutate_selected_legs(graph, ctx, p, math, hy, arena, st, weth);
+        evaluated += me2;
+        if did_mut2 {
+            if arena.selected_count >= 2 {
+                let _ = coalesce_duplicate_cycles(graph, ctx, math, arena, st);
+                let (oe2, _) = reoptimize_selected(graph, ctx, p, math, hy, arena, st, 0, 8, 8192);
+                evaluated += oe2;
+            }
+            evaluated += polish_unshared_exact(graph, ctx, p, math, arena);
+            if arena.selected_count >= 2 {
+                evaluated += polish_shared_exact::<M, false>(graph, ctx, p, math, arena);
+            }
+            let cur_full = exact_selected_net_full(graph, gas_price, math, arena, weth);
+            let cur_net = exact_selected_net(graph, gas_price, arena);
+            if struct_accept(cur_net, best_net, cur_full, best_full, gas_price) {
+                best_sel = arena.selected;
+                best_m = arena.selected_count;
+                best_st = *st;
+                best_net = cur_net;
+                best_full = cur_full;
+            } else {
+                arena.selected = best_sel;
+                arena.selected_count = best_m;
+                *st = best_st;
+                sync_overlay_exact(graph, math, arena);
+            }
+        } else {
+            arena.selected = best_sel;
+            arena.selected_count = best_m;
+            *st = best_st;
+            sync_overlay_exact(graph, math, arena);
         }
     }
 
@@ -4630,9 +4800,10 @@ fn post_polish_refine<M: VenueMath>(
         evaluated += polish_shared_exact::<M, true>(graph, ctx, p, math, arena);
         let cur_full = exact_selected_net_full(graph, gas_price, math, arena, weth);
         let cur_net = exact_selected_net(graph, gas_price, arena);
-        if cur_net <= best_net || cur_full <= best_full {
+        if cur_net <= best_net || cur_full.net <= best_full.net {
             arena.selected = best_sel;
             arena.selected_count = best_m;
+            *st = best_st;
             sync_overlay_exact(graph, math, arena);
         }
     }
@@ -5006,6 +5177,8 @@ fn splice_interior_cycles<M: VenueMath>(
 /// Strictly-monotonic 1-opt parallel-edge pool substitution (de-conflicting contested pools and
 /// upgrading individual legs) plus 2-to-1 direct-edge shortcut compression.
 /// Zero heap allocations; bounded attempts; commits strictly on exact_selected_net improvement.
+#[inline(never)]
+#[cold]
 fn mutate_selected_legs<M: VenueMath>(
     graph: &PoolGraph,
     ctx: &PlanContext,
@@ -5016,10 +5189,10 @@ fn mutate_selected_legs<M: VenueMath>(
     st: &mut StackState,
     weth: TokenId,
 ) -> (u32, bool) {
-    const MAX_SUB_ROUNDS: usize = 4;
-    const MAX_SUB_ATTEMPTS: usize = 48;
-    const MAX_SHORT_ROUNDS: usize = 3;
-    const MAX_SHORT_ATTEMPTS: usize = 24;
+    const MAX_SUB_ROUNDS: usize = 6;
+    const MAX_SUB_ATTEMPTS: usize = 128;
+    const MAX_SHORT_ROUNDS: usize = 4;
+    const MAX_SHORT_ATTEMPTS: usize = 64;
 
     let gas_price = ctx.base_fee_wei.saturating_add(ctx.priority_fee_wei);
     let min_in = U256::from(p.min_trade_wei);
@@ -5074,8 +5247,24 @@ fn mutate_selected_legs<M: VenueMath>(
             0
         };
 
+        let mut ord = [0usize; MAX_CYCLES_PER_PLAN];
+        for i in 0..snap_m {
+            ord[i] = i;
+        }
+        for i in 1..snap_m {
+            let key = ord[i];
+            let kp = snap_sel[key].amount_out.saturating_sub(snap_sel[key].amount_in);
+            let mut j = i;
+            while j > 0 && snap_sel[ord[j - 1]].amount_out.saturating_sub(snap_sel[ord[j - 1]].amount_in) < kp {
+                ord[j] = ord[j - 1];
+                j -= 1;
+            }
+            ord[j] = key;
+        }
+
         for tier in 0..2usize {
-            for i in 0..snap_m {
+            for oi in 0..snap_m {
+                let i = ord[oi];
                 let ci = snap_sel[i];
                 let len = ci.len as usize;
                 let mut cycle_shares = false;
@@ -5084,6 +5273,18 @@ fn mutate_selected_legs<M: VenueMath>(
                         cycle_shares = true;
                         break;
                     }
+                }
+                let mut leg_in = [U256::ZERO; MAX_HOPS];
+                let mut cur_amt = ci.amount_in;
+                for r in 0..len {
+                    leg_in[r] = cur_amt;
+                    let er = &graph.edges[ci.edges[r] as usize];
+                    let nxt = hy.quote(graph.pool(er.pool_id), er, cur_amt);
+                    cur_amt = if nxt.is_zero() {
+                        hy.quote(pool_state(graph, &arena.overlay, er.pool_id), er, cur_amt)
+                    } else {
+                        nxt
+                    };
                 }
                 for q in 0..len {
                     if sub_attempts >= MAX_SUB_ATTEMPTS {
@@ -5098,10 +5299,15 @@ fn mutate_selected_legs<M: VenueMath>(
                     if (tier == 0 && !contested) || (tier == 1 && contested) {
                         continue;
                     }
-                    let k_alt = if contested { 4usize } else { 2usize };
+                    let k_alt = if contested { 4usize } else { 3usize };
+                    let q_in = leg_in[q];
+                    if q_in.is_zero() {
+                        continue;
+                    }
+                    let q_fb = (q_in >> 2usize).max(U256::from(1u64));
 
                     let mut best_e = [NO_EDGE; 4];
-                    let mut best_c = [INF; 4];
+                    let mut best_out = [U256::ZERO; 4];
                     for &ei in graph.outgoing_edges(u) {
                         let e = &graph.edges[ei as usize];
                         if e.to_token != v || e.pool_id == old_pid {
@@ -5121,9 +5327,12 @@ fn mutate_selected_legs<M: VenueMath>(
                         if !pool.active {
                             continue;
                         }
-                        let c = hy.spot_neg_log_rate(pool, e);
-                        if !c.is_finite() || c >= DEAD_EDGE_COST {
-                            continue;
+                        let mut score = hy.quote(pool, e, q_in);
+                        if score.is_zero() {
+                            score = hy.quote(pool, e, q_fb);
+                            if score.is_zero() {
+                                continue;
+                            }
                         }
                         let mut same_slot = None;
                         for s in 0..k_alt {
@@ -5133,22 +5342,22 @@ fn mutate_selected_legs<M: VenueMath>(
                             }
                         }
                         if let Some(ss) = same_slot {
-                            if c < best_c[ss] {
+                            if score > best_out[ss] {
                                 best_e[ss] = ei;
-                                best_c[ss] = c;
+                                best_out[ss] = score;
                                 let mut s = ss;
-                                while s > 0 && best_c[s] < best_c[s - 1] {
-                                    best_c.swap(s, s - 1);
+                                while s > 0 && best_out[s] > best_out[s - 1] {
+                                    best_out.swap(s, s - 1);
                                     best_e.swap(s, s - 1);
                                     s -= 1;
                                 }
                             }
-                        } else if c < best_c[k_alt - 1] {
+                        } else if score > best_out[k_alt - 1] {
                             best_e[k_alt - 1] = ei;
-                            best_c[k_alt - 1] = c;
+                            best_out[k_alt - 1] = score;
                             let mut s = k_alt - 1;
-                            while s > 0 && best_c[s] < best_c[s - 1] {
-                                best_c.swap(s, s - 1);
+                            while s > 0 && best_out[s] > best_out[s - 1] {
+                                best_out.swap(s, s - 1);
                                 best_e.swap(s, s - 1);
                                 s -= 1;
                             }
@@ -5228,11 +5437,39 @@ fn mutate_selected_legs<M: VenueMath>(
         let snap_net = exact_selected_net(graph, gas_price, arena);
         let refill_tol = (snap_net / 120).max(0);
 
+        let mut ord_s = [0usize; MAX_CYCLES_PER_PLAN];
         for i in 0..snap_m {
+            ord_s[i] = i;
+        }
+        for i in 1..snap_m {
+            let key = ord_s[i];
+            let kp = snap_sel[key].amount_out.saturating_sub(snap_sel[key].amount_in);
+            let mut j = i;
+            while j > 0 && snap_sel[ord_s[j - 1]].amount_out.saturating_sub(snap_sel[ord_s[j - 1]].amount_in) < kp {
+                ord_s[j] = ord_s[j - 1];
+                j -= 1;
+            }
+            ord_s[j] = key;
+        }
+
+        for oi in 0..snap_m {
+            let i = ord_s[oi];
             let ci = snap_sel[i];
             let len = ci.len as usize;
             if len < 3 {
                 continue;
+            }
+            let mut leg_in = [U256::ZERO; MAX_HOPS];
+            let mut cur_amt = ci.amount_in;
+            for r in 0..len {
+                leg_in[r] = cur_amt;
+                let er = &graph.edges[ci.edges[r] as usize];
+                let nxt = hy.quote(graph.pool(er.pool_id), er, cur_amt);
+                cur_amt = if nxt.is_zero() {
+                    hy.quote(pool_state(graph, &arena.overlay, er.pool_id), er, cur_amt)
+                } else {
+                    nxt
+                };
             }
             for q in 0..(len - 1) {
                 if short_attempts >= MAX_SHORT_ATTEMPTS {
@@ -5243,8 +5480,13 @@ fn mutate_selected_legs<M: VenueMath>(
                 if u == v {
                     continue;
                 }
-                let mut best_e = [NO_EDGE; 2];
-                let mut best_c = [INF; 2];
+                let q_in = leg_in[q];
+                if q_in.is_zero() {
+                    continue;
+                }
+                let q_fb = (q_in >> 2usize).max(U256::from(1u64));
+                let mut best_e = [NO_EDGE; 3];
+                let mut best_out = [U256::ZERO; 3];
                 for &ei in graph.outgoing_edges(u) {
                     let e = &graph.edges[ei as usize];
                     if e.to_token != v {
@@ -5264,23 +5506,43 @@ fn mutate_selected_legs<M: VenueMath>(
                     if !pool.active {
                         continue;
                     }
-                    let c = hy.spot_neg_log_rate(pool, e);
-                    if !c.is_finite() || c >= DEAD_EDGE_COST {
-                        continue;
-                    }
-                    if c < best_c[0] {
-                        if best_e[0] != NO_EDGE && graph.edges[best_e[0] as usize].pool_id != e.pool_id {
-                            best_e[1] = best_e[0];
-                            best_c[1] = best_c[0];
+                    let mut score = hy.quote(pool, e, q_in);
+                    if score.is_zero() {
+                        score = hy.quote(pool, e, q_fb);
+                        if score.is_zero() {
+                            continue;
                         }
-                        best_e[0] = ei;
-                        best_c[0] = c;
-                    } else if c < best_c[1] && (best_e[0] == NO_EDGE || graph.edges[best_e[0] as usize].pool_id != e.pool_id) {
-                        best_e[1] = ei;
-                        best_c[1] = c;
+                    }
+                    let mut same_slot = None;
+                    for s in 0..3usize {
+                        if best_e[s] != NO_EDGE && graph.edges[best_e[s] as usize].pool_id == e.pool_id {
+                            same_slot = Some(s);
+                            break;
+                        }
+                    }
+                    if let Some(ss) = same_slot {
+                        if score > best_out[ss] {
+                            best_e[ss] = ei;
+                            best_out[ss] = score;
+                            let mut s = ss;
+                            while s > 0 && best_out[s] > best_out[s - 1] {
+                                best_out.swap(s, s - 1);
+                                best_e.swap(s, s - 1);
+                                s -= 1;
+                            }
+                        }
+                    } else if score > best_out[2] {
+                        best_e[2] = ei;
+                        best_out[2] = score;
+                        let mut s = 2usize;
+                        while s > 0 && best_out[s] > best_out[s - 1] {
+                            best_out.swap(s, s - 1);
+                            best_e.swap(s, s - 1);
+                            s -= 1;
+                        }
                     }
                 }
-                for s in 0..2usize {
+                for s in 0..3usize {
                     let dir_ei = best_e[s];
                     if dir_ei == NO_EDGE || short_attempts >= MAX_SHORT_ATTEMPTS {
                         break;
