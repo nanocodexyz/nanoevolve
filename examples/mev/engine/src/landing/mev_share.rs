@@ -9,13 +9,13 @@
 //! switch before sending, sets `canRevert: false` on the searcher tx, and returns without network
 //! I/O in dry-run mode.
 
-use crate::graph::PoolGraph;
+use crate::graph::{Edge, PoolGraph};
 use crate::landing::safety::{GuardDenial, SafetyGuard, SendPermit};
 use crate::landing::titan::{FlashbotsAuth, LandingError, SignedTx};
 use crate::limits::{MAX_CALLS_PER_PLAN, MAX_STEPS_PER_TX, addrs};
 use crate::state::updater::{GraphUpdater, UpdateResult, topics};
 use crate::strategy::{self, SearchArena, StrategyParams, VenueMath};
-use crate::types::{PlanContext, PlannedRoute, PoolData, PoolId};
+use crate::types::{PlanContext, PlannedRoute, PoolData, PoolEntry, PoolId, SwapStep, VenueKind};
 use alloy_primitives::{Address, B256, Bytes, Log, LogData, U256};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -488,6 +488,8 @@ pub struct MevShareCandidate {
     pub route: PlannedRoute,
     pub touched_pools: usize,
     pub logs_applied: u32,
+    /// Gross profit added by the hint logs over pre-hint base-graph state.
+    pub incremental_gross_wei: u128,
 }
 
 /// Collects all active tracked pool addresses (plus singleton managers) for O(1) hint pre-filtering.
@@ -533,6 +535,76 @@ fn route_touches_any_pool(route: &PlannedRoute, graph: &PoolGraph, touched: &[Po
     false
 }
 
+fn find_matching_edge<'a>(graph: &'a PoolGraph, step: &SwapStep) -> Option<(&'a PoolEntry, &'a Edge)> {
+    let from = graph.find_token(step.token_in)?;
+    let to = graph.find_token(step.token_out)?;
+    let fi = from.0 as usize;
+    let deg = graph.adj_len[fi] as usize;
+    for k in 0..deg {
+        let ei = graph.adj[fi][k] as usize;
+        let e = &graph.edges[ei];
+        if !e.active || e.to_token != to {
+            continue;
+        }
+        let Some(p) = graph.pools.get(e.pool_id.0 as usize).and_then(|o| o.as_ref()) else {
+            continue;
+        };
+        if !p.active || p.address != step.pool || p.kind != step.kind {
+            continue;
+        }
+        let singleton_ok = match &p.data {
+            PoolData::UniV4(s) => s.pool_id == step.pool_id,
+            PoolData::BalancerV2(s) => s.pool_id == step.pool_id,
+            _ => true,
+        };
+        if !singleton_ok {
+            continue;
+        }
+        let dir_ok = match p.kind {
+            VenueKind::CurveStable | VenueKind::CurveCrypto | VenueKind::BalancerV2 => {
+                e.coin_i == step.curve_i && e.coin_j == step.curve_j
+            }
+            _ => e.zero_for_one == step.zero_for_one,
+        };
+        if dir_ok {
+            return Some((p, e));
+        }
+    }
+    None
+}
+
+/// Evaluates a planned route's gross profit on `graph` without mutating it.
+/// Used to separate genuine hint-induced arbitrage from pre-existing stale/phantom TOB routes.
+pub(crate) fn simulate_planned_route_gross<M: VenueMath>(
+    route: &PlannedRoute,
+    graph: &PoolGraph,
+    math: &M,
+) -> u128 {
+    let n = route.step_count.min(MAX_STEPS_PER_TX);
+    if n == 0 || route.amount_in.is_zero() {
+        return 0;
+    }
+    let mut total_gross = 0u128;
+    let mut sub_in = route.amount_in;
+    let mut amt = route.amount_in;
+    for i in 0..n {
+        let step = &route.steps[i];
+        if i > 0 && !step.amount_override.is_zero() {
+            total_gross = total_gross.saturating_add(amt.saturating_sub(sub_in).saturating_to::<u128>());
+            sub_in = step.amount_override;
+            amt = step.amount_override;
+        }
+        let Some((pool, edge)) = find_matching_edge(graph, step) else {
+            return 0;
+        };
+        amt = math.quote(pool, edge, amt);
+        if amt.is_zero() {
+            return 0;
+        }
+    }
+    total_gross.saturating_add(amt.saturating_sub(sub_in).saturating_to::<u128>())
+}
+
 /// Plans an atomic backrun against a MEV-Share hint's unredacted logs.
 ///
 /// Caller reuses `scratch_graph`, `updater`, and `arena` across hints so no pool-graph
@@ -570,7 +642,10 @@ pub fn plan_mev_share_hint<M: VenueMath>(
         ..PlanContext::default()
     };
     upd.fill_context(&mut ctx);
-    let po = strategy::plan(scratch_graph, &ctx, params, math, arena);
+    // Restrict MEV-Share backruns to a single cycle so unrelated base-graph cycles cannot piggyback.
+    let mut ms_params = *params;
+    ms_params.max_cycles_per_tx = 1;
+    let po = strategy::plan(scratch_graph, &ctx, &ms_params, math, arena);
     if po.route_count == 0 {
         return None;
     }
@@ -583,11 +658,26 @@ pub fn plan_mev_share_hint<M: VenueMath>(
         if !route_touches_any_pool(&r, scratch_graph, upd.touched_pools()) {
             continue;
         }
+        let post_gross = u128::try_from(r.expected_gross_profit).unwrap_or(0);
+        let pre_gross = simulate_planned_route_gross(&r, base_graph, math);
+        if post_gross <= pre_gross {
+            continue;
+        }
+        let incremental_gross_wei = post_gross - pre_gross;
+        let est_gas_cost = base_fee_wei.saturating_mul(r.estimated_gas.max(150_000) as u128);
+        if incremental_gross_wei <= est_gas_cost {
+            continue;
+        }
+        // Reject routes whose profit was already mostly present on base_graph (stale/phantom TOB).
+        if pre_gross > est_gas_cost && incremental_gross_wei.saturating_mul(2) < post_gross {
+            continue;
+        }
         return Some(MevShareCandidate {
             victim_hash: hint.hash,
             route: r,
             touched_pools: upd.count,
             logs_applied: alloy_logs.len() as u32,
+            incremental_gross_wei,
         });
     }
     None
@@ -994,5 +1084,111 @@ mod tests {
         guard.finish_bundle(permit);
         srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn v2_sync_hint(pool: Address, r0: u128, r1: u128, hash_byte: u8) -> MevShareHint {
+        let mut data = [0u8; 64];
+        data[16..32].copy_from_slice(&r0.to_be_bytes());
+        data[48..64].copy_from_slice(&r1.to_be_bytes());
+        MevShareHint {
+            hash: B256::repeat_byte(hash_byte),
+            received_ms: 1,
+            state_block: Some(26_595_000),
+            txs: Vec::new(),
+            logs: vec![MevShareLog {
+                address: pool,
+                topics: vec![topics::v2_sync()],
+                data: Bytes::copy_from_slice(&data),
+            }],
+        }
+    }
+
+    fn build_two_pool_v2_graph(r0_a: u128, r1_a: u128, r0_b: u128, r1_b: u128) -> (Box<PoolGraph>, Address, Address) {
+        use crate::types::UniV2State;
+        use crate::venues::ExactVenueMath;
+        let mut g = PoolGraph::new_boxed();
+        let weth = g.register_token(addrs::WETH, 18);
+        let usdc = g.register_token(addrs::USDC, 6);
+        let p_a = address!("0x1000000000000000000000000000000000000001");
+        let p_b = address!("0x2000000000000000000000000000000000000002");
+        let id_a = g.add_pool(PoolEntry {
+            id: PoolId(0),
+            kind: VenueKind::UniV2,
+            address: p_a,
+            token0: weth,
+            token1: usdc,
+            token0_addr: addrs::WETH,
+            token1_addr: addrs::USDC,
+            active: true,
+            data: PoolData::UniV2(UniV2State { reserve0: r0_a, reserve1: r1_a, fee_ppm: 3000 }),
+        });
+        let id_b = g.add_pool(PoolEntry {
+            id: PoolId(0),
+            kind: VenueKind::UniV2,
+            address: p_b,
+            token0: weth,
+            token1: usdc,
+            token0_addr: addrs::WETH,
+            token1_addr: addrs::USDC,
+            active: true,
+            data: PoolData::UniV2(UniV2State { reserve0: r0_b, reserve1: r1_b, fee_ppm: 3000 }),
+        });
+        let math = ExactVenueMath;
+        strategy::refresh_pool_edges(&mut g, &math, &[id_a, id_b]);
+        (g, p_a, p_b)
+    }
+
+    #[test]
+    fn plan_mev_share_hint_accepts_genuine_hint_created_arb() {
+        use crate::venues::ExactVenueMath;
+        let eth = 10u128.pow(18);
+        let usdc_u = 10u128.pow(6);
+        // Balanced base graph: both pools at 2000 USDC/WETH -> zero pre-hint arb.
+        let (base, p_a, _p_b) = build_two_pool_v2_graph(
+            100 * eth, 200_000 * usdc_u,
+            100 * eth, 200_000 * usdc_u,
+        );
+        let mut scratch = PoolGraph::new_boxed();
+        let mut updater = GraphUpdater::new_boxed();
+        updater.rebuild(&base);
+        let mut arena = SearchArena::new_boxed();
+        let params = StrategyParams::default();
+        let math = ExactVenueMath;
+
+        // Hint pushes pool A reserves to 110 WETH / 182,000 USDC (WETH cheap on A vs B).
+        let hint = v2_sync_hint(p_a, 110 * eth, 182_000 * usdc_u, 0x55);
+        let cand = plan_mev_share_hint(
+            &hint, &base, &mut scratch, &mut updater, &mut arena, &params, &math,
+            1_000_000_000, 26_595_001, 16,
+        );
+        let cand = cand.expect("genuine hint-induced arb must be accepted");
+        assert!(cand.incremental_gross_wei > 0);
+        assert_eq!(cand.route.step_count, 2);
+    }
+
+    #[test]
+    fn plan_mev_share_hint_rejects_preexisting_base_graph_arb() {
+        use crate::venues::ExactVenueMath;
+        let eth = 10u128.pow(18);
+        let usdc_u = 10u128.pow(6);
+        // Base graph ALREADY has a huge 10% stale/phantom arb between A and B.
+        let (base, p_a, _p_b) = build_two_pool_v2_graph(
+            110 * eth, 182_000 * usdc_u,
+            100 * eth, 200_000 * usdc_u,
+        );
+        let mut scratch = PoolGraph::new_boxed();
+        let mut updater = GraphUpdater::new_boxed();
+        updater.rebuild(&base);
+        let mut arena = SearchArena::new_boxed();
+        let params = StrategyParams::default();
+        let math = ExactVenueMath;
+
+        // Tiny Sync nudge on pool A adds <1% on top of the pre-existing stale arb -> must reject.
+        let hint = v2_sync_hint(p_a, 110 * eth + eth / 100, 181_990 * usdc_u, 0x66);
+        let cand = plan_mev_share_hint(
+            &hint, &base, &mut scratch, &mut updater, &mut arena, &params, &math,
+            1_000_000_000, 26_595_001, 16,
+        );
+        assert!(cand.is_none(), "pre-existing base-graph arb must not be attributed to hint");
     }
 }

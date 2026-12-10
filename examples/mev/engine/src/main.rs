@@ -992,9 +992,15 @@ fn observe_reconciled_outcomes(
     }
     let mut unique_blocks: Vec<u64> = Vec::with_capacity(outcomes.len());
     for o in outcomes {
+        if o.is_mev_share && !o.landed {
+            continue;
+        }
         if !unique_blocks.contains(&o.target_block) {
             unique_blocks.push(o.target_block);
         }
+    }
+    if unique_blocks.is_empty() {
+        return;
     }
     let reqs: Vec<(&'static str, serde_json::Value)> = unique_blocks
         .iter()
@@ -1018,6 +1024,11 @@ fn observe_reconciled_outcomes(
         }
     }
     for o in outcomes {
+        // Missed MEV-Share hints expire for many non-auction reasons (victim dropped/not matched);
+        // exclude them from 10-builder auction rival_frac estimation so they do not peg bids at 99.5%.
+        if o.is_mev_share && !o.landed {
+            continue;
+        }
         let built_by_our_builders = if o.landed {
             // Invariant of AuctionModel::observe: a landed private bundle was necessarily built by a builder we reached.
             true
@@ -1250,6 +1261,13 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     let poll_ms: u64 = a.get("poll-ms").and_then(|s| s.parse().ok()).unwrap_or(250).clamp(50, 5_000);
     let mut safety_cfg = SafetyConfig::new(&data_dir, send_mode);
     safety_cfg.max_daily_loss_wei = (max_loss_eth * 1e18) as u128;
+    if let Some(max_bid_eth) = a
+        .get("max-bid-eth")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        safety_cfg.max_bid_wei = (max_bid_eth * 1e18) as u128;
+    }
     safety_cfg.max_gas_per_bundle = max_gas_per_bundle;
     safety_cfg.max_pending_bundles = 32;
     let mut ledger = Ledger::open(&data_dir).map_err(|e| format!("ledger: {e}"))?;
@@ -1640,6 +1658,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                         tx_hashes: [tx.hash, B256::ZERO, B256::ZERO, B256::ZERO], tx_count: 1,
                                         expected_net_profit_wei: final_vr.profit_wei, bid_wei: sim.bid_wei,
                                         pre_eth_balance: live_eth_bal.saturating_to::<u128>(), pre_weth_balance: 0,
+                                        is_mev_share: false,
                                     };
                                     tracker.track(permit, pending_bundle);
                                     tob_sent += 1;
@@ -1717,6 +1736,12 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                             if full_logs == 0 {
                                 continue;
                             }
+                            let ms_target_block = (head + 1)
+                                .max(hint.state_block.map(|s| s.saturating_add(1)).unwrap_or(0));
+                            if ms_target_block > head.saturating_add(2) {
+                                continue;
+                            }
+                            let ms_max_block = ms_target_block.saturating_add(2);
                             let Some(cand) = mevbot::landing::mev_share::plan_mev_share_hint(
                                 hint,
                                 &graph,
@@ -1726,11 +1751,16 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                 &params,
                                 &hybrid,
                                 next_bf,
-                                head + 1,
+                                ms_target_block,
                                 LIVE_MAX_ROUTE_STEPS,
                             ) else {
                                 continue;
                             };
+                            let ms_r_sig = mevbot::landing::live_loop::PhantomTobCache::route_sig(&cand.route);
+                            let ms_f_sig = mevbot::landing::live_loop::PhantomTobCache::first_cycle_sig(&cand.route);
+                            if phantom_tob.is_suppressed(ms_r_sig, head) || phantom_tob.is_suppressed(ms_f_sig, head) {
+                                continue;
+                            }
                             let mut ms_route = cand.route;
                             let ms_gross = u128::try_from(ms_route.expected_gross_profit).unwrap_or(0);
                             let ms_gas_est = ms_route.estimated_gas.clamp(150_000, MAX_TX_GAS);
@@ -1755,9 +1785,12 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                             let ms_calldata = encode_execute_and_bid(&ms_route);
                             let ms_max_fee = next_bf.saturating_mul(145) / 100;
                             let ms_gas_limit = (ms_gas_est * 13 / 10).min(MAX_TX_GAS);
+                            if ws_ingestor.latest_head() > head {
+                                break;
+                            }
                             let ms_ts = now_ms() / 1_000;
                             let ms_sim = SimVerification {
-                                target_block: head + 1,
+                                target_block: ms_target_block,
                                 sim_ok: true,
                                 net_profit_wei: ms_net_wei.min(i128::MAX as u128) as i128,
                                 gas_used: ms_gas_est,
@@ -1765,7 +1798,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                 executor_has_profit_guard: true,
                             };
                             let ms_intent = BundleIntent {
-                                target_block: head + 1,
+                                target_block: ms_target_block,
                                 current_head: head,
                                 base_fee_wei: next_bf,
                                 max_fee_per_gas_wei: ms_max_fee,
@@ -1794,8 +1827,8 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                     let ms_req = mevbot::landing::mev_share::MevShareBundleRequest::from_signed(
                                         cand.victim_hash,
                                         &signed,
-                                        head + 1,
-                                        head + 3,
+                                        ms_target_block,
+                                        ms_max_block,
                                         mev_share_refund_pct,
                                         signer_addr,
                                     );
@@ -1807,7 +1840,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                             let _ = ledger.append(&LedgerRecord::bundle_submitted(
                                                 sent_ms / 1_000,
                                                 bundle_id,
-                                                head + 1,
+                                                ms_target_block,
                                                 res.bundle_hash.clone(),
                                                 &[cand.victim_hash, signed.hash],
                                                 ms_bid_wei,
@@ -1818,13 +1851,14 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                             if res.accepted || res.dry_run {
                                                 let pending_bundle = PendingBundle {
                                                     bundle_id,
-                                                    target_block: head + 3,
+                                                    target_block: ms_max_block,
                                                     tx_hashes: [cand.victim_hash, signed.hash, B256::ZERO, B256::ZERO],
                                                     tx_count: 2,
                                                     expected_net_profit_wei: ms_sim.net_profit_wei,
                                                     bid_wei: ms_bid_wei,
                                                     pre_eth_balance: live_eth_bal.saturating_to::<u128>(),
                                                     pre_weth_balance: 0,
+                                                    is_mev_share: true,
                                                 };
                                                 tracker.track(permit, pending_bundle);
                                                 mev_share_slot_sent += 1;
@@ -1832,8 +1866,9 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                                 guard.finish_bundle(permit);
                                             }
                                             eprintln!(
-                                                "mev-share blk {head}->{}..{} hint={:#x} pools={} logs={} est_net={:.6} ETH bid={}bps accepted={} ({}ms) detail={:?}",
-                                                head + 1, head + 3, cand.victim_hash, cand.touched_pools, cand.logs_applied,
+                                                "mev-share blk {head}->{ms_target_block}..{ms_max_block} hint={:#x} pools={} logs={} inc_gross={:.6} est_net={:.6} ETH bid={}bps accepted={} ({}ms) detail={:?}",
+                                                cand.victim_hash, cand.touched_pools, cand.logs_applied,
+                                                cand.incremental_gross_wei as f64 / 1e18,
                                                 ms_net_wei as f64 / 1e18, ms_bid_bps, res.accepted, res.latency_ms, res.detail
                                             );
                                         }
@@ -2152,6 +2187,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                         tx_hashes: [victim_hash, our_hash, B256::ZERO, B256::ZERO], tx_count: 2,
                                         expected_net_profit_wei: v_re.profit_wei, bid_wei: v_sim.bid_wei,
                                         pre_eth_balance: live_eth_bal.saturating_to::<u128>(), pre_weth_balance: 0,
+                                        is_mev_share: false,
                                     };
                                     tracker.track(permit, pending_bundle);
                                     bundles_sent += 1;

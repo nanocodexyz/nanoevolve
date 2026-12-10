@@ -20,6 +20,7 @@ pub struct PendingBundle {
     pub bid_wei: u128,
     pub pre_eth_balance: u128,
     pub pre_weth_balance: u128,
+    pub is_mev_share: bool,
 }
 
 /// Fixed-capacity table of pending bundles. ZERO hot-path allocations: the table is a stack array.
@@ -116,6 +117,7 @@ impl PendingBundleTracker {
             let entry_bundle_id = entry.bundle_id;
             let entry_target_block = entry.target_block;
             let entry_bid_wei = entry.bid_wei;
+            let entry_is_mev_share = entry.is_mev_share;
             let entry_gross_est = (entry.expected_net_profit_wei.max(0) as u128).saturating_add(entry.bid_wei);
 
             let mut found = false;
@@ -179,6 +181,7 @@ impl PendingBundleTracker {
                 bid_wei: observed_bid_wei,
                 gross_profit_wei: entry_gross_est,
                 landed: found,
+                is_mev_share: entry_is_mev_share,
             });
 
             // Release the permit
@@ -279,6 +282,7 @@ pub struct ReconciledBundle {
     pub bid_wei: u128,
     pub gross_profit_wei: u128,
     pub landed: bool,
+    pub is_mev_share: bool,
 }
 
 fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
@@ -710,6 +714,7 @@ mod tests {
             bid_wei: 5_000_000_000_000_000,
             pre_eth_balance: ETH,
             pre_weth_balance: ETH,
+            is_mev_share: false,
         }
     }
 
@@ -1018,11 +1023,13 @@ mod tests {
             bundle_id: 1, target_block: 101,
             tx_hashes: [victim, our_tx, B256::ZERO, B256::ZERO], tx_count: 2,
             expected_net_profit_wei: 1_000, bid_wei: 500, pre_eth_balance: 10_000, pre_weth_balance: 0,
+            is_mev_share: false,
         }));
         assert!(tracker.track(p2, PendingBundle {
             bundle_id: 2, target_block: 102,
             tx_hashes: [victim, our_tx, B256::ZERO, B256::ZERO], tx_count: 2,
             expected_net_profit_wei: 1_000, bid_wei: 500, pre_eth_balance: 10_000, pre_weth_balance: 0,
+            is_mev_share: false,
         }));
         assert_eq!(tracker.count(), 2);
         assert_eq!(guard.pending(), 2);
@@ -1040,6 +1047,33 @@ mod tests {
         assert_eq!(tracker.count(), 0);
         assert_eq!(guard.pending(), 0);
         assert_eq!(ledger.daily_realized_pnl_wei(T0 + 12), 1_000);
+    }
+
+    #[test]
+    fn reconcile_propagates_is_mev_share_flag() {
+        let dir = TempDir::new("ms_flag");
+        let mut guard = make_guard(&dir);
+        let mut ledger = Ledger::open(dir.path()).unwrap();
+        let mut tracker = PendingBundleTracker::new();
+
+        let p1 = guard.authorize_send(T0, &make_intent(100), &make_sim(101)).unwrap();
+        let mut b1 = make_pending(1, 101);
+        b1.is_mev_share = false;
+        assert!(tracker.track(p1, b1));
+
+        let p2 = guard.authorize_send(T0, &make_intent(100), &make_sim(101)).unwrap();
+        let mut b2 = make_pending(2, 101);
+        b2.is_mev_share = true;
+        assert!(tracker.track(p2, b2));
+
+        let mut outcomes = Vec::new();
+        let (c, m) = tracker.reconcile_with_outcomes(101, T0 + 12, &mut guard, &mut ledger, |_| None, &mut outcomes);
+        assert_eq!((c, m), (0, 2));
+        assert_eq!(outcomes.len(), 2);
+        let o1 = outcomes.iter().find(|o| o.bundle_id == 1).unwrap();
+        let o2 = outcomes.iter().find(|o| o.bundle_id == 2).unwrap();
+        assert!(!o1.is_mev_share && !o1.landed);
+        assert!(o2.is_mev_share && !o2.landed);
     }
 
     #[test]
