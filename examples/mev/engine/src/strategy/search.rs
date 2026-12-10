@@ -5618,6 +5618,173 @@ fn mutate_selected_legs<M: VenueMath>(
         break;
     }
 
+    // Pass C: 1-to-2 leg expansion (u -> v replaced by u -> w -> v) when spare step budget exists.
+    const MAX_EXPAND_ROUNDS: usize = 3;
+    const MAX_EXPAND_ATTEMPTS: usize = 18;
+    let mut exp_attempts = 0usize;
+    'expand: for _round in 0..MAX_EXPAND_ROUNDS {
+        if exp_attempts >= MAX_EXPAND_ATTEMPTS || st.steps_used + 1 > MAX_STEPS_PER_TX {
+            break;
+        }
+        sync_overlay_exact(graph, math, arena);
+        let snap_sel = arena.selected;
+        let snap_m = arena.selected_count;
+        let snap_st = *st;
+        let snap_net = exact_selected_net(graph, gas_price, arena);
+        for i in 0..snap_m {
+            let ci = snap_sel[i];
+            let len = ci.len as usize;
+            if len >= MAX_HOPS || snap_st.steps_used + 1 > MAX_STEPS_PER_TX {
+                continue;
+            }
+            let mut leg_in = [U256::ZERO; MAX_HOPS];
+            let mut leg_out = [U256::ZERO; MAX_HOPS];
+            let mut cur_amt = ci.amount_in;
+            for q in 0..len {
+                leg_in[q] = cur_amt;
+                let e = &graph.edges[ci.edges[q] as usize];
+                let pool = pool_state(graph, &arena.overlay, e.pool_id);
+                let nxt = if pool.active { hy.quote(pool, e, cur_amt) } else { U256::ZERO };
+                leg_out[q] = nxt;
+                cur_amt = if nxt.is_zero() {
+                    if q + 1 == len { ci.amount_out } else { U256::ZERO }
+                } else {
+                    nxt
+                };
+            }
+            for q in 0..len {
+                if exp_attempts >= MAX_EXPAND_ATTEMPTS {
+                    break 'expand;
+                }
+                let q_in = leg_in[q];
+                let q_cur_out = leg_out[q];
+                if q_in.is_zero() || q_cur_out.is_zero() {
+                    continue;
+                }
+                let eq = &graph.edges[ci.edges[q] as usize];
+                let u = eq.from_token;
+                let v = eq.to_token;
+                let mut best_e1 = NO_EDGE;
+                let mut best_e2 = NO_EDGE;
+                let mut best_two_out = q_cur_out;
+                for &ei1 in graph.outgoing_edges(u) {
+                    let e1 = &graph.edges[ei1 as usize];
+                    let w = e1.to_token;
+                    if w == v || w == u || w == weth {
+                        continue;
+                    }
+                    let mut bad_e1 = false;
+                    for r in 0..len {
+                        let er = &graph.edges[ci.edges[r] as usize];
+                        if er.pool_id == e1.pool_id || (r != q && (er.from_token == w || er.to_token == w)) {
+                            bad_e1 = true;
+                            break;
+                        }
+                    }
+                    if bad_e1 {
+                        continue;
+                    }
+                    let p1 = pool_state(graph, &arena.overlay, e1.pool_id);
+                    if !p1.active {
+                        continue;
+                    }
+                    let mid = hy.quote(p1, e1, q_in);
+                    if mid.is_zero() {
+                        continue;
+                    }
+                    for &ei2 in graph.outgoing_edges(w) {
+                        let e2 = &graph.edges[ei2 as usize];
+                        if e2.to_token != v || e2.pool_id == e1.pool_id {
+                            continue;
+                        }
+                        let mut in_rem2 = false;
+                        for r in 0..len {
+                            if graph.edges[ci.edges[r] as usize].pool_id == e2.pool_id {
+                                in_rem2 = true;
+                                break;
+                            }
+                        }
+                        if in_rem2 {
+                            continue;
+                        }
+                        let p2 = pool_state(graph, &arena.overlay, e2.pool_id);
+                        if !p2.active {
+                            continue;
+                        }
+                        let out2 = hy.quote(p2, e2, mid);
+                        if out2 > best_two_out {
+                            best_two_out = out2;
+                            best_e1 = ei1;
+                            best_e2 = ei2;
+                        }
+                    }
+                }
+                if best_e1 == NO_EDGE || best_e2 == NO_EDGE {
+                    continue;
+                }
+                let elen = len + 1;
+                let mut eedges = [0u16; MAX_HOPS];
+                let mut k = 0usize;
+                for r in 0..q {
+                    eedges[k] = ci.edges[r];
+                    k += 1;
+                }
+                eedges[k] = best_e1;
+                k += 1;
+                eedges[k] = best_e2;
+                k += 1;
+                for r in (q + 1)..len {
+                    eedges[k] = ci.edges[r];
+                    k += 1;
+                }
+                if !validate_simple_weth_cycle(graph, weth, &eedges, elen, &snap_sel, snap_m, i, usize::MAX) {
+                    continue;
+                }
+                exp_attempts += 1;
+
+                let mut kept = 0usize;
+                for idx in 0..snap_m {
+                    if idx != i {
+                        arena.selected[kept] = snap_sel[idx];
+                        kept += 1;
+                    }
+                }
+                arena.selected_count = kept;
+                let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                if arena.selected_count < MAX_CYCLES_PER_PLAN && st.steps_used + elen <= MAX_STEPS_PER_TX {
+                    if let Some(sz) = size_cycle(graph, &arena.overlay, math, &eedges[..elen], min_in, max_in, p) {
+                        evals += sz.evals;
+                        if sz.profit > 0 {
+                            let si = arena.selected_count;
+                            arena.selected[si] = SelectedCycle {
+                                len: elen as u8,
+                                edges: eedges,
+                                amount_in: sz.amount_in,
+                                amount_out: sz.amount_out,
+                            };
+                            arena.selected_count += 1;
+                            let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                            if arena.selected_count >= 2 {
+                                let (oe, _) = reoptimize_selected(graph, ctx, p, math, hy, arena, st, 0, 5, 2048);
+                                evals += oe;
+                                let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                            }
+                            if exact_selected_net(graph, gas_price, arena) > snap_net {
+                                changed = true;
+                                continue 'expand;
+                            }
+                        }
+                    }
+                }
+                arena.selected = snap_sel;
+                arena.selected_count = snap_m;
+                *st = snap_st;
+                sync_overlay_exact(graph, math, arena);
+            }
+        }
+        break;
+    }
+
     if changed {
         let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
     }
