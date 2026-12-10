@@ -77,6 +77,10 @@ pub const SUSHI_V3_FACTORY: Address = address!("0xbACEB8eC6b9355Dfc0269C18bac9d6
 pub const AERODROME_SLIPSTREAM_FACTORY: Address = address!("0xf4fd2e6c5b60c5b365cd1b96dd6245e6d60414c2");
 /// CommunityV3 UniswapV3Factory (exact UniV3 ABI).
 pub const COMMUNITY_V3_FACTORY: Address = address!("0x00a38533c68327abe0cc265436e036066e2d6b38");
+/// PancakeSwap V3 factory on Ethereum mainnet (UniV3 view/tick ABI).
+pub const PANCAKE_V3_FACTORY: Address = address!("0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865");
+/// Lista V3 factory on Ethereum mainnet (UniV3 Swap ABI + uniswapV3SwapCallback).
+pub const LISTA_V3_FACTORY: Address = address!("0x956920f97690bdd76a6a10c7ba931dec14f61169");
 /// Uniswap V4 PositionManager (poolKeys(bytes25) maps 25-byte poolId prefix -> PoolKey).
 pub const UNI_V4_POSITION_MANAGER: Address = address!("0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e");
 /// Curve's pseudo address for native ETH.
@@ -142,7 +146,7 @@ impl DiscoveryConfig {
     /// liquidity over a 256-block window while staying bounded under `MAX_POOLS` (2048).
     /// Separate from `Default` so offline backtest benchmarks remain apples-to-apples.
     pub fn live_expanded() -> Self {
-        Self {
+        let mut cfg = Self {
             lookback_blocks: 256,
             cap_v2: 500,
             cap_v3: 500,
@@ -153,7 +157,10 @@ impl DiscoveryConfig {
             cap_ring: 80,
             tick_words: 4,
             ..Self::default()
-        }
+        };
+        cfg.v3_factories.push(PANCAKE_V3_FACTORY);
+        cfg.v3_factories.push(LISTA_V3_FACTORY);
+        cfg
     }
 }
 
@@ -1476,6 +1483,10 @@ mod tests {
             + usize::from(exp.lite_psm);
         assert!(cap_sum <= MAX_POOLS, "expanded caps {cap_sum} exceed MAX_POOLS {MAX_POOLS}");
         assert!(exp.cap_v3 > def.cap_v3 && exp.cap_v4 > def.cap_v4 && exp.cap_curve > def.cap_curve);
+        assert!(!def.v3_factories.contains(&super::PANCAKE_V3_FACTORY));
+        assert!(!def.v3_factories.contains(&super::LISTA_V3_FACTORY));
+        assert!(exp.v3_factories.contains(&super::PANCAKE_V3_FACTORY));
+        assert!(exp.v3_factories.contains(&super::LISTA_V3_FACTORY));
     }
 
     #[test]

@@ -424,7 +424,7 @@ fn curve_crypto_native_uint_underlying_and_usdt_approve_reset() {
     assert_eq!(sim.bal(WETH, DEPLOYER), profit);
     assert_eq!(sim.eth(sim.arb), U256::ZERO);
     let a = sim.view(usdt, allowanceCall { owner: sim.arb, spender: vault }.abi_encode());
-    assert_eq!(U256::from_be_slice(&a), U256::ZERO, "vault consumed the whole allowance");
+    assert!(U256::from_be_slice(&a) >= U256::MAX - o0, "persistent max-approval reset stale USDT allowance and retained max");
 }
 
 #[test]
@@ -503,14 +503,14 @@ fn settlement_and_input_validation_reverts() {
     let r = t.sim.send(DEPLOYER, arb, raw(0, t.u, 1, good.clone()), U256::ZERO);
     assert_eq!(selector(&r), BadBid::SELECTOR);
     let mut bad_kind = good.clone();
-    bad_kind[1].kind = 9;
+    bad_kind[1].kind = 10;
     let r = t.sim.send(DEPLOYER, arb, raw(0, WETH, 0, bad_kind), U256::ZERO);
     assert_eq!(selector(&r), UnknownKind::SELECTOR);
     let r = t.sim.send(DEPLOYER, arb, raw(7, WETH, 0, good.clone()), U256::ZERO);
     assert_eq!(selector(&r), BadRoute::SELECTOR);
     let r = t.sim.send(DEPLOYER, arb, raw(0, WETH, 0, vec![]), U256::ZERO);
     assert_eq!(selector(&r), BadRoute::SELECTOR);
-    let too_many = vec![good[0].clone(); crate::limits::MAX_STEPS_PER_TX + 1];
+    let too_many = vec![good[0].clone(); 257];
     let r = t.sim.send(DEPLOYER, arb, raw(0, WETH, 0, too_many), U256::ZERO);
     assert_eq!(selector(&r), BadRoute::SELECTOR);
 }

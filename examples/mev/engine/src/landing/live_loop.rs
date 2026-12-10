@@ -286,6 +286,30 @@ impl PendingBundleTracker {
         }
         ids
     }
+
+    /// Collect all tx hashes (primary + alt-tier) for bundles expiring at or before head_block.
+    /// Used to pre-fetch receipts in a single batch RPC call before reconcile_with_outcomes.
+    pub fn expiring_tx_hashes(&self, head_block: u64) -> Vec<B256> {
+        let mut out = Vec::new();
+        for i in 0..MAX_PENDING_BUNDLES {
+            let Some(entry) = &self.entries[i] else { continue };
+            if entry.target_block > head_block { continue; }
+            if entry.tx_count == 0 { continue; }
+            let our_idx = (entry.tx_count - 1).min(3);
+            let ph = entry.tx_hashes[our_idx];
+            if ph != B256::ZERO && !out.contains(&ph) {
+                out.push(ph);
+            }
+            let alt_n = (entry.alt_our_count as usize).min(3);
+            for ai in 0..alt_n {
+                let ah = entry.alt_our_hashes[ai];
+                if ah != B256::ZERO && !out.contains(&ah) {
+                    out.push(ah);
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Info returned by the receipt checker closure.
@@ -633,6 +657,104 @@ impl PhantomTobCache {
         }
         cleared
     }
+
+    /// Immediately invalidates cached phantom routes touching any pool in `healed`,
+    /// ignoring cooldown TTL. Use only after an async single-pool refresh confirms
+    /// on-chain pool state actually changed so stale pools heal on the next block
+    /// without causing retry loops on permanently incompatible pools.
+    pub fn invalidate_pools_now(&mut self, healed: &[alloy_primitives::Address]) -> usize {
+        if healed.is_empty() {
+            return 0;
+        }
+        let mut cleared = 0usize;
+        for i in 0..PHANTOM_TOB_CAP {
+            if !self.entries[i].active {
+                continue;
+            }
+            let pc = self.entries[i].pool_count as usize;
+            if self.entries[i].pools[..pc].iter().any(|p| healed.contains(p)) {
+                self.entries[i].active = false;
+                cleared += 1;
+            }
+        }
+        cleared
+    }
+}
+
+/// Decodes raw EVM revert bytes into a concise diagnostic string (known FlashArb custom error,
+/// standard Error(string) / Panic(uint256), or 4-byte hex selector) for TOB revert telemetry.
+pub fn decode_revert_reason(output: &[u8]) -> String {
+    use alloy_primitives::{U256, hex, keccak256};
+
+    if output.is_empty() {
+        return "empty_revert".to_string();
+    }
+    if output.len() < 4 {
+        return format!("raw=0x{}", hex::encode(output));
+    }
+    let sel: [u8; 4] = [output[0], output[1], output[2], output[3]];
+
+    // Error(string): 0x08c379a0
+    if sel == [0x08, 0xc3, 0x79, 0xa0] && output.len() >= 68 {
+        let len = U256::from_be_slice(&output[36..68]).saturating_to::<usize>();
+        let end = 68usize.saturating_add(len).min(output.len());
+        if end > 68 {
+            let msg = String::from_utf8_lossy(&output[68..end]);
+            let clean: String = msg.chars().take(80).collect();
+            return format!("Error({clean})");
+        }
+        return "Error()".to_string();
+    }
+
+    // Panic(uint256): 0x4e487b71
+    if sel == [0x4e, 0x48, 0x7b, 0x71] && output.len() >= 36 {
+        let code = U256::from_be_slice(&output[4..36]).saturating_to::<u64>();
+        return format!("Panic(0x{code:02x})");
+    }
+
+    // Known FlashArb custom errors
+    const KNOWN_ZERO_ARG: &[(&str, &str)] = &[
+        ("NotOwner()", "NotOwner"),
+        ("BadBid()", "BadBid"),
+        ("BadCaller()", "BadCaller"),
+        ("BadRoute()", "BadRoute"),
+        ("Reentrant()", "Reentrant"),
+        ("V4PoolMismatch()", "V4PoolMismatch"),
+        ("V4Partial()", "V4Partial"),
+        ("TransferFailed()", "TransferFailed"),
+        ("ApproveFailed()", "ApproveFailed"),
+        ("BidFailed()", "BidFailed"),
+    ];
+    for &(sig, name) in KNOWN_ZERO_ARG {
+        if keccak256(sig.as_bytes()).as_slice()[..4] == sel {
+            return format!("{name}()");
+        }
+    }
+    if keccak256(b"BadStep(uint256)").as_slice()[..4] == sel {
+        if output.len() >= 36 {
+            let idx = U256::from_be_slice(&output[4..36]).saturating_to::<u64>();
+            return format!("BadStep({idx})");
+        }
+        return "BadStep(?)".to_string();
+    }
+    if keccak256(b"UnknownKind(uint8)").as_slice()[..4] == sel {
+        if output.len() >= 36 {
+            let k = U256::from_be_slice(&output[4..36]).saturating_to::<u64>();
+            return format!("UnknownKind({k})");
+        }
+        return "UnknownKind(?)".to_string();
+    }
+    if keccak256(b"InsufficientProfit(uint256,uint256,uint256)").as_slice()[..4] == sel {
+        if output.len() >= 100 {
+            let fin = U256::from_be_slice(&output[4..36]);
+            let owed = U256::from_be_slice(&output[36..68]);
+            let min_p = U256::from_be_slice(&output[68..100]);
+            return format!("InsufficientProfit(final={fin},owed={owed},min={min_p})");
+        }
+        return "InsufficientProfit(...)".to_string();
+    }
+
+    format!("selector=0x{}", hex::encode(sel))
 }
 
 // ---------------------------------------------------------------------------
@@ -649,6 +771,7 @@ pub struct SlotMetrics {
     pub pending_scanned: usize,
     pub victim_hits: usize,
     pub tob_routes: usize,
+    pub tob_active: usize,
     pub bundles_sent: usize,
     pub slot_elapsed_ms: u64,
     pub backend_resets: usize,
@@ -1230,5 +1353,76 @@ mod tests {
         assert_eq!(outcomes.len(), 2);
         assert!(outcomes.iter().any(|o| o.bundle_id == 1 && o.landed && o.target_block == 101));
         assert!(outcomes.iter().any(|o| o.bundle_id == 2 && !o.landed && o.target_block == 101));
+    }
+
+    #[test]
+    fn expiring_tx_hashes_collects_unique_primary_and_alt_hashes_for_due_blocks() {
+        let dir = TempDir::new("expiring_hashes");
+        let mut guard = make_guard(&dir);
+        let mut tracker = PendingBundleTracker::new();
+
+        let p1 = guard.authorize_send(T0, &make_intent(100), &make_sim(101)).unwrap();
+        let mut b1 = make_pending(1, 101);
+        b1.tx_hashes[0] = B256::repeat_byte(0x11);
+        b1.alt_our_hashes[0] = B256::repeat_byte(0x12);
+        b1.alt_our_hashes[1] = B256::repeat_byte(0x11); // duplicate of primary
+        b1.alt_our_count = 2;
+        tracker.track(p1, b1);
+
+        let p2 = guard.authorize_send(T0, &make_intent(101), &make_sim(102)).unwrap();
+        let mut b2 = make_pending(2, 102);
+        b2.tx_hashes[0] = B256::repeat_byte(0x22);
+        tracker.track(p2, b2);
+
+        let due = tracker.expiring_tx_hashes(101);
+        assert_eq!(due.len(), 2);
+        assert!(due.contains(&B256::repeat_byte(0x11)));
+        assert!(due.contains(&B256::repeat_byte(0x12)));
+        assert!(!due.contains(&B256::repeat_byte(0x22)));
+    }
+
+    #[test]
+    fn phantom_cache_invalidate_pools_now_clears_healed_entries_inside_ttl() {
+        use alloy_primitives::address;
+        let pool_a = address!("0x1111111111111111111111111111111111111111");
+        let pool_b = address!("0x2222222222222222222222222222222222222222");
+        let mut r = crate::types::PlannedRoute::default();
+        r.step_count = 1;
+        r.steps[0].pool = pool_a;
+        let sig = PhantomTobCache::route_sig(&r);
+
+        let mut cache = PhantomTobCache::new();
+        cache.insert_with_ttl(sig, &r, 100, 50);
+        assert!(cache.is_suppressed(sig, 101));
+        assert_eq!(cache.invalidate_pools_now(&[pool_b]), 0);
+        assert!(cache.is_suppressed(sig, 101));
+        assert_eq!(cache.invalidate_pools_now(&[pool_a]), 1);
+        assert!(!cache.is_suppressed(sig, 101));
+    }
+
+    #[test]
+    fn decode_revert_reason_handles_flasharb_and_standard_errors() {
+        use alloy_primitives::{U256, keccak256};
+
+        assert_eq!(decode_revert_reason(&[]), "empty_revert");
+
+        let not_owner = keccak256(b"NotOwner()");
+        assert_eq!(decode_revert_reason(&not_owner[..4]), "NotOwner()");
+
+        let mut bad_step = keccak256(b"BadStep(uint256)")[..4].to_vec();
+        bad_step.extend_from_slice(&U256::from(3u64).to_be_bytes::<32>());
+        assert_eq!(decode_revert_reason(&bad_step), "BadStep(3)");
+
+        let mut panic_data = vec![0x4e, 0x48, 0x7b, 0x71];
+        panic_data.extend_from_slice(&U256::from(0x11u64).to_be_bytes::<32>());
+        assert_eq!(decode_revert_reason(&panic_data), "Panic(0x11)");
+
+        let mut err_str = vec![0x08, 0xc3, 0x79, 0xa0];
+        err_str.extend_from_slice(&U256::from(32u64).to_be_bytes::<32>());
+        err_str.extend_from_slice(&U256::from(5u64).to_be_bytes::<32>());
+        err_str.extend_from_slice(b"SPL  ");
+        assert!(decode_revert_reason(&err_str).starts_with("Error(SPL"));
+
+        assert_eq!(decode_revert_reason(&[0xde, 0xad, 0xbe, 0xef]), "selector=0xdeadbeef");
     }
 }

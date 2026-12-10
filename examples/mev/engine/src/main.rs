@@ -858,11 +858,11 @@ fn sync_block_batch(
     signer: Address,
     beneficiary: Address,
     transfer_addrs: &[Address],
-) -> Result<(ForkEnv, evm2::env::BlockEnv, u64, U256, U256, Vec<Log>), String> {
+) -> Result<(ForkEnv, evm2::env::BlockEnv, u64, U256, U256, Vec<Log>, serde_json::Value), String> {
     let head_hex = format!("0x{head:x}");
     let from = prev_last.saturating_add(1);
     let mut reqs: Vec<(&'static str, serde_json::Value)> = Vec::with_capacity(6);
-    reqs.push(("eth_getBlockByNumber", json!([head_hex, false])));
+    reqs.push(("eth_getBlockByNumber", json!([head_hex, true])));
     reqs.push(("eth_getTransactionCount", json!([signer, head_hex])));
     reqs.push(("eth_getBalance", json!([signer, head_hex])));
     reqs.push(("eth_getBalance", json!([beneficiary, head_hex])));
@@ -895,10 +895,11 @@ fn sync_block_batch(
             break;
         }
         if attempt < 5 {
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
     }
     let block_val = block_val.ok_or_else(|| format!("block {head} batch missing or null"))?;
+    let block_json = block_val.clone();
     let block: alloy_rpc_types_eth::Block = serde_json::from_value(block_val)
         .map_err(|e| format!("block {head} decode: {e}"))?;
     let env = ForkEnv::from_header(1, &block.header);
@@ -926,7 +927,7 @@ fn sync_block_batch(
         ordered_logs.sort_unstable_by_key(|(b, i, _)| (*b, *i));
     }
     let logs = ordered_logs.into_iter().map(|(_, _, l)| l).collect();
-    Ok((env, next_env, nonce, balance, beneficiary_bal, logs))
+    Ok((env, next_env, nonce, balance, beneficiary_bal, logs, block_json))
 }
 
 /// Harvests any newly fetched contract bytecodes from BlockchainDb into our persistent code_cache.
@@ -1031,15 +1032,15 @@ fn make_replacement_uuid(
 /// Passive on-chain rival intelligence scanner: identifies the winning block builder and top-of-block
 /// rival searcher transactions touching our tracked pools, feeding live observations into [CompetitorTracker].
 fn scan_block_rivals(
-    rpc: &ChainRpc,
+    _rpc: &ChainRpc,
     head: u64,
     tracked_pools: &std::collections::HashSet<Address>,
     swap_logs: &[Log],
     tracker: &mut CompetitorTracker,
     self_addr: Address,
+    prefetched_block: &serde_json::Value,
 ) {
-    let tag = format!("0x{head:x}");
-    let Some(blk) = rpc.batch(vec![("eth_getBlockByNumber", json!([tag, true]))]).into_iter().next().flatten() else { return };
+    let blk = prefetched_block;
     let miner: Address = blk
         .get("miner")
         .and_then(|v| v.as_str())
@@ -1383,6 +1384,728 @@ fn spawn_bg_rehydrate(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Persistent non-blocking background worker for CL tick & single-pool state refreshes
+// ---------------------------------------------------------------------------
+
+enum BgPoolTarget {
+    UniV2 { pid: mevbot::types::PoolId, addr: Address },
+    RingV2 { pid: mevbot::types::PoolId, addr: Address, t0: Address, t1: Address, fw0: Address, fw1: Address },
+    UniV3 { pid: mevbot::types::PoolId, addr: Address, tick_spacing: i32 },
+    UniV4 { pid: mevbot::types::PoolId, addr: Address, pool_id: B256, tick_spacing: i32 },
+    Curve { pid: mevbot::types::PoolId, addr: Address, n_coins: u8 },
+    BalancerV2 { pid: mevbot::types::PoolId, addr: Address, pool_id: B256, n_tokens: u8 },
+    Erc4626 { pid: mevbot::types::PoolId, addr: Address },
+}
+
+enum BgRefreshJob {
+    ClTicks {
+        block: u64,
+        v3: Vec<(mevbot::types::PoolId, Address, i32, i32)>,
+        v4: Vec<(mevbot::types::PoolId, Address, B256, i32, i32)>,
+    },
+    RefreshPools {
+        block: u64,
+        targets: Vec<BgPoolTarget>,
+    },
+}
+
+enum BgPatchKind {
+    ClTicks { v4_pool_id: Option<B256>, ticks: Vec<(i32, i128)> },
+    UniV2 { reserve0: u128, reserve1: u128 },
+    RingV2 { reserve0: u128, reserve1: u128, backing0: u128, backing1: u128 },
+    UniV3 { sqrt_price_x96: U256, liquidity: u128, tick: i32, ticks: Option<Vec<(i32, i128)>> },
+    UniV4 { pool_id: B256, sqrt_price_x96: U256, liquidity: u128, tick: i32, ticks: Option<Vec<(i32, i128)>> },
+    CurveBalances { balances: Vec<U256> },
+    BalancerBalances { pool_id: B256, balances: Vec<U256> },
+    Erc4626 { total_assets: U256, total_supply: U256 },
+}
+
+struct BgStatePatch {
+    block: u64,
+    pid: mevbot::types::PoolId,
+    addr: Address,
+    kind: BgPatchKind,
+}
+
+#[inline]
+fn cl_needs_tick_refresh_live(
+    tick: i32,
+    spacing: i32,
+    liquidity: u128,
+    ticks: &[mevbot::types::TickEntry],
+    tick_count: u16,
+) -> bool {
+    if spacing <= 0 {
+        return false;
+    }
+    let tc = (tick_count as usize).min(ticks.len());
+    if tc == 0 {
+        return liquidity > 0;
+    }
+    let lo = ticks[0].tick;
+    let hi = ticks[tc - 1].tick;
+    let margin = spacing.saturating_mul(4).max(if spacing <= 1 { 128 } else { 0 });
+    tick <= lo.saturating_add(margin) || tick >= hi.saturating_sub(margin)
+}
+
+fn abi_sel(sig: &str) -> Bytes {
+    Bytes::copy_from_slice(&alloy_primitives::keccak256(sig.as_bytes()).as_slice()[..4])
+}
+
+fn abi_sel1(sig: &str, arg: U256) -> Bytes {
+    let mut b = [0u8; 36];
+    b[..4].copy_from_slice(&alloy_primitives::keccak256(sig.as_bytes()).as_slice()[..4]);
+    b[4..].copy_from_slice(&arg.to_be_bytes::<32>());
+    Bytes::copy_from_slice(&b)
+}
+
+fn abi_signed_u256(v: i64) -> U256 {
+    if v >= 0 {
+        U256::from(v as u64)
+    } else {
+        U256::ZERO.wrapping_sub(U256::from(v.unsigned_abs()))
+    }
+}
+
+fn abi_word(out: &[u8], idx: usize) -> Option<U256> {
+    let off = idx.checked_mul(32)?;
+    (out.len() >= off + 32).then(|| U256::from_be_slice(&out[off..off + 32]))
+}
+
+fn abi_u128_word(out: &[u8], idx: usize) -> Option<u128> {
+    u128::try_from(abi_word(out, idx)?).ok()
+}
+
+fn abi_i32_word(out: &[u8], idx: usize) -> Option<i32> {
+    let b = abi_word(out, idx)?.to_be_bytes::<32>();
+    Some(i32::from_be_bytes([b[28], b[29], b[30], b[31]]))
+}
+
+fn abi_i128_word(out: &[u8], idx: usize) -> Option<i128> {
+    let b = abi_word(out, idx)?.to_be_bytes::<32>();
+    Some(i128::from_be_bytes(b[16..32].try_into().ok()?))
+}
+
+fn bg_v4_state_slot(id: B256) -> U256 {
+    let mut b = [0u8; 64];
+    b[..32].copy_from_slice(id.as_slice());
+    b[32..].copy_from_slice(&U256::from(6u64).to_be_bytes::<32>());
+    U256::from_be_bytes(alloy_primitives::keccak256(b).0)
+}
+
+fn bg_mapping_slot(key: U256, base: U256) -> U256 {
+    let mut b = [0u8; 64];
+    b[..32].copy_from_slice(&key.to_be_bytes::<32>());
+    b[32..].copy_from_slice(&base.to_be_bytes::<32>());
+    U256::from_be_bytes(alloy_primitives::keccak256(b).0)
+}
+
+fn bg_pick_ticks(current: i32, spacing: i32, words: &[(i32, U256)]) -> Vec<i32> {
+    let mut ticks = Vec::new();
+    for &(wp, w) in words {
+        if w.is_zero() {
+            continue;
+        }
+        for bit in 0..256usize {
+            if w.bit(bit) {
+                ticks.push(((wp << 8) + bit as i32) * spacing);
+            }
+        }
+    }
+    ticks.sort_by_key(|t| ((*t - current).unsigned_abs(), *t));
+    ticks.truncate(mevbot::limits::MAX_TICKS_PER_POOL);
+    ticks.sort_unstable();
+    ticks
+}
+
+fn bg_fetch_v3_ticks(rpc: &ChainRpc, block: u64, targets: &[(Address, i32, i32)]) -> Vec<Option<Vec<(i32, i128)>>> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut bm_reqs = Vec::new();
+    let mut spans = Vec::with_capacity(targets.len());
+    for &(addr, tick, spacing) in targets {
+        let wp = tick.div_euclid(spacing) >> 8;
+        let k = if spacing <= 1 { 16 } else if spacing <= 10 { 8 } else { 4 };
+        let start = bm_reqs.len();
+        for d in -k..=k {
+            bm_reqs.push((addr, abi_sel1("tickBitmap(int16)", abi_signed_u256(i64::from(wp + d)))));
+        }
+        spans.push((start, wp, k));
+    }
+    let words = rpc.calls(block, &bm_reqs);
+    let mut tick_lists: Vec<Vec<i32>> = Vec::with_capacity(targets.len());
+    let mut info_reqs = Vec::new();
+    for (&(addr, tick, spacing), &(start, wp, k)) in targets.iter().zip(&spans) {
+        let stride = (2 * k + 1) as usize;
+        let ws: Vec<(i32, U256)> = (0..stride)
+            .filter_map(|j| words[start + j].as_deref().and_then(|o| abi_word(o, 0)).map(|w| (wp - k + j as i32, w)))
+            .collect();
+        let ts = bg_pick_ticks(tick, spacing, &ws);
+        for &t in &ts {
+            info_reqs.push((addr, abi_sel1("ticks(int24)", abi_signed_u256(i64::from(t)))));
+        }
+        tick_lists.push(ts);
+    }
+    let infos = rpc.calls(block, &info_reqs);
+    let mut at = 0usize;
+    let mut out = Vec::with_capacity(targets.len());
+    for ts in &tick_lists {
+        let mut entries = Vec::with_capacity(ts.len());
+        let mut ok = true;
+        for &t in ts {
+            match infos[at].as_deref().and_then(|o| abi_i128_word(o, 1)) {
+                Some(net) => entries.push((t, net)),
+                None => ok = false,
+            }
+            at += 1;
+        }
+        out.push((ok && !entries.is_empty()).then_some(entries));
+    }
+    out
+}
+
+fn bg_fetch_v4_ticks(rpc: &ChainRpc, block: u64, targets: &[(B256, i32, i32)]) -> Vec<Option<Vec<(i32, i128)>>> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut bm_reqs = Vec::new();
+    let mut spans = Vec::with_capacity(targets.len());
+    for &(pool_id, tick, spacing) in targets {
+        let base = bg_v4_state_slot(pool_id);
+        let wp = tick.div_euclid(spacing) >> 8;
+        let k = if spacing <= 1 { 16 } else if spacing <= 10 { 8 } else { 4 };
+        let start = bm_reqs.len();
+        for d in -k..=k {
+            bm_reqs.push((addrs::UNI_V4_POOL_MANAGER, bg_mapping_slot(abi_signed_u256(i64::from(wp + d)), base + U256::from(5u64))));
+        }
+        spans.push((start, base, wp, k));
+    }
+    let words = rpc.slots(block, &bm_reqs);
+    let mut tick_lists: Vec<Vec<i32>> = Vec::with_capacity(targets.len());
+    let mut info_reqs = Vec::new();
+    for (&(_, tick, spacing), &(start, base, wp, k)) in targets.iter().zip(&spans) {
+        let stride = (2 * k + 1) as usize;
+        let ws: Vec<(i32, U256)> = (0..stride)
+            .filter_map(|j| words[start + j].map(|w| (wp - k + j as i32, w)))
+            .collect();
+        let ts = bg_pick_ticks(tick, spacing, &ws);
+        for &t in &ts {
+            info_reqs.push((addrs::UNI_V4_POOL_MANAGER, bg_mapping_slot(abi_signed_u256(i64::from(t)), base + U256::from(4u64))));
+        }
+        tick_lists.push(ts);
+    }
+    let infos = rpc.slots(block, &info_reqs);
+    let mut at = 0usize;
+    let mut out = Vec::with_capacity(targets.len());
+    for ts in &tick_lists {
+        let mut entries = Vec::with_capacity(ts.len());
+        let mut ok = true;
+        for &t in ts {
+            match infos[at] {
+                Some(v) => {
+                    let b = v.to_be_bytes::<32>();
+                    entries.push((t, i128::from_be_bytes(b[..16].try_into().expect("16 bytes"))));
+                }
+                None => ok = false,
+            }
+            at += 1;
+        }
+        out.push((ok && !entries.is_empty()).then_some(entries));
+    }
+    out
+}
+
+fn spawn_bg_state_worker(
+    provider: alloy_provider::RootProvider<alloy_network::Ethereum>,
+) -> (std::sync::mpsc::SyncSender<BgRefreshJob>, std::sync::mpsc::Receiver<BgStatePatch>) {
+    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<BgRefreshJob>(64);
+    let (patch_tx, patch_rx) = std::sync::mpsc::sync_channel::<BgStatePatch>(256);
+    let _ = std::thread::Builder::new()
+        .name("mev-state-bg".to_string())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                return;
+            };
+            let bg_rpc = ChainRpc { provider, rt };
+            while let Ok(job) = job_rx.recv() {
+                match job {
+                    BgRefreshJob::ClTicks { block, v3, v4 } => {
+                        if !v3.is_empty() {
+                            let reqs: Vec<(Address, i32, i32)> = v3.iter().map(|&(_, a, t, s)| (a, t, s)).collect();
+                            let fetched = bg_fetch_v3_ticks(&bg_rpc, block, &reqs);
+                            for (&(pid, addr, _, _), ticks_opt) in v3.iter().zip(fetched) {
+                                if let Some(ticks) = ticks_opt {
+                                    let _ = patch_tx.try_send(BgStatePatch {
+                                        block,
+                                        pid,
+                                        addr,
+                                        kind: BgPatchKind::ClTicks { v4_pool_id: None, ticks },
+                                    });
+                                }
+                            }
+                        }
+                        if !v4.is_empty() {
+                            let reqs: Vec<(B256, i32, i32)> = v4.iter().map(|&(_, _, id, t, s)| (id, t, s)).collect();
+                            let fetched = bg_fetch_v4_ticks(&bg_rpc, block, &reqs);
+                            for (&(pid, addr, pool_id, _, _), ticks_opt) in v4.iter().zip(fetched) {
+                                if let Some(ticks) = ticks_opt {
+                                    let _ = patch_tx.try_send(BgStatePatch {
+                                        block,
+                                        pid,
+                                        addr,
+                                        kind: BgPatchKind::ClTicks { v4_pool_id: Some(pool_id), ticks },
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    BgRefreshJob::RefreshPools { block, targets } => {
+                        let mut call_reqs: Vec<(Address, Bytes)> = Vec::new();
+                        let mut slot_reqs: Vec<(Address, U256)> = Vec::new();
+                        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
+                        for t in &targets {
+                            match t {
+                                BgPoolTarget::UniV2 { addr, .. } => {
+                                    let s = call_reqs.len();
+                                    call_reqs.push((*addr, abi_sel("getReserves()")));
+                                    spans.push((s, 1));
+                                }
+                                BgPoolTarget::RingV2 { addr, t0, t1, fw0, fw1, .. } => {
+                                    let s = call_reqs.len();
+                                    call_reqs.push((*addr, abi_sel("getReserves()")));
+                                    call_reqs.push((*t0, abi_sel1("balanceOf(address)", U256::from_be_slice(fw0.as_slice()))));
+                                    call_reqs.push((*t1, abi_sel1("balanceOf(address)", U256::from_be_slice(fw1.as_slice()))));
+                                    spans.push((s, 3));
+                                }
+                                BgPoolTarget::UniV3 { addr, .. } => {
+                                    let s = call_reqs.len();
+                                    call_reqs.push((*addr, abi_sel("slot0()")));
+                                    call_reqs.push((*addr, abi_sel("liquidity()")));
+                                    spans.push((s, 2));
+                                }
+                                BgPoolTarget::UniV4 { pool_id, .. } => {
+                                    let s = slot_reqs.len();
+                                    let base = bg_v4_state_slot(*pool_id);
+                                    slot_reqs.push((addrs::UNI_V4_POOL_MANAGER, base));
+                                    slot_reqs.push((addrs::UNI_V4_POOL_MANAGER, base + U256::from(3u64)));
+                                    spans.push((s, 2));
+                                }
+                                BgPoolTarget::Curve { addr, n_coins, .. } => {
+                                    let s = call_reqs.len();
+                                    let n = (*n_coins as usize).min(mevbot::limits::MAX_CURVE_COINS);
+                                    for i in 0..n {
+                                        call_reqs.push((*addr, abi_sel1("balances(uint256)", U256::from(i as u64))));
+                                    }
+                                    spans.push((s, n));
+                                }
+                                BgPoolTarget::BalancerV2 { pool_id, .. } => {
+                                    let s = call_reqs.len();
+                                    call_reqs.push((addrs::BALANCER_V2_VAULT, abi_sel1("getPoolTokens(bytes32)", U256::from_be_bytes(pool_id.0))));
+                                    spans.push((s, 1));
+                                }
+                                BgPoolTarget::Erc4626 { addr, .. } => {
+                                    let s = call_reqs.len();
+                                    call_reqs.push((*addr, abi_sel("totalAssets()")));
+                                    call_reqs.push((*addr, abi_sel("totalSupply()")));
+                                    spans.push((s, 2));
+                                }
+                            }
+                        }
+                        let call_res = if call_reqs.is_empty() { Vec::new() } else { bg_rpc.calls(block, &call_reqs) };
+                        let slot_res = if slot_reqs.is_empty() { Vec::new() } else { bg_rpc.slots(block, &slot_reqs) };
+
+                        let mut v3_tick_jobs: Vec<(mevbot::types::PoolId, Address, U256, u128, i32, i32)> = Vec::new();
+                        let mut v4_tick_jobs: Vec<(mevbot::types::PoolId, Address, B256, U256, u128, i32, i32)> = Vec::new();
+
+                        for (target, &(s, n)) in targets.iter().zip(&spans) {
+                            match *target {
+                                BgPoolTarget::UniV2 { pid, addr } => {
+                                    if let Some(rs) = call_res.get(s).and_then(|o| o.as_deref())
+                                        && let (Some(r0), Some(r1)) = (abi_u128_word(rs, 0), abi_u128_word(rs, 1))
+                                    {
+                                        let _ = patch_tx.try_send(BgStatePatch {
+                                            block, pid, addr, kind: BgPatchKind::UniV2 { reserve0: r0, reserve1: r1 },
+                                        });
+                                    }
+                                }
+                                BgPoolTarget::RingV2 { pid, addr, .. } => {
+                                    if let (Some(rs), Some(b0), Some(b1)) = (
+                                        call_res.get(s).and_then(|o| o.as_deref()),
+                                        call_res.get(s + 1).and_then(|o| o.as_deref()).and_then(|o| abi_u128_word(o, 0)),
+                                        call_res.get(s + 2).and_then(|o| o.as_deref()).and_then(|o| abi_u128_word(o, 0)),
+                                    ) && let (Some(r0), Some(r1)) = (abi_u128_word(rs, 0), abi_u128_word(rs, 1)) {
+                                        let _ = patch_tx.try_send(BgStatePatch {
+                                            block, pid, addr, kind: BgPatchKind::RingV2 { reserve0: r0, reserve1: r1, backing0: b0, backing1: b1 },
+                                        });
+                                    }
+                                }
+                                BgPoolTarget::UniV3 { pid, addr, tick_spacing } => {
+                                    if let (Some(s0), Some(liq)) = (
+                                        call_res.get(s).and_then(|o| o.as_deref()),
+                                        call_res.get(s + 1).and_then(|o| o.as_deref()).and_then(|o| abi_u128_word(o, 0)),
+                                    ) && let (Some(sqrt), Some(tick)) = (abi_word(s0, 0), abi_i32_word(s0, 1)) {
+                                        v3_tick_jobs.push((pid, addr, sqrt, liq, tick, tick_spacing));
+                                    }
+                                }
+                                BgPoolTarget::UniV4 { pid, addr, pool_id, tick_spacing } => {
+                                    if let (Some(s0), Some(liq_w)) = (slot_res.get(s).copied().flatten(), slot_res.get(s + 1).copied().flatten()) {
+                                        let sqrt = s0 & ((U256::from(1u8) << 160usize) - U256::from(1u8));
+                                        let raw_tick = ((s0 >> 160usize) & U256::from(0x00ff_ffffu64)).to::<u32>();
+                                        let tick = if (raw_tick & 0x0080_0000) != 0 { (raw_tick | 0xff00_0000) as i32 } else { raw_tick as i32 };
+                                        let liq = (liq_w & ((U256::from(1u8) << 128usize) - U256::from(1u8))).to::<u128>();
+                                        v4_tick_jobs.push((pid, addr, pool_id, sqrt, liq, tick, tick_spacing));
+                                    }
+                                }
+                                BgPoolTarget::Curve { pid, addr, .. } => {
+                                    let mut bals = Vec::with_capacity(n);
+                                    let mut ok = n >= 2;
+                                    for i in 0..n {
+                                        match call_res.get(s + i).and_then(|o| o.as_deref()).and_then(|o| abi_word(o, 0)) {
+                                            Some(b) => bals.push(b),
+                                            None => ok = false,
+                                        }
+                                    }
+                                    if ok {
+                                        let _ = patch_tx.try_send(BgStatePatch {
+                                            block, pid, addr, kind: BgPatchKind::CurveBalances { balances: bals },
+                                        });
+                                    }
+                                }
+                                BgPoolTarget::BalancerV2 { pid, addr, pool_id, n_tokens } => {
+                                    if let Some(pt) = call_res.get(s).and_then(|o| o.as_deref())
+                                        && let Some(bo) = abi_word(pt, 1).and_then(|w| usize::try_from(w).ok())
+                                        && let Some(nb) = abi_word(pt, bo / 32).and_then(|w| usize::try_from(w).ok())
+                                        && nb == n_tokens as usize
+                                    {
+                                        let bals: Option<Vec<U256>> = (0..nb).map(|i| abi_word(pt, bo / 32 + 1 + i)).collect();
+                                        if let Some(balances) = bals {
+                                            let _ = patch_tx.try_send(BgStatePatch {
+                                                block, pid, addr, kind: BgPatchKind::BalancerBalances { pool_id, balances },
+                                            });
+                                        }
+                                    }
+                                }
+                                BgPoolTarget::Erc4626 { pid, addr } => {
+                                    if let (Some(ta), Some(ts)) = (
+                                        call_res.get(s).and_then(|o| o.as_deref()).and_then(|o| abi_word(o, 0)),
+                                        call_res.get(s + 1).and_then(|o| o.as_deref()).and_then(|o| abi_word(o, 0)),
+                                    ) {
+                                        let _ = patch_tx.try_send(BgStatePatch {
+                                            block, pid, addr, kind: BgPatchKind::Erc4626 { total_assets: ta, total_supply: ts },
+                                        });
+                                    }
+                                }
+                            }
+                        }
+
+                        if !v3_tick_jobs.is_empty() {
+                            let reqs: Vec<(Address, i32, i32)> = v3_tick_jobs.iter().map(|&(_, a, _, _, t, sp)| (a, t, sp)).collect();
+                            let fetched = bg_fetch_v3_ticks(&bg_rpc, block, &reqs);
+                            for (&(pid, addr, sqrt, liq, tick, _), ticks) in v3_tick_jobs.iter().zip(fetched) {
+                                let _ = patch_tx.try_send(BgStatePatch {
+                                    block, pid, addr, kind: BgPatchKind::UniV3 { sqrt_price_x96: sqrt, liquidity: liq, tick, ticks },
+                                });
+                            }
+                        }
+                        if !v4_tick_jobs.is_empty() {
+                            let reqs: Vec<(B256, i32, i32)> = v4_tick_jobs.iter().map(|&(_, _, id, _, _, t, sp)| (id, t, sp)).collect();
+                            let fetched = bg_fetch_v4_ticks(&bg_rpc, block, &reqs);
+                            for (&(pid, addr, pool_id, sqrt, liq, tick, _), ticks) in v4_tick_jobs.iter().zip(fetched) {
+                                let _ = patch_tx.try_send(BgStatePatch {
+                                    block, pid, addr, kind: BgPatchKind::UniV4 { pool_id, sqrt_price_x96: sqrt, liquidity: liq, tick, ticks },
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    (job_tx, patch_rx)
+}
+
+fn queue_out_of_window_cl_ticks(
+    bg_tx: &std::sync::mpsc::SyncSender<BgRefreshJob>,
+    graph: &mevbot::graph::PoolGraph,
+    block: u64,
+    touched: &[mevbot::types::PoolId],
+) {
+    let mut v3 = Vec::new();
+    let mut v4 = Vec::new();
+    for &pid in touched {
+        let Some(Some(entry)) = graph.pools.get(pid.0 as usize) else { continue };
+        match &entry.data {
+            PoolData::UniV3(s) if cl_needs_tick_refresh_live(s.tick, s.tick_spacing, s.liquidity, &s.ticks, s.tick_count) => {
+                v3.push((pid, entry.address, s.tick, s.tick_spacing));
+            }
+            PoolData::UniV4(s) if cl_needs_tick_refresh_live(s.tick, s.tick_spacing, s.liquidity, &s.ticks, s.tick_count) => {
+                v4.push((pid, entry.address, s.pool_id, s.tick, s.tick_spacing));
+            }
+            _ => {}
+        }
+    }
+    if !v3.is_empty() || !v4.is_empty() {
+        let _ = bg_tx.try_send(BgRefreshJob::ClTicks { block, v3, v4 });
+    }
+}
+
+fn queue_pools_for_refresh(
+    bg_tx: &std::sync::mpsc::SyncSender<BgRefreshJob>,
+    graph: &mevbot::graph::PoolGraph,
+    block: u64,
+    route: &PlannedRoute,
+) -> usize {
+    let mut targets = Vec::new();
+    let mut seen_pids = Vec::new();
+    let n_steps = route.step_count.min(MAX_STEPS_PER_TX);
+    for s in 0..n_steps {
+        let step = &route.steps[s];
+        for i in 0..graph.pool_count {
+            let Some(entry) = graph.pools[i].as_ref() else { continue };
+            if entry.address != step.pool {
+                continue;
+            }
+            let pid_matches = match &entry.data {
+                PoolData::UniV4(st) => st.pool_id == step.pool_id,
+                PoolData::BalancerV2(st) => st.pool_id == step.pool_id,
+                _ => true,
+            };
+            if !pid_matches || seen_pids.contains(&entry.id) {
+                continue;
+            }
+            seen_pids.push(entry.id);
+            let target = match &entry.data {
+                PoolData::UniV2(_) => Some(BgPoolTarget::UniV2 { pid: entry.id, addr: entry.address }),
+                PoolData::RingV2(st) => Some(BgPoolTarget::RingV2 {
+                    pid: entry.id,
+                    addr: entry.address,
+                    t0: entry.token0_addr,
+                    t1: entry.token1_addr,
+                    fw0: st.fw0,
+                    fw1: st.fw1,
+                }),
+                PoolData::UniV3(st) => Some(BgPoolTarget::UniV3 {
+                    pid: entry.id,
+                    addr: entry.address,
+                    tick_spacing: st.tick_spacing,
+                }),
+                PoolData::UniV4(st) => Some(BgPoolTarget::UniV4 {
+                    pid: entry.id,
+                    addr: entry.address,
+                    pool_id: st.pool_id,
+                    tick_spacing: st.tick_spacing,
+                }),
+                PoolData::CurveStable(st) => Some(BgPoolTarget::Curve {
+                    pid: entry.id,
+                    addr: entry.address,
+                    n_coins: st.n_coins,
+                }),
+                PoolData::CurveCrypto(st) => Some(BgPoolTarget::Curve {
+                    pid: entry.id,
+                    addr: entry.address,
+                    n_coins: st.n_coins,
+                }),
+                PoolData::BalancerV2(st) => Some(BgPoolTarget::BalancerV2 {
+                    pid: entry.id,
+                    addr: entry.address,
+                    pool_id: st.pool_id,
+                    n_tokens: st.n_tokens,
+                }),
+                PoolData::Erc4626(_) => Some(BgPoolTarget::Erc4626 { pid: entry.id, addr: entry.address }),
+                PoolData::LitePsm(_) => None,
+            };
+            if let Some(t) = target {
+                targets.push(t);
+            }
+            break;
+        }
+    }
+    let count = targets.len();
+    if count > 0 {
+        let _ = bg_tx.try_send(BgRefreshJob::RefreshPools { block, targets });
+    }
+    count
+}
+
+fn fill_ticks_checked(
+    out: &mut [mevbot::types::TickEntry; mevbot::limits::MAX_TICKS_PER_POOL],
+    count: &mut u16,
+    ticks: &[(i32, i128)],
+) -> bool {
+    let n = ticks.len().min(mevbot::limits::MAX_TICKS_PER_POOL);
+    let mut changed = (*count as usize) != n;
+    for i in 0..n {
+        let next = mevbot::types::TickEntry { tick: ticks[i].0, liquidity_net: ticks[i].1 };
+        if out[i] != next {
+            out[i] = next;
+            changed = true;
+        }
+    }
+    *count = n as u16;
+    changed
+}
+
+/// Drains all completed background CL-tick and single-pool state patches without blocking (0ms sync stall).
+/// Returns (applied_pids, changed_pool_addrs).
+fn apply_bg_state_patches(
+    bg_rx: &std::sync::mpsc::Receiver<BgStatePatch>,
+    graph: &mut mevbot::graph::PoolGraph,
+    min_block: u64,
+) -> (Vec<mevbot::types::PoolId>, Vec<Address>) {
+    let mut applied_pids = Vec::new();
+    let mut changed_addrs = Vec::new();
+    while let Ok(patch) = bg_rx.try_recv() {
+        if patch.block < min_block {
+            continue;
+        }
+        let Some(Some(entry)) = graph.pools.get_mut(patch.pid.0 as usize) else {
+            continue;
+        };
+        if entry.address != patch.addr {
+            continue;
+        }
+        let changed = match (patch.kind, &mut entry.data) {
+            (BgPatchKind::ClTicks { v4_pool_id: None, ticks }, PoolData::UniV3(s)) => {
+                fill_ticks_checked(&mut s.ticks, &mut s.tick_count, &ticks)
+            }
+            (BgPatchKind::ClTicks { v4_pool_id: Some(id), ticks }, PoolData::UniV4(s)) if s.pool_id == id => {
+                fill_ticks_checked(&mut s.ticks, &mut s.tick_count, &ticks)
+            }
+            (BgPatchKind::UniV2 { reserve0, reserve1 }, PoolData::UniV2(s)) => {
+                let c = s.reserve0 != reserve0 || s.reserve1 != reserve1;
+                s.reserve0 = reserve0;
+                s.reserve1 = reserve1;
+                c
+            }
+            (BgPatchKind::RingV2 { reserve0, reserve1, backing0, backing1 }, PoolData::RingV2(s)) => {
+                let c = s.v2.reserve0 != reserve0
+                    || s.v2.reserve1 != reserve1
+                    || s.backing0 != backing0
+                    || s.backing1 != backing1;
+                s.v2.reserve0 = reserve0;
+                s.v2.reserve1 = reserve1;
+                s.backing0 = backing0;
+                s.backing1 = backing1;
+                c
+            }
+            (BgPatchKind::UniV3 { sqrt_price_x96, liquidity, tick, ticks }, PoolData::UniV3(s)) => {
+                let mut c = s.sqrt_price_x96 != sqrt_price_x96 || s.liquidity != liquidity || s.tick != tick;
+                s.sqrt_price_x96 = sqrt_price_x96;
+                s.liquidity = liquidity;
+                s.tick = tick;
+                if let Some(ts) = ticks {
+                    c |= fill_ticks_checked(&mut s.ticks, &mut s.tick_count, &ts);
+                }
+                c
+            }
+            (BgPatchKind::UniV4 { pool_id, sqrt_price_x96, liquidity, tick, ticks }, PoolData::UniV4(s)) if s.pool_id == pool_id => {
+                let mut c = s.sqrt_price_x96 != sqrt_price_x96 || s.liquidity != liquidity || s.tick != tick;
+                s.sqrt_price_x96 = sqrt_price_x96;
+                s.liquidity = liquidity;
+                s.tick = tick;
+                if let Some(ts) = ticks {
+                    c |= fill_ticks_checked(&mut s.ticks, &mut s.tick_count, &ts);
+                }
+                c
+            }
+            (BgPatchKind::CurveBalances { balances }, PoolData::CurveStable(s)) => {
+                let n = balances.len().min(s.n_coins as usize).min(mevbot::limits::MAX_CURVE_COINS);
+                let mut c = false;
+                for i in 0..n {
+                    if s.balances[i] != balances[i] {
+                        s.balances[i] = balances[i];
+                        c = true;
+                    }
+                }
+                c
+            }
+            (BgPatchKind::CurveBalances { balances }, PoolData::CurveCrypto(s)) => {
+                let n = balances.len().min(s.n_coins as usize).min(mevbot::limits::MAX_CURVE_COINS);
+                let mut c = false;
+                for i in 0..n {
+                    if s.balances[i] != balances[i] {
+                        s.balances[i] = balances[i];
+                        c = true;
+                    }
+                }
+                c
+            }
+            (BgPatchKind::BalancerBalances { pool_id, balances }, PoolData::BalancerV2(s)) if s.pool_id == pool_id => {
+                let n = balances.len().min(s.n_tokens as usize).min(mevbot::limits::MAX_CURVE_COINS);
+                let mut c = false;
+                for i in 0..n {
+                    if s.balances[i] != balances[i] {
+                        s.balances[i] = balances[i];
+                        c = true;
+                    }
+                }
+                c
+            }
+            (BgPatchKind::Erc4626 { total_assets, total_supply }, PoolData::Erc4626(s)) => {
+                let c = s.total_assets != total_assets || s.total_supply != total_supply;
+                s.total_assets = total_assets;
+                s.total_supply = total_supply;
+                c
+            }
+            _ => continue,
+        };
+        if !applied_pids.contains(&patch.pid) {
+            applied_pids.push(patch.pid);
+        }
+        if changed && !changed_addrs.contains(&patch.addr) {
+            changed_addrs.push(patch.addr);
+        }
+    }
+    (applied_pids, changed_addrs)
+}
+
+/// Runs a single local warm evm2 call_tx (0 RPC calls, <1ms) on a failed TOB candidate to decode
+/// the exact revert reason / 4-byte error selector for diagnostic telemetry.
+#[allow(clippy::too_many_arguments)]
+fn probe_revert_reason(
+    backend: &SharedBackend,
+    spec: evm2::SpecId,
+    block: evm2::env::BlockEnv,
+    state: &Cache,
+    executor: Address,
+    caller: Address,
+    gas_price: u128,
+    calldata: &Bytes,
+) -> String {
+    let mut base = state.clone();
+    let mut searcher = base.accounts.get(&caller).cloned().flatten().unwrap_or_default();
+    searcher.balance = U256::from(SEARCHER_BALANCE);
+    base.accounts.insert(caller, Some(searcher));
+    let mut db = evm2::evm::CacheDB::new(evm2::evm::DbRef::new(backend.clone()));
+    db.cache = base;
+    let mut evm = evm2::Evm::<'static, evm2::config::BaseEvmTypes>::new(
+        spec,
+        block,
+        evm2::ethereum::ethereum_tx_registry(spec),
+        db,
+        evm2::Precompiles::base(spec),
+    );
+    let nonce = evm.read_account_info(&caller).ok().flatten().map(|a| a.nonce).unwrap_or(0);
+    let tx = alloy_consensus::transaction::Recovered::new_unchecked(
+        evm2::ethereum::TxEnvelope::Legacy(alloy_consensus::TxLegacy {
+            chain_id: Some(1),
+            nonce,
+            gas_price,
+            gas_limit: MAX_TX_GAS,
+            to: alloy_primitives::TxKind::Call(executor),
+            value: U256::ZERO,
+            input: calldata.clone(),
+        }),
+        caller,
+    );
+    match evm.call_tx(&tx) {
+        Ok(r) if !r.status => mevbot::landing::live_loop::decode_revert_reason(&r.output),
+        Ok(r) => format!("ok_no_profit(gas={})", r.total_gas_spent),
+        Err(e) => format!("evm_err({e})"),
+    }
+}
+
 /// Drains pending transactions from the dual-node WS ingestor (zero sleep when queued),
 /// automatically falling back to HTTP `eth_getBlockByNumber("pending", true)` when WS is unavailable.
 fn fetch_pending_batch(
@@ -1528,13 +2251,11 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     let max_bid_bps: u16 = a.get("max-bid-bps").and_then(|s| s.parse().ok()).unwrap_or(1500).min(9900);
     let min_bid_bps: u16 = a.get("min-bid-bps").and_then(|s| s.parse().ok()).unwrap_or(100).min(max_bid_bps);
     let rival_frac: f64 = a.get("rival-frac").and_then(|s| s.parse().ok()).unwrap_or(0.65);
-    let max_gas_per_bundle: u64 = a.get("max-gas-per-bundle").and_then(|s| s.parse().ok()).unwrap_or(3_000_000).clamp(300_000, MAX_TX_GAS);
+    let max_gas_per_bundle: u64 = a.get("max-gas-per-bundle").and_then(|s| s.parse().ok()).unwrap_or(12_000_000).clamp(300_000, MAX_TX_GAS);
     let priority_fee_wei: u128 = a.get("priority-fee-wei").and_then(|s| s.parse().ok()).unwrap_or(0);
     let mempool_enabled = a.get("mempool").map(|v| v == "1" || v == "true").unwrap_or_else(|| a.has_flag("mempool"));
-    let mev_share_enabled = match a.get("mev-share") {
-        Some(v) => v == "1" || v == "true",
-        None => a.has_flag("mev-share") || mempool_enabled,
-    };
+    // Default FALSE (never auto-enabled by --mempool); only enable on explicit --mev-share 1|true.
+    let mev_share_enabled = a.get("mev-share").is_some_and(|v| v == "1" || v == "true");
     let mev_share_refund_pct: u8 = a
         .get("mev-share-refund-pct")
         .and_then(|s| s.parse().ok())
@@ -1562,7 +2283,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         .map(|s| s.parse())
         .transpose()
         .map_err(|e| format!("--liquidator: {e}"))?;
-    let poll_ms: u64 = a.get("poll-ms").and_then(|s| s.parse().ok()).unwrap_or(250).clamp(50, 5_000);
+    let poll_ms: u64 = a.get("poll-ms").and_then(|s| s.parse().ok()).unwrap_or(50).clamp(10, 5_000);
     let mut safety_cfg = SafetyConfig::new(&data_dir, send_mode);
     safety_cfg.max_daily_loss_wei = (max_loss_eth * 1e18) as u128;
     if let Some(max_bid_eth) = a
@@ -1627,12 +2348,16 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     let start_head = rpc.head()?;
     let mut graph = rehydrate_graph(&rpc, start_head.saturating_sub(1))?;
     if liquidations_enabled {
+        let primary_rpc = rpc_urls_str.split(',').next().unwrap_or(&rpc_urls_str).trim();
+        let t_disc = Instant::now();
+        let disc = liq_engine.discover_borrowers_from_rpc(primary_rpc, start_head, 25_000);
+        let disc_ms = t_disc.elapsed().as_millis();
         liq_engine.refresh_from_rpc(&rpc, start_head);
         let (feeds, mm, mp, ap, cs) = liq_engine.stats_summary();
         eprintln!(
-            "live hydrate blk {}: pools={} ({}ms) adversarial={} (margin={}bps) liq=(feeds={},morpho={}/{},aave={},comet={},exec={:?})",
+            "live hydrate blk {}: pools={} ({}ms) adversarial={} (margin={}bps) liq=(feeds={},morpho={}/{},aave={},comet={},comet_active={},disc_ms={},exec={:?})",
             start_head.saturating_sub(1), graph.pool_count, t_hydrate.elapsed().as_millis(),
-            adversarial_enabled, min_profit_margin_bps, feeds, mm, mp, ap, cs, liquidator_addr
+            adversarial_enabled, min_profit_margin_bps, feeds, mm, mp, ap, cs, disc.comet_active_borrowers, disc_ms, liquidator_addr
         );
     } else {
         eprintln!("live hydrate blk {}: pools={} ({}ms) adversarial={}", start_head.saturating_sub(1), graph.pool_count, t_hydrate.elapsed().as_millis(), adversarial_enabled);
@@ -1672,7 +2397,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     let mut mev_share_hints_buf: Vec<mevbot::landing::mev_share::MevShareHint> =
         Vec::with_capacity(mevbot::landing::mev_share::MEV_SHARE_MAX_DRAIN_PER_TICK);
     let mut code_cache: AddressMap<Bytes> = AddressMap::default();
-    let max_sim_per_slot: usize = a.get("max-pending-sim").and_then(|s| s.parse().ok()).unwrap_or(16).clamp(1, 64);
+    let max_sim_per_slot: usize = a.get("max-pending-sim").and_then(|s| s.parse().ok()).unwrap_or(64).clamp(1, 128);
 
     // Pre-warm WETH and executor bytecodes once at startup.
     {
@@ -1707,6 +2432,11 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     let mut pending_batch: Vec<alloy_rpc_types_eth::Transaction> = Vec::with_capacity(256);
     let mut reconciled_outcomes: Vec<mevbot::landing::live_loop::ReconciledBundle> = Vec::with_capacity(32);
     let mut last_http_head_poll_ms: u64 = 0;
+
+    // Persistent non-blocking background worker for out-of-window CL tick refreshes and
+    // TOB-revert single-pool state healing. Drained at the top of each block with 0ms sync stall.
+    let (bg_state_tx, bg_state_rx) = spawn_bg_state_worker(rpc.provider.clone());
+    let mut min_bg_patch_block: u64 = 0;
 
     while count < max_blocks {
         // Wait for next block via WS newHeads push when healthy, with automatic HTTP rpc.head() fallback.
@@ -1752,6 +2482,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                 tracked_pool_addrs = mevbot::landing::mev_share::collect_tracked_pool_addrs(&graph);
                 code_cache.retain(|_, c| !c.is_empty());
                 phantom_tob = mevbot::landing::live_loop::PhantomTobCache::new();
+                min_bg_patch_block = hydrated_blk;
                 sync_from_prev = hydrated_blk.min(prev_last);
                 eprintln!(
                     "live rehydrate swap blk {head} (from {hydrated_blk}): pools={}, bg={bg_ms}ms, swap={}ms",
@@ -1759,6 +2490,20 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                 );
             } else {
                 eprintln!("live rehydrate bg blk {hydrated_blk} too stale at head {head}, discarding");
+            }
+        }
+
+        // Apply completed background CL-tick and single-pool healing patches before head logs
+        // so fresher head swap logs always win over older snapshot patches (0ms sync stall).
+        let (bg_patched_pids, bg_healed_addrs) = apply_bg_state_patches(&bg_state_rx, &mut graph, min_bg_patch_block);
+        if !bg_patched_pids.is_empty() {
+            strategy::refresh_pool_edges(&mut graph, &math, &bg_patched_pids);
+            let cleared = phantom_tob.invalidate_pools_now(&bg_healed_addrs);
+            if !bg_healed_addrs.is_empty() {
+                eprintln!(
+                    "bg_heal blk {head}: patches={} changed={} phantom_cleared={cleared}",
+                    bg_patched_pids.len(), bg_healed_addrs.len()
+                );
             }
         }
 
@@ -1774,7 +2519,73 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         let reconcile_ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let signer_addr = signer.address();
         reconciled_outcomes.clear();
+
+        // --- Batch-prefetch all expiring receipts + ETH + WETH balance in one RPC round-trip ---
+        // Instead of 3 sequential async calls per bundle, we do a single batch that covers all
+        // expiring bundles at once.  Most blocks have 0 expiring bundles so this path is free.
+        let expiring_hashes = tracker.expiring_tx_hashes(head);
+        // Map: tx_hash -> Option<ReceiptInfo>  (None means receipt not found on-chain yet)
+        let mut receipt_cache: std::collections::HashMap<B256, Option<mevbot::landing::live_loop::ReceiptInfo>> =
+            std::collections::HashMap::new();
+        let (batch_post_eth, batch_post_weth) = if !expiring_hashes.is_empty() {
+            let bal_tag = format!("0x{head:x}");
+            let mut batch: Vec<(&'static str, serde_json::Value)> = Vec::with_capacity(expiring_hashes.len() + 2);
+            for h in &expiring_hashes {
+                batch.push(("eth_getTransactionReceipt", json!([format!("{:#x}", h)])));
+            }
+            // ETH balance of searcher at this block
+            batch.push(("eth_getBalance", json!([signer_addr, bal_tag])));
+            // WETH.balanceOf(searcher) at this block via eth_call
+            let mut weth_cd = vec![0x70u8, 0xa0, 0x82, 0x31];
+            weth_cd.extend_from_slice(&[0u8; 12]);
+            weth_cd.extend_from_slice(signer_addr.as_ref());
+            batch.push(("eth_call", json!([{
+                "to": format!("{:#x}", addrs::WETH),
+                "data": format!("0x{}", alloy_primitives::hex::encode(&weth_cd))
+            }, bal_tag])));
+            let resps = rpc.batch(batch);
+            let n = expiring_hashes.len();
+            // Parse ETH and WETH balances (last two entries)
+            let p_eth = resps.get(n).and_then(|o| o.as_ref()).and_then(parse_u256_json).unwrap_or(U256::ZERO);
+            let p_weth = resps.get(n + 1).and_then(|o| o.as_ref())
+                .and_then(|v| discovery::hex_value(v)).filter(|b| b.len() >= 32)
+                .map(|b| U256::from_be_slice(&b[b.len() - 32..])).unwrap_or(U256::ZERO);
+            // Populate receipt cache
+            for (hash, resp) in expiring_hashes.iter().zip(resps[..n].iter()) {
+                let info = resp.as_ref().and_then(|v| {
+                    if v.is_null() { return None; }
+                    let bn = v.get("blockNumber").and_then(|n| n.as_str())
+                        .and_then(|s| u64::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).ok())?;
+                    let ok = v.get("status").and_then(|s| s.as_str())
+                        .map(|s| s == "0x1").unwrap_or(false);
+                    let gu = v.get("gasUsed").and_then(|n| n.as_str())
+                        .and_then(|s| u64::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).ok()).unwrap_or(0);
+                    let gp = v.get("effectiveGasPrice").and_then(|n| n.as_str())
+                        .and_then(|s| u128::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).ok()).unwrap_or(0);
+                    Some(mevbot::landing::live_loop::ReceiptInfo {
+                        block_number: bn,
+                        tx_success: ok,
+                        gas_used: gu,
+                        effective_gas_price_wei: gp,
+                        coinbase_bid_wei: 0,
+                        post_eth_wei: p_eth.saturating_to::<u128>(),
+                        post_weth_wei: p_weth.saturating_to::<u128>(),
+                    })
+                });
+                receipt_cache.insert(*hash, info);
+            }
+            (p_eth, p_weth)
+        } else {
+            (U256::ZERO, U256::ZERO)
+        };
+        let _ = (batch_post_eth, batch_post_weth); // used inside receipt_cache entries
+
         let (confirmed, missed) = tracker.reconcile_with_outcomes(head, reconcile_ts, &mut guard, &mut ledger, |tx_hash| {
+            // Fast path: use pre-fetched batch receipt
+            if let Some(cached) = receipt_cache.get(tx_hash) {
+                return *cached;
+            }
+            // Slow fallback (shouldn't happen in practice since expiring_tx_hashes covers all)
             let receipt = rpc.rt.block_on(async { rpc.provider.get_transaction_receipt(*tx_hash).await }).ok()??;
             let post_eth = rpc.rt.block_on(async { rpc.provider.get_balance(signer_addr).await }).unwrap_or(U256::ZERO);
             let mut bal_call = vec![0x70, 0xa0, 0x82, 0x31];
@@ -1810,19 +2621,31 @@ fn cmd_live(a: &Args) -> Result<(), String> {
 
         // Single-RTT batched sync: block header + nonce + balance + beneficiary + swap logs + address-filtered Transfers.
         let t_sync = Instant::now();
-        let (head_env, next_env, live_nonce, live_eth_bal, beneficiary_bal, swap_logs) = sync_block_batch(
+        let (head_env, next_env, live_nonce, live_eth_bal, beneficiary_bal, swap_logs, head_block_json) = sync_block_batch(
             &rpc, sync_from_prev, head, signer_addr, addrs::TITAN_BUILDER, &transfer_addrs,
         )?;
         if adversarial_enabled {
-            scan_block_rivals(&rpc, head, &tracked_pool_addrs, &swap_logs, &mut competitor_tracker, signer_addr);
+            scan_block_rivals(&rpc, head, &tracked_pool_addrs, &swap_logs, &mut competitor_tracker, signer_addr, &head_block_json);
         }
-        if liquidations_enabled && count % 25 == 0 {
-            liq_engine.refresh_from_rpc(&rpc, head);
+        if liquidations_enabled {
+            let block_logs_raw: Vec<(Address, [u8; 32], Vec<[u8; 32]>, Vec<u8>)> = swap_logs
+                .iter()
+                .filter_map(|l| {
+                    let t0 = *l.topics().first()?;
+                    let topics: Vec<[u8; 32]> = l.topics().iter().map(|t| t.0).collect();
+                    Some((l.address, t0.0, topics, l.data.data.to_vec()))
+                })
+                .collect();
+            let _ = liq_engine.apply_block_logs(&block_logs_raw);
+            if count % 10 == 0 {
+                liq_engine.refresh_from_rpc(&rpc, head);
+            }
         }
         let mut upd = UpdateResult::default();
         updater.apply_logs_into(&mut graph, &swap_logs, &mut upd);
         if upd.count > 0 {
-            discovery::refresh_out_of_window_cl_ticks(&rpc, head, &mut graph, upd.touched_pools());
+            // Queue only genuinely out-of-window CL pools to the persistent background worker (0ms stall).
+            queue_out_of_window_cl_ticks(&bg_state_tx, &graph, head, upd.touched_pools());
             strategy::refresh_pool_edges(&mut graph, &math, upd.touched_pools());
         }
 
@@ -1867,11 +2690,12 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         // Use HybridMath for hot-path planning (f64 tick walk for V3/V4)
         let po = strategy::plan(&graph, &ctx, &params, &hybrid, &mut arena);
         let tob_routes = po.route_count;
+        let mut tob_active = 0usize; // routes not suppressed by phantom cache
         let mut tob_sent = 0usize;
         let t_tob = Instant::now();
         let tob_cutoff_ms = head_ts_ms.saturating_add(3_000).min(send_cutoff_ms);
         let mut tob_choice: Option<(mevbot::types::PlannedRoute, u64, u64)> = None;
-        if po.route_count > 0 && now_ms() < tob_cutoff_ms {
+        if po.route_count > 0 {
             for ri in 0..po.route_count.min(MAX_CALLS_PER_PLAN) {
                 let r = po.routes[ri];
                 if r.step_count == 0 || r.step_count > LIVE_MAX_ROUTE_STEPS {
@@ -1882,8 +2706,10 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                 if phantom_tob.is_suppressed(r_sig, head) || phantom_tob.is_suppressed(f_sig, head) {
                     continue;
                 }
-                tob_choice = Some((r, r_sig, f_sig));
-                break;
+                tob_active += 1;
+                if tob_choice.is_none() && now_ms() < tob_cutoff_ms {
+                    tob_choice = Some((r, r_sig, f_sig));
+                }
             }
         }
         if let Some((mut cand_route, top_sig, first_sig)) = tob_choice {
@@ -2061,10 +2887,36 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                             }
                         }
                     } else {
+                        let first_pool = primary_pool_of_route(&route);
+                        let reason = match executor_addr {
+                            Some(exec_addr) => {
+                                let diag_cd = encode_execute_and_bid(&route);
+                                probe_revert_reason(&backend, head_env.spec_id, next_env, &fc, exec_addr, signer_addr, next_gp, &diag_cd)
+                            }
+                            None => "rebid_verify_failed".to_string(),
+                        };
+                        let queued = queue_pools_for_refresh(&bg_state_tx, &graph, head, &route);
+                        eprintln!(
+                            "tob_revert blk {head}: stage=rebid reason={reason} first_pool={first_pool:#x} steps={} est_gross={:.6} ETH queued_refresh={queued}",
+                            route.step_count, actual_gross as f64 / 1e18
+                        );
                         phantom_tob.insert_with_ttl(top_sig, &cand_route, head, 50);
                         phantom_tob.insert_first_cycle_with_ttl(first_sig, &cand_route, head, 50);
                     }
                 } else {
+                    let first_pool = primary_pool_of_route(&cand_route);
+                    let reason = match executor_addr {
+                        Some(exec_addr) => {
+                            let diag_cd = encode_execute_and_bid(&cand_route);
+                            probe_revert_reason(&backend, head_env.spec_id, next_env, &fc, exec_addr, signer_addr, next_gp, &diag_cd)
+                        }
+                        None => "evm2_verify_failed".to_string(),
+                    };
+                    let queued = queue_pools_for_refresh(&bg_state_tx, &graph, head, &cand_route);
+                    eprintln!(
+                        "tob_revert blk {head}: stage=verify reason={reason} first_pool={first_pool:#x} steps={} est_gross={:.6} ETH queued_refresh={queued}",
+                        cand_route.step_count, est_gross as f64 / 1e18
+                    );
                     phantom_tob.insert_with_ttl(top_sig, &cand_route, head, 50);
                     phantom_tob.insert_first_cycle_with_ttl(first_sig, &cand_route, head, 50);
                 }
@@ -2901,7 +3753,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
             String::new()
         };
         eprintln!(
-            "live blk {head}: sync={sync_ms}ms, tob_ms={tob_ms}ms, tob_routes={tob_routes}, pending_scanned={pending_scanned}, target_hits={victim_hits}, bundles_sent={}, rivals=(obs={},pools={},r={}), liq=(or={},tob={},orb={}), ws={}/{}(heads={},tx={},dedup={}){ms_telemetry}, slot=+{}ms",
+            "live blk {head}: sync={sync_ms}ms, tob_ms={tob_ms}ms, tob_routes={tob_routes} tob_active={tob_active}, pending_scanned={pending_scanned}, target_hits={victim_hits}, bundles_sent={}, rivals=(obs={},pools={},r={}), liq=(or={},tob={},orb={}), ws={}/{}(heads={},tx={},dedup={}){ms_telemetry}, slot=+{}ms",
             tob_sent + bundles_sent + mev_share_slot_sent,
             competitor_tracker.total_observations(), competitor_tracker.tracked_pools(), competitor_tracker.tracked_rivals(),
             total_oracle_txs, total_liq_tob, total_liq_oracle,

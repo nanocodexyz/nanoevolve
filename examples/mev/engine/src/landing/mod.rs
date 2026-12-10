@@ -322,7 +322,7 @@ mod tests {
         assert!(matches!(full.push(BuilderKind::Custom, "https://x.example"), Err(LandingError::TooManyBuilders)));
         assert!(matches!(BuilderSet::empty().push(BuilderKind::Custom, "http://evil.example"), Err(LandingError::InsecureBuilderUrl)));
         assert_eq!(MAX_BUILDERS_CHECK, crate::limits::MAX_BUILDERS);
-        assert_eq!(REQUEST_TIMEOUT_MS, 1_500);
+        assert_eq!(REQUEST_TIMEOUT_MS, 2_500);
     }
     const MAX_BUILDERS_CHECK: usize = 16;
 

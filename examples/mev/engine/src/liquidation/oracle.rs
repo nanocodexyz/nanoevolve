@@ -41,6 +41,12 @@ pub const TOKEN_USDE: Address = address!("4c9EDD5852cd905f086C759E8383e09bff1E68
 pub const TOKEN_SUSDE: Address = address!("9D39A5DE30e57443BfF2A8307A4256c8797A3497");
 pub const TOKEN_LINK: Address = address!("514910771AF9Ca656af840dff83E8264EcF986CA");
 pub const TOKEN_AAVE: Address = address!("7Fc66500c84A76Ad7e9c93437bFc5Ac33E2DDaE9");
+/// YFI token (yearn.finance governance token) - used in Morpho YFI/USDC market.
+pub const TOKEN_YFI: Address = address!("0bc529c00C6401aEF6D220BE8C6Ea1667F6Ad93e");
+/// EURCV stablecoin (Societe Generale Forge) - used in Morpho WBTC/EURCV market.
+pub const TOKEN_EURCV: Address = address!("5F7827FDeb7c20b443265Fc2F40845B715385Ff2");
+/// dCOMP (Morpho-collateralized COMP position) - used in Morpho dCOMP/USDC market.
+pub const TOKEN_DCOMP: Address = address!("91d14789071e5E195FFC9F745348736677De3292");
 
 /// Supported on-chain oracle protocol families.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,14 +75,7 @@ pub struct OracleFeed {
 
 impl Default for OracleFeed {
     fn default() -> Self {
-        Self {
-            protocol: OracleProtocol::ChainlinkOcr2,
-            aggregator: Address::ZERO,
-            proxy: Address::ZERO,
-            asset: Address::ZERO,
-            decimals: 8,
-            last_answer: 0,
-        }
+        Self { protocol: OracleProtocol::ChainlinkOcr2, aggregator: Address::ZERO, proxy: Address::ZERO, asset: Address::ZERO, decimals: 8, last_answer: 0 }
     }
 }
 
@@ -243,23 +242,10 @@ impl OracleWatcher {
                 8,
             ),
             // Pyth mainnet router
-            (
-                OracleProtocol::Pyth,
-                PYTH_MAINNET,
-                PYTH_MAINNET,
-                Address::ZERO,
-                8,
-            ),
+            (OracleProtocol::Pyth, PYTH_MAINNET, PYTH_MAINNET, Address::ZERO, 8),
         ];
         for &(protocol, aggregator, proxy, asset, decimals) in seeds {
-            let _ = w.register_feed(OracleFeed {
-                protocol,
-                aggregator,
-                proxy,
-                asset,
-                decimals,
-                last_answer: 0,
-            });
+            let _ = w.register_feed(OracleFeed { protocol, aggregator, proxy, asset, decimals, last_answer: 0 });
         }
         w
     }
@@ -530,17 +516,9 @@ mod tests {
         watcher.update_cached_price(eth_agg, 3000_0000_0000); // $3000.00 (8 dec)
 
         // 5 sorted observations dropping ~5% to $2850.00
-        let obs = [
-            2840_0000_0000u128,
-            2845_0000_0000,
-            2850_0000_0000,
-            2855_0000_0000,
-            2860_0000_0000,
-        ];
+        let obs = [2840_0000_0000u128, 2845_0000_0000, 2850_0000_0000, 2855_0000_0000, 2860_0000_0000];
         let cd = build_mock_ocr2_transmit(&obs);
-        let upd = watcher
-            .inspect_pending_tx(B256::repeat_byte(0xAA), eth_agg, &cd)
-            .expect("must decode OCR2 transmit");
+        let upd = watcher.inspect_pending_tx(B256::repeat_byte(0xAA), eth_agg, &cd).expect("must decode OCR2 transmit");
         assert_eq!(upd.protocol, OracleProtocol::ChainlinkOcr2);
         assert_eq!(upd.asset, TOKEN_WETH);
         assert_eq!(upd.new_answer, 2850_0000_0000);

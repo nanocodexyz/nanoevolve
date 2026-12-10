@@ -5,6 +5,7 @@ pragma solidity ^0.8.28;
 /// accept tokens returning nothing (USDT).
 interface IERC20 {
     function balanceOf(address who) external view returns (uint256);
+    function allowance(address owner, address spender) external view returns (uint256);
 }
 
 interface IWETH {
@@ -48,13 +49,11 @@ interface IUniswapV2Pair {
     function token1() external view returns (address);
 }
 
-/// Few Wrapped Token (Ring V2 pairs trade these): wraps the underlying 1:1.
 interface IFewToken {
     function wrap(uint256 amount) external;
     function unwrap(uint256 amount) external;
 }
 
-/// Maker LitePSM (gem <-> DAI).
 interface ILitePsm {
     function sellGem(address usr, uint256 gemAmt) external returns (uint256 daiOutWad);
     function buyGem(address usr, uint256 gemAmt) external returns (uint256 daiInWad);
@@ -63,9 +62,13 @@ interface ILitePsm {
 }
 
 interface IUniswapV3Pool {
-    function swap(address recipient, bool zeroForOne, int256 amountSpecified, uint160 sqrtPriceLimitX96, bytes calldata data)
-        external
-        returns (int256 amount0, int256 amount1);
+    function swap(
+        address recipient,
+        bool zeroForOne,
+        int256 amountSpecified,
+        uint160 sqrtPriceLimitX96,
+        bytes calldata data
+    ) external returns (int256 amount0, int256 amount1);
 }
 
 struct PoolKey {
@@ -92,19 +95,16 @@ interface IPoolManager {
     function take(address currency, address to, uint256 amount) external;
 }
 
-/// Curve StableSwap with int128 coin indices (3pool, stETH/ETH, most plain pools).
 interface ICurveI128 {
     function exchange(int128 i, int128 j, uint256 dx, uint256 minDy) external payable;
     function exchange_underlying(int128 i, int128 j, uint256 dx, uint256 minDy) external payable;
 }
 
-/// Curve StableSwap-NG / CryptoSwap with uint256 coin indices.
 interface ICurveU256 {
     function exchange(uint256 i, uint256 j, uint256 dx, uint256 minDy) external payable;
     function exchange_underlying(uint256 i, uint256 j, uint256 dx, uint256 minDy) external payable;
 }
 
-/// Tricrypto2-style pools: the same exchange with a use_eth flag.
 interface ICurveCryptoEth {
     function exchange(uint256 i, uint256 j, uint256 dx, uint256 minDy, bool useEth) external payable;
 }
@@ -114,16 +114,29 @@ interface IERC4626 {
     function redeem(uint256 shares, address receiver, address owner) external returns (uint256 assets);
 }
 
+interface IFluidDexT1 {
+    function swapInWithCallback(bool swap0to1, uint256 amountIn, uint256 amountOutMin, address to)
+        external
+        payable
+        returns (uint256 amountOut);
+}
+
 /// @notice Multi-venue, flashloan-funded atomic arbitrage executor.
 ///
-/// Borrows the route's start token from Morpho Blue or the Balancer V2 Vault (both fee free), runs a
-/// list of swaps over nine venue kinds, repays the loan, pays the block builder `bidBps` of the
-/// surplus as ETH to block.coinbase (token must be WETH), requires the remaining profit to be at least
-/// `minProfit` and sends it to the owner.
+/// Borrows the route's start token from Morpho Blue, Balancer V2 Vault, or Uniswap V4 PoolManager
+/// (all fee-free; or auto-selected via FLASH_AUTO), runs a list of swaps over ten venue kinds,
+/// repays the loan, pays the block builder `bidBps` of the surplus as ETH to block.coinbase (token
+/// must be WETH), requires the remaining profit to be at least `minProfit` and sends it to the owner.
+///
+/// Flash sources:
+///   0 Morpho Blue
+///   1 Balancer V2 Vault
+///   2 Uniswap V4 PoolManager (unlock -> take -> route -> settle; taps native ETH when WETH > PM WETH)
+///   3 Auto (Morpho if balance >= amountIn, else Balancer V2 if no Balancer step & balance >= amountIn, else UniV4)
 ///
 /// Step kinds:
 ///   0 Uniswap V2 / SushiSwap   (`fee` in ppm, 3000 = 0.30%)
-///   1 Uniswap V3               (exact input, paid in the pool callback)
+///   1 Uniswap V3 / PancakeV3   (exact input, paid via uniswapV3SwapCallback or pancakeV3SwapCallback)
 ///   2 Uniswap V4               (PoolManager unlock; flags bit2 = currency0 is native ETH)
 ///   3 Curve StableSwap         (flags bit0 = exchange_underlying, bit1 = uint256 indices, bit2 = native ETH)
 ///   4 Curve CryptoSwap         (uint256 indices; flags bit2 = use_eth variant)
@@ -132,9 +145,11 @@ interface IERC4626 {
 ///   7 Maker LitePSM            (zeroForOne: sellGem gem -> DAI exact in, else buyGem DAI -> gem; `pool` is the PSM)
 ///   8 Ring V2                  (Uniswap V2 pair over Few Wrapped Tokens: wrap, swap, unwrap; tokenIn/tokenOut
 ///                               are the underlying tokens, `fee` in ppm, zeroForOne = tokenIn is the pair's token0 underlying)
+///   9 Fluid DexT1              (swapInWithCallback -> dexCallback(address,uint256) paying Fluid Liquidity Layer;
+///                               flags bit2 = native ETH leg via WETH unwrap/wrap)
 ///
 /// Balancer: a route that swaps on a Balancer pool must not borrow from the Balancer Vault (the vault is
-/// non-reentrant); borrow from Morpho instead.
+/// non-reentrant); borrow from Morpho, UniV4, or FLASH_AUTO instead.
 ///
 /// Multi-cycle stacking: a step with `amountOverride != 0` parks the running amount ("carry") in
 /// `held` and starts a new sub-cycle with exactly `amountOverride` taken from `held`. Every
@@ -160,13 +175,19 @@ contract FlashArb {
     address internal constant MORPHO = 0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb;
     address internal constant BALANCER_VAULT = 0xBA12222222228d8Ba445958a75a0704d566BF2C8;
     address internal constant POOL_MANAGER = 0x000000000004444c5dc75cB358380D2e3dE08A90;
+    address internal constant FLUID_LIQUIDITY = 0x52Aa899454998Be5b000Ad077a46Bbe360F4e497;
+    address internal constant FLUID_NATIVE = 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE;
 
     uint160 internal constant MIN_SQRT_RATIO_PLUS_ONE = 4295128740;
     uint160 internal constant MAX_SQRT_RATIO_MINUS_ONE = 1461446703485210103287273052203988822378723970341;
 
-    uint256 internal constant MAX_STEPS = 64;
+    uint256 internal constant MAX_STEPS = 256;
     uint8 internal constant FLASH_MORPHO = 0;
     uint8 internal constant FLASH_BALANCER = 1;
+    uint8 internal constant FLASH_UNIV4 = 2;
+    uint8 internal constant FLASH_AUTO = 3;
+
+    uint8 internal constant KIND_FLUID_DEX = 9;
 
     uint8 internal constant FLAG_UNDERLYING = 1;
     uint8 internal constant FLAG_UINT_INDEX = 2;
@@ -178,12 +199,16 @@ contract FlashArb {
     /// running). Each lender callback is accepted exactly once, so nothing that gets control mid-route
     /// (a V4 hook, a token) can start a second, attacker-shaped route through the lender.
     uint8 private _phase;
-    /// True when the pending flashloan is from the Balancer Vault (else Morpho).
-    bool private _viaBalancer;
-    /// Set while we are inside PoolManager.unlock (guards unlockCallback, consumed on entry).
+    /// Active flashloan source while _phase == 1 (0 = Morpho, 1 = Balancer, 2 = UniV4).
+    uint8 private _flashKind;
+    /// Set while we are inside PoolManager.unlock for a kind-2 swap step (consumed on entry).
     bool private _inV4Unlock;
-    /// The V3 pool we are currently swapping on (guards uniswapV3SwapCallback, consumed on entry).
+    /// True while already inside PoolManager.unlock (e.g., FLASH_UNIV4), avoiding nested unlock().
+    bool private _v4Unlocked;
+    /// The V3 / PancakeV3 pool we are currently swapping on (guards V3 callbacks, consumed on entry).
     address private _expectedPool;
+    /// The Fluid DexT1 pool we are currently swapping on (guards dexCallback, consumed on entry).
+    address private _expectedFluidPool;
 
     error NotOwner();
     error BadBid();
@@ -203,7 +228,7 @@ contract FlashArb {
         owner = msg.sender;
     }
 
-    /// Accepts ETH only while a route is running (WETH withdrawals, Curve and V4 ETH legs).
+    /// Accepts ETH only while a route is running (WETH withdrawals, Curve, V4, and Fluid ETH legs).
     receive() external payable {
         if (_phase != 2) revert BadCaller();
     }
@@ -213,7 +238,8 @@ contract FlashArb {
     // ---------------------------------------------------------------------------------------------
 
     /// @notice Runs `steps` on a flashloan of `amountIn` `token` from `flashSource` (0 = Morpho Blue,
-    /// 1 = Balancer V2 Vault) and sends the profit to the owner after paying the builder bid.
+    /// 1 = Balancer V2 Vault, 2 = Uniswap V4 PoolManager, 3 = Auto) and sends the profit to the owner
+    /// after paying the builder bid.
     function executeAndBid(
         uint8 flashSource,
         address token,
@@ -225,28 +251,73 @@ contract FlashArb {
         if (msg.sender != owner) revert NotOwner();
         if (_phase != 0) revert Reentrant();
         if (bidBps > 10_000 || (bidBps > 0 && token != WETH)) revert BadBid();
-        if (steps.length == 0 || steps.length > MAX_STEPS) revert BadRoute();
-        bytes memory data = abi.encode(token, minProfit, bidBps, steps);
-        _phase = 1;
-        if (flashSource == FLASH_MORPHO) {
-            _viaBalancer = false;
-            IMorpho(MORPHO).flashLoan(token, amountIn, data);
-        } else if (flashSource == FLASH_BALANCER) {
-            _viaBalancer = true;
-            address[] memory tokens = new address[](1);
-            tokens[0] = token;
-            uint256[] memory amounts = new uint256[](1);
-            amounts[0] = amountIn;
-            IBalancerVault(BALANCER_VAULT).flashLoan(address(this), tokens, amounts, data);
-        } else {
-            revert BadRoute();
+        uint256 n = steps.length;
+        if (n == 0 || n > MAX_STEPS) revert BadRoute();
+
+        if (flashSource == FLASH_AUTO) {
+            bool hasBal;
+            for (uint256 i = 0; i < n; i++) {
+                if (steps[i].kind == 5) {
+                    hasBal = true;
+                    break;
+                }
+            }
+            flashSource = _selectAutoFlash(token, amountIn, hasBal);
         }
-        _phase = 0;
+
+        bytes memory data = abi.encode(token, minProfit, bidBps, steps);
+        _dispatchFlash(flashSource, token, amountIn, data);
+    }
+
+    /// @notice Compact binary-encoded entry point for lower calldata gas on multi-hop / multi-cycle routes.
+    ///
+    /// Binary layout (big-endian, no padding):
+    ///   Header (57 bytes):
+    ///     [0]      uint8   flashSource (0=Morpho, 1=Balancer, 2=UniV4, 3=Auto)
+    ///     [1..21]  address token
+    ///     [21..37] uint128 amountIn
+    ///     [37..53] uint128 minProfit
+    ///     [53..55] uint16  bidBps
+    ///     [55..57] uint16  numSteps (1..MAX_STEPS)
+    ///   Per step (variable length):
+    ///     uint8   kind
+    ///     uint8   meta (bit0=zeroForOne, bit1=hasAmountOverride, bits2..4=flags)
+    ///     address pool
+    ///     address tokenIn
+    ///     address tokenOut
+    ///     kind-specific fields:
+    ///       kind 0, 8: uint24 fee (3B)
+    ///       kind 2:    bytes32 poolId (32B) | uint24 fee (3B) | int24 tickSpacing (3B) | address hooks (20B)
+    ///       kind 3, 4: uint8 curveI (1B) | uint8 curveJ (1B)
+    ///       kind 5:    bytes32 poolId (32B)
+    ///       kind 1, 6, 7, 9: none
+    ///     if (meta & 2) != 0: uint128 amountOverride (16B)
+    function executePacked(bytes calldata packed) external {
+        if (msg.sender != owner) revert NotOwner();
+        if (_phase != 0) revert Reentrant();
+        (
+            uint8 flashSource,
+            address token,
+            uint256 amountIn,
+            uint256 minProfit,
+            uint256 bidBps,
+            bool hasBal,
+            Step[] memory steps
+        ) = _decodePacked(packed);
+
+        if (bidBps > 10_000 || (bidBps > 0 && token != WETH)) revert BadBid();
+        if (flashSource == FLASH_AUTO) {
+            flashSource = _selectAutoFlash(token, amountIn, hasBal);
+        }
+
+        bytes memory data = abi.encode(token, minProfit, bidBps, steps);
+        _dispatchFlash(flashSource, token, amountIn, data);
     }
 
     /// @notice Recovers tokens (or ETH when `token` is the zero address) stuck in the contract.
     function rescue(address token, address to, uint256 amount) external {
         if (msg.sender != owner) revert NotOwner();
+        if (_phase != 0) revert Reentrant();
         if (token == address(0)) {
             (bool ok,) = to.call{value: amount}("");
             if (!ok) revert TransferFailed();
@@ -255,13 +326,116 @@ contract FlashArb {
         }
     }
 
+    function _selectAutoFlash(address token, uint256 amountIn, bool hasBalancerStep) internal view returns (uint8) {
+        if (IERC20(token).balanceOf(MORPHO) >= amountIn) return FLASH_MORPHO;
+        if (!hasBalancerStep && IERC20(token).balanceOf(BALANCER_VAULT) >= amountIn) return FLASH_BALANCER;
+        return FLASH_UNIV4;
+    }
+
+    function _dispatchFlash(uint8 flashSource, address token, uint256 amountIn, bytes memory data) internal {
+        _phase = 1;
+        _flashKind = flashSource;
+        if (flashSource == FLASH_MORPHO) {
+            IMorpho(MORPHO).flashLoan(token, amountIn, data);
+        } else if (flashSource == FLASH_BALANCER) {
+            address[] memory tokens = new address[](1);
+            tokens[0] = token;
+            uint256[] memory amounts = new uint256[](1);
+            amounts[0] = amountIn;
+            IBalancerVault(BALANCER_VAULT).flashLoan(address(this), tokens, amounts, data);
+        } else if (flashSource == FLASH_UNIV4) {
+            IPoolManager(POOL_MANAGER).unlock(abi.encode(token, amountIn, data));
+        } else {
+            _phase = 0;
+            revert BadRoute();
+        }
+        if (_phase != 2) revert BadCaller();
+        _phase = 0;
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Packed calldata decoder
+    // ---------------------------------------------------------------------------------------------
+
+    function _decodePacked(bytes calldata b)
+        internal
+        pure
+        returns (
+            uint8 flashSource,
+            address token,
+            uint256 amountIn,
+            uint256 minProfit,
+            uint256 bidBps,
+            bool hasBal,
+            Step[] memory steps
+        )
+    {
+        uint256 len = b.length;
+        if (len < 57) revert BadRoute();
+        flashSource = uint8(b[0]);
+        token = address(bytes20(b[1:21]));
+        amountIn = uint256(uint128(bytes16(b[21:37])));
+        minProfit = uint256(uint128(bytes16(b[37:53])));
+        bidBps = uint256(uint16(bytes2(b[53:55])));
+        uint256 n = uint256(uint16(bytes2(b[55:57])));
+        if (n == 0 || n > MAX_STEPS) revert BadRoute();
+
+        steps = new Step[](n);
+        uint256 off = 57;
+        for (uint256 i = 0; i < n; i++) {
+            if (off + 62 > len) revert BadRoute();
+            Step memory s = steps[i];
+            uint8 kind = uint8(b[off]);
+            uint8 meta = uint8(b[off + 1]);
+            s.kind = kind;
+            s.zeroForOne = (meta & 1) != 0;
+            s.flags = (meta >> 2) & 7;
+            s.pool = address(bytes20(b[off + 2:off + 22]));
+            s.tokenIn = address(bytes20(b[off + 22:off + 42]));
+            s.tokenOut = address(bytes20(b[off + 42:off + 62]));
+            off += 62;
+
+            if (kind == 0 || kind == 8) {
+                if (off + 3 > len) revert BadRoute();
+                s.fee = uint24(bytes3(b[off:off + 3]));
+                off += 3;
+            } else if (kind == 2) {
+                if (off + 58 > len) revert BadRoute();
+                s.poolId = bytes32(b[off:off + 32]);
+                s.fee = uint24(bytes3(b[off + 32:off + 35]));
+                s.tickSpacing = int24(uint24(bytes3(b[off + 35:off + 38])));
+                s.hooks = address(bytes20(b[off + 38:off + 58]));
+                off += 58;
+            } else if (kind == 3 || kind == 4) {
+                if (off + 2 > len) revert BadRoute();
+                s.curveI = uint8(b[off]);
+                s.curveJ = uint8(b[off + 1]);
+                off += 2;
+            } else if (kind == 5) {
+                if (off + 32 > len) revert BadRoute();
+                s.poolId = bytes32(b[off:off + 32]);
+                hasBal = true;
+                off += 32;
+            } else if (kind != 1 && kind != 6 && kind != 7 && kind != KIND_FLUID_DEX) {
+                revert UnknownKind(kind);
+            }
+
+            if ((meta & 2) != 0) {
+                if (off + 16 > len) revert BadRoute();
+                s.amountOverride = uint256(uint128(bytes16(b[off:off + 16])));
+                off += 16;
+            }
+        }
+        if (off != len) revert BadRoute();
+    }
+
     // ---------------------------------------------------------------------------------------------
     // Flashloan callbacks
     // ---------------------------------------------------------------------------------------------
 
     /// @dev Morpho Blue flashloan callback. Morpho pulls `assets` back with transferFrom (no fee).
     function onMorphoFlashLoan(uint256 assets, bytes calldata data) external {
-        if (msg.sender != MORPHO || _phase != 1 || _viaBalancer) revert BadCaller();
+        if (msg.sender != MORPHO || _phase != 1 || _flashKind != FLASH_MORPHO) revert BadCaller();
         _phase = 2;
         address token = _runAndSettle(assets, 0, data);
         _forceApprove(token, MORPHO, assets);
@@ -274,7 +448,7 @@ contract FlashArb {
         uint256[] calldata feeAmounts,
         bytes calldata data
     ) external {
-        if (msg.sender != BALANCER_VAULT || _phase != 1 || !_viaBalancer) revert BadCaller();
+        if (msg.sender != BALANCER_VAULT || _phase != 1 || _flashKind != FLASH_BALANCER) revert BadCaller();
         _phase = 2;
         if (tokens.length != 1 || amounts.length != 1 || feeAmounts.length != 1) revert BadRoute();
         address token = _runAndSettle(amounts[0], feeAmounts[0], data);
@@ -284,7 +458,7 @@ contract FlashArb {
 
     /// Runs the route and settles everything except the repayment itself: pays the bid, sends the
     /// net profit to the owner and leaves exactly `assets + fee` in the contract for the lender.
-    function _runAndSettle(uint256 assets, uint256 fee, bytes calldata data) internal returns (address token) {
+    function _runAndSettle(uint256 assets, uint256 fee, bytes memory data) internal returns (address token) {
         uint256 minProfit;
         uint256 bidBps;
         Step[] memory steps;
@@ -335,6 +509,7 @@ contract FlashArb {
         if (s.kind == 6) return _swap4626(s, amountIn);
         if (s.kind == 7) return _swapLitePsm(s, amountIn);
         if (s.kind == 8) return _swapRingV2(s, amountIn);
+        if (s.kind == KIND_FLUID_DEX) return _swapFluidDex(s, amountIn);
         revert UnknownKind(s.kind);
     }
 
@@ -350,7 +525,7 @@ contract FlashArb {
         IUniswapV2Pair(s.pool).swap(out0, out1, address(this), "");
     }
 
-    // ---- kind 1: Uniswap V3 ----
+    // ---- kind 1: Uniswap V3 / PancakeSwap V3 ----
 
     function _swapV3(Step memory s, uint256 amountIn) internal returns (uint256 amountOut) {
         _expectedPool = s.pool;
@@ -367,29 +542,68 @@ contract FlashArb {
 
     /// @dev Uniswap V3 swap callback: pays the pool what it is owed, only for the pool we called.
     function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
-        if (msg.sender != _expectedPool || msg.sender == address(0)) revert BadCaller();
+        _v3Callback(amount0Delta, amount1Delta, data);
+    }
+
+    /// @dev PancakeSwap V3 swap callback (selector 0x23a69e75): shares exact guard & logic with UniV3.
+    function pancakeV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
+        _v3Callback(amount0Delta, amount1Delta, data);
+    }
+
+    function _v3Callback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) internal {
+        if (_phase != 2 || msg.sender != _expectedPool || msg.sender == address(0)) revert BadCaller();
         _expectedPool = address(0);
         address tokenIn = abi.decode(data, (address));
         uint256 owed = uint256(amount0Delta > 0 ? amount0Delta : amount1Delta);
         _transfer(tokenIn, msg.sender, owed);
     }
 
-    // ---- kind 2: Uniswap V4 ----
+    // ---- kind 2: Uniswap V4 (and FLASH_UNIV4 unlock callback) ----
 
     function _swapV4(Step memory s, uint256 amountIn) internal returns (uint256 amountOut) {
         if (amountIn > uint256(uint128(type(int128).max))) revert BadRoute();
+        if (_v4Unlocked) {
+            return _v4SwapSettleTake(s, amountIn);
+        }
         _inV4Unlock = true;
         bytes memory ret = IPoolManager(POOL_MANAGER).unlock(abi.encode(s, amountIn));
         if (_inV4Unlock) revert BadCaller(); // the manager must have called back
         amountOut = abi.decode(ret, (uint256));
     }
 
-    /// @dev PoolManager.unlock callback: swap, settle what we owe, take what we are owed.
+    /// @dev PoolManager.unlock callback: handles both FLASH_UNIV4 flash loans and kind-2 V4 swap legs.
     function unlockCallback(bytes calldata data) external returns (bytes memory) {
-        if (msg.sender != POOL_MANAGER || !_inV4Unlock) revert BadCaller();
-        _inV4Unlock = false;
-        (Step memory s, uint256 amountIn) = abi.decode(data, (Step, uint256));
-        return abi.encode(_v4SwapSettleTake(s, amountIn));
+        if (msg.sender != POOL_MANAGER) revert BadCaller();
+        if (_phase == 1 && _flashKind == FLASH_UNIV4) {
+            _phase = 2;
+            _v4Unlocked = true;
+            (address token, uint256 assets, bytes memory routeData) = abi.decode(data, (address, uint256, bytes));
+            bool nativeEthLoan = token == WETH && IERC20(WETH).balanceOf(POOL_MANAGER) < assets;
+            if (nativeEthLoan) {
+                IPoolManager(POOL_MANAGER).take(address(0), address(this), assets);
+                IWETH(WETH).deposit{value: assets}();
+            } else {
+                IPoolManager(POOL_MANAGER).take(token, address(this), assets);
+            }
+            address settledToken = _runAndSettle(assets, 0, routeData);
+            if (settledToken != token) revert BadRoute();
+            if (nativeEthLoan) {
+                IWETH(WETH).withdraw(assets);
+                IPoolManager(POOL_MANAGER).settle{value: assets}();
+            } else {
+                IPoolManager(POOL_MANAGER).sync(token);
+                _transfer(token, POOL_MANAGER, assets);
+                IPoolManager(POOL_MANAGER).settle();
+            }
+            _v4Unlocked = false;
+            return "";
+        }
+        if (_phase == 2 && _inV4Unlock) {
+            _inV4Unlock = false;
+            (Step memory s, uint256 amountIn) = abi.decode(data, (Step, uint256));
+            return abi.encode(_v4SwapSettleTake(s, amountIn));
+        }
+        revert BadCaller();
     }
 
     function _v4SwapSettleTake(Step memory s, uint256 amountIn) internal returns (uint256 amountOut) {
@@ -551,21 +765,59 @@ contract FlashArb {
     function _swapRingV2(Step memory s, uint256 amountIn) internal returns (uint256 amountOut) {
         IUniswapV2Pair pair = IUniswapV2Pair(s.pool);
         (address fwIn, address fwOut) = s.zeroForOne ? (pair.token0(), pair.token1()) : (pair.token1(), pair.token0());
-        // Wrap the underlying (measured, so a wrapper that keeps back a fee is still priced correctly).
-        _forceApprove(s.tokenIn, fwIn, amountIn);
-        uint256 wrappedBefore = IERC20(fwIn).balanceOf(address(this));
-        IFewToken(fwIn).wrap(amountIn);
-        uint256 wrapped = IERC20(fwIn).balanceOf(address(this)) - wrappedBefore;
-        (uint112 r0, uint112 r1,) = pair.getReserves();
-        (uint256 reserveIn, uint256 reserveOut) = s.zeroForOne ? (uint256(r0), uint256(r1)) : (uint256(r1), uint256(r0));
-        uint256 amountInWithFee = wrapped * (1_000_000 - uint256(s.fee));
-        uint256 fwOutAmount = (amountInWithFee * reserveOut) / (reserveIn * 1_000_000 + amountInWithFee);
-        _transfer(fwIn, s.pool, wrapped);
-        (uint256 out0, uint256 out1) = s.zeroForOne ? (uint256(0), fwOutAmount) : (fwOutAmount, uint256(0));
-        pair.swap(out0, out1, address(this), "");
+        uint256 fwOutAmount;
+        {
+            // Wrap the underlying (measured, so a wrapper that keeps back a fee is still priced correctly).
+            _forceApprove(s.tokenIn, fwIn, amountIn);
+            uint256 wrappedBefore = IERC20(fwIn).balanceOf(address(this));
+            IFewToken(fwIn).wrap(amountIn);
+            uint256 wrapped = IERC20(fwIn).balanceOf(address(this)) - wrappedBefore;
+            (uint112 r0, uint112 r1,) = pair.getReserves();
+            (uint256 reserveIn, uint256 reserveOut) =
+                s.zeroForOne ? (uint256(r0), uint256(r1)) : (uint256(r1), uint256(r0));
+            uint256 amountInWithFee = wrapped * (1_000_000 - uint256(s.fee));
+            fwOutAmount = (amountInWithFee * reserveOut) / (reserveIn * 1_000_000 + amountInWithFee);
+            _transfer(fwIn, s.pool, wrapped);
+            (uint256 out0, uint256 out1) = s.zeroForOne ? (uint256(0), fwOutAmount) : (fwOutAmount, uint256(0));
+            pair.swap(out0, out1, address(this), "");
+        }
         uint256 outBefore = IERC20(s.tokenOut).balanceOf(address(this));
         IFewToken(fwOut).unwrap(fwOutAmount);
         amountOut = IERC20(s.tokenOut).balanceOf(address(this)) - outBefore;
+    }
+
+    // ---- kind 9: Fluid DexT1 ----
+
+    function _swapFluidDex(Step memory s, uint256 amountIn) internal returns (uint256 amountOut) {
+        bool native = (s.flags & FLAG_NATIVE) != 0;
+        bool ethIn = native && s.tokenIn == WETH;
+        bool ethOut = native && s.tokenOut == WETH;
+        if (ethIn) {
+            IWETH(WETH).withdraw(amountIn);
+        } else {
+            _expectedFluidPool = s.pool;
+        }
+        uint256 ethBefore = ethOut ? address(this).balance : 0;
+        amountOut = IFluidDexT1(s.pool).swapInWithCallback{value: ethIn ? amountIn : 0}(
+            s.zeroForOne, amountIn, 1, address(this)
+        );
+        if (!ethIn && _expectedFluidPool != address(0)) revert BadCaller();
+        if (ethOut) {
+            amountOut = address(this).balance - ethBefore;
+            IWETH(WETH).deposit{value: amountOut}();
+        }
+    }
+
+    /// @dev Fluid DexT1 swapInWithCallback callback (selector 0x9410ae88): pays Fluid Liquidity Layer.
+    function dexCallback(address token, uint256 amount) external {
+        if (_phase != 2 || msg.sender != _expectedFluidPool || msg.sender == address(0)) revert BadCaller();
+        _expectedFluidPool = address(0);
+        if (token == FLUID_NATIVE) {
+            (bool ok,) = FLUID_LIQUIDITY.call{value: amount}("");
+            if (!ok) revert TransferFailed();
+        } else {
+            _transfer(token, FLUID_LIQUIDITY, amount);
+        }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -582,9 +834,13 @@ contract FlashArb {
         return ok && (ret.length == 0 || abi.decode(ret, (bool)));
     }
 
-    /// Approves `amount`, first resetting to zero for tokens (USDT) that refuse a non-zero to non-zero change.
+    /// Persistent max-approval: skips SSTORE when existing allowance covers `amount`, otherwise
+    /// approves type(uint256).max with 0-reset fallback for USDT-like tokens.
     function _forceApprove(address token, address spender, uint256 amount) internal {
-        if (_approve(token, spender, amount)) return;
-        if (!_approve(token, spender, 0) || !_approve(token, spender, amount)) revert ApproveFailed();
+        if (IERC20(token).allowance(address(this), spender) >= amount) return;
+        if (_approve(token, spender, type(uint256).max)) return;
+        if (_approve(token, spender, 0) && _approve(token, spender, type(uint256).max)) return;
+        if (_approve(token, spender, 0) && _approve(token, spender, amount)) return;
+        revert ApproveFailed();
     }
 }

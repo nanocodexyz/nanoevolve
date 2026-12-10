@@ -25,7 +25,7 @@ use alloy_signer_local::PrivateKeySigner;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
-pub const REQUEST_TIMEOUT_MS: u64 = 1_500;
+pub const REQUEST_TIMEOUT_MS: u64 = 2_500;
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 pub const MAX_CALLDATA_BYTES: usize = 128 * 1024;
 pub const SIGNATURE_HEADER: &str = "X-Flashbots-Signature";
@@ -646,8 +646,13 @@ impl LandingClient {
             return Err(LandingError::NoBuilders);
         }
         // Respect HTTPS_PROXY when running in an egress-proxied environment; dials directly when unset.
+        // Persistent keep-alive pooling eliminates per-bundle TLS/TCP handshakes across builders.
+        // Note: reqwest is built without the `http2` feature in Cargo.toml, so HTTP/1.1 keep-alive pooling is used.
         let http = reqwest::Client::builder()
             .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .tcp_keepalive(Duration::from_secs(30))
             .connect_timeout(Duration::from_millis(REQUEST_TIMEOUT_MS))
             .build()
             .map_err(|e| LandingError::Client(e.to_string()))?;

@@ -5,6 +5,7 @@ pragma solidity ^0.8.28;
 /// accept tokens returning nothing (USDT).
 interface IERC20 {
     function balanceOf(address who) external view returns (uint256);
+    function allowance(address owner, address spender) external view returns (uint256);
 }
 
 interface IWETH {
@@ -144,6 +145,13 @@ interface IERC4626 {
     function redeem(uint256 shares, address receiver, address owner) external returns (uint256 assets);
 }
 
+interface IFluidDexT1 {
+    function swapInWithCallback(bool swap0to1, uint256 amountIn, uint256 amountOutMin, address to)
+        external
+        payable
+        returns (uint256 amountOut);
+}
+
 /// @notice Multi-protocol, multi-venue atomic flash-liquidation executor for Ethereum mainnet.
 ///
 /// Supports:
@@ -201,11 +209,14 @@ contract FlashLiquidator {
     address internal constant BALANCER_VAULT = 0xBA12222222228d8Ba445958a75a0704d566BF2C8;
     address internal constant POOL_MANAGER = 0x000000000004444c5dc75cB358380D2e3dE08A90;
     address internal constant AAVE_V3_POOL = 0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2;
+    address internal constant FLUID_LIQUIDITY = 0x52Aa899454998Be5b000Ad077a46Bbe360F4e497;
+    address internal constant FLUID_NATIVE = 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE;
 
     uint160 internal constant MIN_SQRT_RATIO_PLUS_ONE = 4295128740;
     uint160 internal constant MAX_SQRT_RATIO_MINUS_ONE = 1461446703485210103287273052203988822378723970341;
 
-    uint256 internal constant MAX_STEPS = 64;
+    uint256 internal constant MAX_STEPS = 256;
+    uint8 internal constant KIND_FLUID_DEX = 9;
     uint8 internal constant FLASH_MORPHO = 0;
     uint8 internal constant FLASH_BALANCER = 1;
 
@@ -229,8 +240,10 @@ contract FlashLiquidator {
     uint8 private _expectedCallback;
     /// Set while inside PoolManager.unlock (guards unlockCallback, consumed on entry).
     bool private _inV4Unlock;
-    /// Active V3 pool during a swap (guards uniswapV3SwapCallback, consumed on entry).
+    /// Active V3 / PancakeV3 pool during a swap (guards V3 callbacks, consumed on entry).
     address private _expectedPool;
+    /// Active Fluid DexT1 pool during a swap (guards dexCallback, consumed on entry).
+    address private _expectedFluidPool;
 
     error NotOwner();
     error BadBid();
@@ -616,6 +629,7 @@ contract FlashLiquidator {
         if (s.kind == 6) return _swap4626(s, amountIn);
         if (s.kind == 7) return _swapLitePsm(s, amountIn);
         if (s.kind == 8) return _swapRingV2(s, amountIn);
+        if (s.kind == KIND_FLUID_DEX) return _swapFluidDex(s, amountIn);
         revert UnknownKind(s.kind);
     }
 
@@ -647,7 +661,15 @@ contract FlashLiquidator {
     }
 
     function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
-        if (msg.sender != _expectedPool || msg.sender == address(0)) revert BadCaller();
+        _v3Callback(amount0Delta, amount1Delta, data);
+    }
+
+    function pancakeV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
+        _v3Callback(amount0Delta, amount1Delta, data);
+    }
+
+    function _v3Callback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) internal {
+        if (_phase != 2 || msg.sender != _expectedPool || msg.sender == address(0)) revert BadCaller();
         _expectedPool = address(0);
         address tokenIn = abi.decode(data, (address));
         uint256 owed = uint256(amount0Delta > 0 ? amount0Delta : amount1Delta);
@@ -850,6 +872,40 @@ contract FlashLiquidator {
         amountOut = IERC20(s.tokenOut).balanceOf(address(this)) - outBefore;
     }
 
+    // ---- kind 9: Fluid DexT1 ----
+
+    function _swapFluidDex(Step memory s, uint256 amountIn) internal returns (uint256 amountOut) {
+        bool native = (s.flags & FLAG_NATIVE) != 0;
+        bool ethIn = native && s.tokenIn == WETH;
+        bool ethOut = native && s.tokenOut == WETH;
+        if (ethIn) {
+            IWETH(WETH).withdraw(amountIn);
+        } else {
+            _expectedFluidPool = s.pool;
+        }
+        uint256 ethBefore = ethOut ? address(this).balance : 0;
+        amountOut = IFluidDexT1(s.pool).swapInWithCallback{value: ethIn ? amountIn : 0}(
+            s.zeroForOne, amountIn, 1, address(this)
+        );
+        if (!ethIn && _expectedFluidPool != address(0)) revert BadCaller();
+        if (ethOut) {
+            amountOut = address(this).balance - ethBefore;
+            IWETH(WETH).deposit{value: amountOut}();
+        }
+    }
+
+    /// @dev Fluid DexT1 swapInWithCallback callback (selector 0x9410ae88): pays Fluid Liquidity Layer.
+    function dexCallback(address token, uint256 amount) external {
+        if (_phase != 2 || msg.sender != _expectedFluidPool || msg.sender == address(0)) revert BadCaller();
+        _expectedFluidPool = address(0);
+        if (token == FLUID_NATIVE) {
+            (bool ok,) = FLUID_LIQUIDITY.call{value: amount}("");
+            if (!ok) revert TransferFailed();
+        } else {
+            _transfer(token, FLUID_LIQUIDITY, amount);
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------
     // ERC-20 helpers (accept tokens that return nothing)
     // ---------------------------------------------------------------------------------------------
@@ -865,7 +921,10 @@ contract FlashLiquidator {
     }
 
     function _forceApprove(address token, address spender, uint256 amount) internal {
-        if (_approve(token, spender, amount)) return;
-        if (!_approve(token, spender, 0) || !_approve(token, spender, amount)) revert ApproveFailed();
+        if (IERC20(token).allowance(address(this), spender) >= amount) return;
+        if (_approve(token, spender, type(uint256).max)) return;
+        if (_approve(token, spender, 0) && _approve(token, spender, type(uint256).max)) return;
+        if (_approve(token, spender, 0) && _approve(token, spender, amount)) return;
+        revert ApproveFailed();
     }
 }
