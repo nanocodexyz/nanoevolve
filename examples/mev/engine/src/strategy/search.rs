@@ -345,17 +345,17 @@ pub fn plan<M: VenueMath>(
         // Fast idle-block gate on spot rates (~7 us on quiet blocks): skip everything if no negative cycle exists.
         let gate_ok = !(p.spfa_gate && spfa_converged(graph, arena));
         if gate_ok {
-            let step_bound_init = st.max_cycles * 4 > MAX_STEPS_PER_TX;
+            let step_bound_init = is_deep_plan(st.max_cycles);
             compute_token_units(graph, &hy, arena, weth, step_bound_init);
             // Multi-pass: each pass searches at liquidity-aware scales (deep -> spot) so dust pools
             // cannot poison shortest-path/beam searches, then stacks and reprices dirty pools.
             // Multi-round unified-scale search with step reservation:
-            // - Round 0: (25 WETH, 5 WETH) unified discovery; stops stacking tiny (<0.03 ETH) tails past 44 steps.
+            // - Round 0: (25 WETH, 5 WETH) unified discovery; reserves step headroom for deeper rounds.
             // - Round 1 (only when Round 0 stacked cycles): post-overlay 5 WETH scale pass so dust pools cannot
             //   hide newly exposed medium/deep arbs; skipped with zero overhead on small/noisy blocks.
             // - Subsequent rounds: spot discovery with dirty-edge repricing fills remaining steps to MAX_STEPS_PER_TX.
-            let step_bound = st.max_cycles * 4 > MAX_STEPS_PER_TX;
-            let base_dens = if step_bound { 24 } else { 44 };
+            let step_bound = is_deep_plan(st.max_cycles);
+            let base_dens = if step_bound { 48 } else { 44 };
             evaluated += run_search_passes(graph, ctx, &p, math, &hy, arena, &mut st, weth, step_bound, base_dens, 6);
             if step_bound && arena.selected_count >= 2 {
                 let mut total_gross = U256::ZERO;
@@ -738,12 +738,18 @@ fn reprice_at_scale<M: VenueMath>(
     }
 }
 
+/// Deep multi-cycle planning mode (enabled for high-capacity multi-cycle configs such as 16..32 cycles/tx).
+#[inline]
+const fn is_deep_plan(max_cycles: usize) -> bool {
+    max_cycles >= 16
+}
+
 /// Fill arena.cands using all enabled strategies. Returns nothing: candidates live in the arena.
 fn search_candidates<M: VenueMath>(graph: &PoolGraph, math: &M, p: &StrategyParams, arena: &mut SearchArena, weth: TokenId, has_touched: bool, probe_mode: u8) {
     let tc = graph.token_count;
     let thr = p.min_neg_log_threshold;
     let maxh = p.max_hops as usize;
-    let deep = (p.max_cycles_per_tx as usize).min(MAX_CYCLES_PER_PLAN) * 4 > MAX_STEPS_PER_TX;
+    let deep = is_deep_plan((p.max_cycles_per_tx as usize).min(MAX_CYCLES_PER_PLAN));
     let top_k = if deep { 8 } else { 4 };
     assert!((weth.0 as usize) < tc);
     prepare_weth_maps(graph, arena, weth, top_k);
@@ -1519,7 +1525,7 @@ fn stack_cycles<M: VenueMath>(
     }
 
     // Rank: lowest cost first (plus density-ranked quota once steps fill up in step-bound mode).
-    let step_bound = st.max_cycles * 4 > MAX_STEPS_PER_TX;
+    let step_bound = is_deep_plan(st.max_cycles);
     let k_cap = if !step_bound && pass >= 3 { (p.size_top_k as usize / 2).max(8) } else { p.size_top_k as usize };
     let k = k_cap.min(n);
     let k_gross = if step_bound && st.steps_used >= 16 && k < n { (k * 2) / 3 } else { k };
@@ -1591,7 +1597,7 @@ fn stack_cycles<M: VenueMath>(
     let mut applied = st.applied;
     let mut stacked_net: i128 = 0;
     let mut epoch = st.epoch;
-    let step_bound = max_cycles * 4 > MAX_STEPS_PER_TX;
+    let step_bound = is_deep_plan(max_cycles);
     let mut evict_left: usize = if step_bound { if reserve_steps == MAX_STEPS_PER_TX { 40 } else { 12 } } else { 0 };
     let mut cleared_pools = [PoolId(0); MAX_STEPS_PER_TX];
     let mut cleared_count: usize = 0;
@@ -2887,11 +2893,11 @@ fn run_search_passes<M: VenueMath>(
         let before = arena.selected_count;
         let (reserve_steps, tail_floor_wei, tail_frac_div): (usize, i128, i128) = if step_bound {
             if pass == 0 {
-                (28, 30_000_000_000_000_000, 20)
+                (48, 30_000_000_000_000_000, 20)
             } else if is_post_scale_pass {
-                (44, 15_000_000_000_000_000, 32)
+                (80, 15_000_000_000_000_000, 32)
             } else if is_mid_scale_pass {
-                (54, 8_000_000_000_000_000, 64)
+                (104, 8_000_000_000_000_000, 64)
             } else {
                 (MAX_STEPS_PER_TX, 0, 0)
             }
@@ -6167,7 +6173,7 @@ fn polish_shared_exact<M: VenueMath, const FINE_EXTRA: bool>(
     if m < 2 {
         return 0;
     }
-    assert!(m <= MAX_CYCLES_PER_PLAN && MAX_CYCLES_PER_PLAN <= 64);
+    assert!(m <= MAX_CYCLES_PER_PLAN && MAX_CYCLES_PER_PLAN <= 64 && MAX_STEPS_PER_TX <= 128);
     let min_in = U256::from(p.min_trade_wei);
     let max_in = ctx.max_flash_weth;
     if max_in < min_in {
@@ -6177,12 +6183,12 @@ fn polish_shared_exact<M: VenueMath, const FINE_EXTRA: bool>(
     let old_warm_net = exact_selected_net(graph, gas_price, arena);
 
     let mut pool_uses = [0u8; MAX_STEPS_PER_TX];
-    let mut cycle_mask = [0u64; MAX_CYCLES_PER_PLAN];
+    let mut cycle_mask = [0u128; MAX_CYCLES_PER_PLAN];
     let mut cycle_gas = [0i128; MAX_CYCLES_PER_PLAN];
     let mut d = 0usize;
     for i in 0..m {
         let c = &arena.selected[i];
-        let mut mask = 0u64;
+        let mut mask = 0u128;
         let mut g: u64 = 0;
         for q in 0..(c.len as usize) {
             let pid = graph.edges[c.edges[q] as usize].pool_id;
@@ -6197,7 +6203,7 @@ fn polish_shared_exact<M: VenueMath, const FINE_EXTRA: bool>(
             }
             let li = local as usize;
             pool_uses[li] = pool_uses[li].saturating_add(1);
-            mask |= 1u64 << li;
+            mask |= 1u128 << li;
             g = g.saturating_add(step_gas(graph.pool(pid).kind) as u64);
         }
         cycle_mask[i] = mask;
@@ -6205,10 +6211,10 @@ fn polish_shared_exact<M: VenueMath, const FINE_EXTRA: bool>(
         cycle_gas[i] = if gc > i128::MAX as u128 { i128::MAX } else { gc as i128 };
     }
 
-    let mut shared_mask = 0u64;
+    let mut shared_mask = 0u128;
     for k in 0..d {
         if pool_uses[k] >= 2 {
-            shared_mask |= 1u64 << k;
+            shared_mask |= 1u128 << k;
         }
     }
     if shared_mask == 0 {
@@ -6217,7 +6223,7 @@ fn polish_shared_exact<M: VenueMath, const FINE_EXTRA: bool>(
         }
         return 0;
     }
-    let mut cl_ticks_mask = 0u64;
+    let mut cl_ticks_mask = 0u128;
     if gas_price > 0 {
         for k in 0..d {
             let has_ticks = match &graph.pool(arena.opt_pids[k]).data {
@@ -6226,7 +6232,7 @@ fn polish_shared_exact<M: VenueMath, const FINE_EXTRA: bool>(
                 _ => false,
             };
             if has_ticks {
-                cl_ticks_mask |= 1u64 << k;
+                cl_ticks_mask |= 1u128 << k;
             }
         }
     }
@@ -6772,16 +6778,17 @@ fn reoptimize_selected<M: VenueMath>(
         return (0, false);
     }
 
-    // Map unique pools touched across selected[0..m] into dense local indices 0..d (d <= MAX_STEPS_PER_TX = 64).
+    assert!(MAX_STEPS_PER_TX <= 128);
+    // Map unique pools touched across selected[0..m] into dense local indices 0..d (d <= MAX_STEPS_PER_TX <= 128).
     let mut d = 0usize;
     let mut pool_uses = [0u8; MAX_STEPS_PER_TX];
-    let mut cycle_mask = [0u64; MAX_CYCLES_PER_PLAN];
+    let mut cycle_mask = [0u128; MAX_CYCLES_PER_PLAN];
     let mut cycle_gas = [0i128; MAX_CYCLES_PER_PLAN];
     let mut old_total_net = 0i128;
     for i in 0..m {
         let c = &arena.selected[i];
         let mut g = 0u32;
-        let mut mask = 0u64;
+        let mut mask = 0u128;
         for q in 0..c.len as usize {
             let pid = graph.edges[c.edges[q] as usize].pool_id;
             let raw = pid.0 as usize;
@@ -6795,7 +6802,7 @@ fn reoptimize_selected<M: VenueMath>(
             }
             let li = local as usize;
             pool_uses[li] = pool_uses[li].saturating_add(1);
-            mask |= 1u64 << li;
+            mask |= 1u128 << li;
             g += step_gas(graph.pool(pid).kind);
         }
         cycle_mask[i] = mask;
@@ -6804,14 +6811,14 @@ fn reoptimize_selected<M: VenueMath>(
         old_total_net = old_total_net.saturating_add(profit_wei_i128(c.amount_in, c.amount_out).saturating_sub(cycle_gas[i]));
     }
 
-    let mut shared_mask = 0u64;
+    let mut shared_mask = 0u128;
     for k in 0..d {
         if pool_uses[k] >= 2 {
-            shared_mask |= 1u64 << k;
+            shared_mask |= 1u128 << k;
         }
     }
     // Restrict re-optimization to shared components touched by cycles added since new_from.
-    let mut active_pools = 0u64;
+    let mut active_pools = 0u128;
     if new_from == 0 {
         active_pools = shared_mask;
     } else {
@@ -6921,7 +6928,7 @@ fn reoptimize_selected<M: VenueMath>(
     }
 
     let mut probes = 0u32;
-    let mut all_changed_pools = 0u64;
+    let mut all_changed_pools = 0u128;
     let mut perm = [0usize; MAX_CYCLES_PER_PLAN];
     for pos in 0..m {
         perm[pos] = pos;
@@ -6938,7 +6945,7 @@ fn reoptimize_selected<M: VenueMath>(
             }
         }
         let mut sweep_changed = false;
-        let mut changed_pools = if sweep == 0 { 0u64 } else { active_pools };
+        let mut changed_pools = if sweep == 0 { 0u128 } else { active_pools };
 
         for pos in 0..m {
             let i = perm[pos];
@@ -7443,7 +7450,7 @@ fn reoptimize_selected<M: VenueMath>(
         let mut new_m = 0usize;
         let mut new_steps = 0usize;
         let mut new_total_net = 0i128;
-        let mut touched_changed = 0u64;
+        let mut touched_changed = 0u128;
 
         for pos in 0..m {
             let i = perm[pos];

@@ -26,7 +26,7 @@ use mevbot::{
     },
     strategy::{self, ParamsReloader, SearchArena, StrategyParams, fast_math::HybridMath},
     types::{PlanContext, PlannedRoute, PoolData},
-    venues::{ExactVenueMath, encode::encode_execute_and_bid},
+    venues::{ExactVenueMath, encode::encode_execute_packed as encode_execute_and_bid},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;

@@ -47,6 +47,9 @@ sol! {
     ) external;
 
     #[derive(Debug, PartialEq, Eq)]
+    function executePacked(bytes packed) external;
+
+    #[derive(Debug, PartialEq, Eq)]
     function rescue(address token, address to, uint256 amount) external;
 
     #[derive(Debug, PartialEq, Eq)]
@@ -190,6 +193,76 @@ pub fn encode_execute_and_bid(route: &PlannedRoute) -> Bytes {
     Bytes::from(call.abi_encode())
 }
 
+/// Encodes compact `executePacked(bytes)` calldata for `FlashArb` V2, saving ~75% calldata gas on
+/// multi-cycle routes. Falls back cleanly to ABI-encoded `executeAndBid` if any amount exceeds
+/// `u128::MAX` or flags exceed 3 bits.
+pub fn encode_execute_packed(route: &PlannedRoute) -> Bytes {
+    use crate::types::VenueKind;
+    assert!(route.step_count > 0 && route.step_count <= MAX_STEPS_PER_TX, "step_count out of range");
+    assert!(route.bid_bps <= MAX_BID_BPS, "bid_bps above 100%");
+    assert!(route.bid_bps == 0 || route.flash_token == addrs::WETH, "a bid needs WETH as the flash token");
+    let Ok(amount_in) = u128::try_from(route.amount_in) else {
+        return encode_execute_and_bid(route);
+    };
+    let Ok(min_profit) = u128::try_from(route.min_profit) else {
+        return encode_execute_and_bid(route);
+    };
+    let n = route.step_count;
+    let mut buf = Vec::with_capacity(57 + n * 80);
+    buf.push(route.flash_source as u8);
+    buf.extend_from_slice(route.flash_token.as_slice());
+    buf.extend_from_slice(&amount_in.to_be_bytes());
+    buf.extend_from_slice(&min_profit.to_be_bytes());
+    buf.extend_from_slice(&route.bid_bps.to_be_bytes());
+    buf.extend_from_slice(&(n as u16).to_be_bytes());
+    for i in 0..n {
+        let s = &route.steps[i];
+        assert!(s.fee < (1 << 24), "fee must fit uint24");
+        assert!((-(1 << 23)..(1 << 23)).contains(&s.tick_spacing), "tick spacing must fit int24");
+        if s.flags > 7 {
+            return encode_execute_and_bid(route);
+        }
+        let has_ovr = !s.amount_override.is_zero();
+        let ovr_u128 = if has_ovr {
+            let Ok(v) = u128::try_from(s.amount_override) else {
+                return encode_execute_and_bid(route);
+            };
+            v
+        } else {
+            0u128
+        };
+        let meta = u8::from(s.zero_for_one) | (u8::from(has_ovr) << 1) | ((s.flags & 7) << 2);
+        buf.push(s.kind as u8);
+        buf.push(meta);
+        buf.extend_from_slice(s.pool.as_slice());
+        buf.extend_from_slice(s.token_in.as_slice());
+        buf.extend_from_slice(s.token_out.as_slice());
+        match s.kind {
+            VenueKind::UniV2 | VenueKind::RingV2 => {
+                buf.extend_from_slice(&s.fee.to_be_bytes()[1..4]);
+            }
+            VenueKind::UniV4 => {
+                buf.extend_from_slice(s.pool_id.as_slice());
+                buf.extend_from_slice(&s.fee.to_be_bytes()[1..4]);
+                buf.extend_from_slice(&s.tick_spacing.to_be_bytes()[1..4]);
+                buf.extend_from_slice(s.hooks.as_slice());
+            }
+            VenueKind::CurveStable | VenueKind::CurveCrypto => {
+                buf.push(s.curve_i);
+                buf.push(s.curve_j);
+            }
+            VenueKind::BalancerV2 => {
+                buf.extend_from_slice(s.pool_id.as_slice());
+            }
+            VenueKind::UniV3 | VenueKind::Erc4626 | VenueKind::LitePsm => {}
+        }
+        if has_ovr {
+            buf.extend_from_slice(&ovr_u128.to_be_bytes());
+        }
+    }
+    Bytes::from(executePackedCall { packed: Bytes::from(buf) }.abi_encode())
+}
+
 /// Decodes calldata produced by [`encode_execute_and_bid`] back into a route (planner fields that are
 /// not part of the calldata keep their defaults).
 pub fn decode_execute_and_bid(data: &[u8]) -> Result<PlannedRoute, alloy_sol_types::Error> {
@@ -307,6 +380,23 @@ mod tests {
             assert_eq!((a.zero_for_one, a.fee, a.tick_spacing, a.hooks), (b.zero_for_one, b.fee, b.tick_spacing, b.hooks));
             assert_eq!((a.curve_i, a.curve_j, a.flags, a.amount_override), (b.curve_i, b.curve_j, b.flags, b.amount_override));
         }
+    }
+
+    #[test]
+    fn packed_calldata_is_compact_and_valid() {
+        let route = sample_route();
+        let abi = encode_execute_and_bid(&route);
+        let packed = encode_execute_packed(&route);
+        assert_eq!(packed[..4], executePackedCall::SELECTOR);
+        assert!(packed.len() < abi.len() / 2, "packed {} vs abi {}", packed.len(), abi.len());
+        let call = executePackedCall::abi_decode(&packed).expect("decodes packed wrapper");
+        let b = call.packed.as_ref();
+        assert_eq!(b[0], FlashSource::BalancerV2 as u8);
+        assert_eq!(&b[1..21], route.flash_token.as_slice());
+        assert_eq!(u128::from_be_bytes(b[21..37].try_into().unwrap()), route.amount_in.to::<u128>());
+        assert_eq!(u128::from_be_bytes(b[37..53].try_into().unwrap()), route.min_profit.to::<u128>());
+        assert_eq!(u16::from_be_bytes(b[53..55].try_into().unwrap()), 8_500);
+        assert_eq!(u16::from_be_bytes(b[55..57].try_into().unwrap()), 3);
     }
 
     #[test]
