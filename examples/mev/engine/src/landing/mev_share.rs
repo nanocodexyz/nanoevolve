@@ -661,13 +661,6 @@ enum MevBodyItem<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct MevRefund {
-    body_idx: u8,
-    percent: u8,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct MevRefundConfig {
     address: String,
     percent: u8,
@@ -676,13 +669,16 @@ struct MevRefundConfig {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MevValidity {
-    refund: [MevRefund; 1],
+    // Flashbots mev-share-node rejects `validity.refund` on unmatched backrun bundles
+    // (bundles whose body references a victim tx hash); user kickback is configured by
+    // the victim's own bundle, while `refundConfig` sets the searcher's refund recipient.
     refund_config: [MevRefundConfig; 1],
 }
 
 #[derive(Serialize)]
 struct MevPrivacy {
-    hints: [&'static str; 1],
+    // Flashbots mev-share-node rejects `privacy.hints` on unmatched backrun bundles;
+    // only `builders` is valid alongside a hash body item.
     builders: &'static [&'static str],
 }
 
@@ -711,13 +707,12 @@ pub fn encode_mev_send_bundle(req: &MevShareBundleRequest) -> Result<Vec<u8>, La
             MevBodyItem::Tx { tx: &req.backrun_raw_hex, can_revert: false },
         ],
         validity: MevValidity {
-            refund: [MevRefund { body_idx: 1, percent: req.refund_percent }],
             refund_config: [MevRefundConfig {
                 address: format!("{:#x}", req.searcher_address),
                 percent: 100,
             }],
         },
-        privacy: MevPrivacy { hints: ["hash"], builders: MEV_SHARE_BUILDERS },
+        privacy: MevPrivacy { builders: MEV_SHARE_BUILDERS },
     };
     serde_json::to_vec(&MevRpcRequest {
         jsonrpc: "2.0",
@@ -942,7 +937,10 @@ mod tests {
         assert_eq!(v["params"][0]["inclusion"]["block"], "0x195cede");
         assert_eq!(v["params"][0]["inclusion"]["maxBlock"], "0x195cee0");
         assert_eq!(v["params"][0]["body"][1]["canRevert"], false);
-        assert_eq!(v["params"][0]["validity"]["refund"][0]["percent"], 90);
+        assert!(v["params"][0]["validity"].get("refund").is_none());
+        assert_eq!(v["params"][0]["validity"]["refundConfig"][0]["percent"], 100);
+        assert!(v["params"][0]["privacy"].get("hints").is_none());
+        assert!(v["params"][0]["privacy"]["builders"].as_array().is_some_and(|a| !a.is_empty()));
 
         // Local mock relay verifies X-Flashbots-Signature and returns bundleHash.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
