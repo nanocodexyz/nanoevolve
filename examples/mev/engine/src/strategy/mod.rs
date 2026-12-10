@@ -481,6 +481,10 @@ pub struct SearchArena {
     pub touched_mark: [bool; MAX_POOLS],
     /// Effective per-edge cost for the current search pass (spot rates, re-priced on the overlay).
     pub eff: [f64; MAX_EDGES],
+    /// Per-plan() base-graph scale cache: avoids recomputing untouched pools across alt orderings & LNS moves.
+    pub scale_cache_key: [(u128, u128); 8],
+    pub scale_cache_len: usize,
+    pub scale_cache_eff: Box<[[f64; MAX_EDGES]; 8]>,
     // --- stacking output ---
     pub selected: [SelectedCycle; MAX_CYCLES_PER_PLAN],
     pub selected_count: usize,
@@ -510,6 +514,10 @@ impl SearchArena {
         };
         let opt_prefix = alloc_opt_buf();
         let opt_work = alloc_opt_buf();
+        let scale_cache_eff: Box<[[f64; MAX_EDGES]; 8]> = vec![[f64::INFINITY; MAX_EDGES]; 8]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| panic!("scale_cache_eff length"));
         Box::new(Self {
             dist: [0.0; MAX_TOKENS],
             parent_edge: [NO_EDGE; MAX_TOKENS],
@@ -542,6 +550,9 @@ impl SearchArena {
             pool_epoch: [0; MAX_POOLS],
             touched_mark: [false; MAX_POOLS],
             eff: [f64::INFINITY; MAX_EDGES],
+            scale_cache_key: [(0, 0); 8],
+            scale_cache_len: 0,
+            scale_cache_eff,
             selected: [SelectedCycle::EMPTY; MAX_CYCLES_PER_PLAN],
             selected_count: 0,
             opt_pool_idx: [u8::MAX; MAX_POOLS],
