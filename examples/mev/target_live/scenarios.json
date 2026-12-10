@@ -1,0 +1,403 @@
+{
+  "description": "Real mainnet live-backrun replay benchmark: 12 verified on-chain DEX backruns + 3 zero-arb control swaps captured from blocks 26595000..26595780",
+  "captured_at_utc": "2026-12-09T23:24:51Z",
+  "scan_range": {
+    "start_block": 26595000,
+    "end_block": 26595780,
+    "blocks_scanned": 262,
+    "stride": 3,
+    "total_backrun_candidates": 343,
+    "total_control_candidates": 251
+  },
+  "scenarios": [
+    {
+      "id": "live-b26595024-tx405-f1f2",
+      "name": "live-b26595024-tx405-f1f2",
+      "block": 26595024,
+      "parent_block": 26595023,
+      "victim_tx_index": 405,
+      "victim_tx_hash": "0xf1f2cbfc387990c1afc46873804b0fa867095fedb9ee6dfc84cd960bab0055b8",
+      "victim": {
+        "hash": "0xf1f2cbfc387990c1afc46873804b0fa867095fedb9ee6dfc84cd960bab0055b8"
+      },
+      "rival_tx_index": 406,
+      "rival_tx_hash": "0xbfc6edc314a287b388af53d916e807c9f1e2269f95803e161531af2c40863a38",
+      "rival_builder_pay_wei": 179524797525271,
+      "rival_coinbase_wei": 179524797525271,
+      "rival_priority_fee_wei": 0,
+      "rival_gas_used": 2054911,
+      "base_fee_wei": 287338767,
+      "builder_extra_data": "Titan (titanbuilder.xyz)",
+      "swap_venues": [
+        "curve_stable",
+        "univ2",
+        "univ3",
+        "univ4"
+      ],
+      "shared_pools": 1,
+      "is_control": false
+    },
+    {
+      "id": "live-b26595037-tx7-7d78",
+      "name": "live-b26595037-tx7-7d78",
+      "block": 26595037,
+      "parent_block": 26595036,
+      "victim_tx_index": 7,
+      "victim_tx_hash": "0x7d785093f7ccfb83b38462189a28ca770ae3c70eba1c65693361131ee5d0c06c",
+      "victim": {
+        "hash": "0x7d785093f7ccfb83b38462189a28ca770ae3c70eba1c65693361131ee5d0c06c"
+      },
+      "rival_tx_index": 8,
+      "rival_tx_hash": "0x71b5c0b23176eb5dfd86d430a8558bae761570ee35a7a4a76cf7ac7561d581a7",
+      "rival_builder_pay_wei": 3621664282523877,
+      "rival_coinbase_wei": 3621664282523877,
+      "rival_priority_fee_wei": 0,
+      "rival_gas_used": 739436,
+      "base_fee_wei": 392045604,
+      "builder_extra_data": "BuilderNet",
+      "swap_venues": [
+        "univ3",
+        "univ4"
+      ],
+      "shared_pools": 1,
+      "is_control": false
+    },
+    {
+      "id": "live-b26595072-tx7-1620",
+      "name": "live-b26595072-tx7-1620",
+      "block": 26595072,
+      "parent_block": 26595071,
+      "victim_tx_index": 7,
+      "victim_tx_hash": "0x1620a292c1465a03a0c2d094608188d45112adcab9c2121b11d385732c20ca60",
+      "victim": {
+        "hash": "0x1620a292c1465a03a0c2d094608188d45112adcab9c2121b11d385732c20ca60"
+      },
+      "rival_tx_index": 8,
+      "rival_tx_hash": "0x82a6a3bfd8917f5709062e4284e5c4ddf9b135a9c9e709e8ed547b04d9d0e260",
+      "rival_builder_pay_wei": 498704526166638,
+      "rival_coinbase_wei": 498704526166638,
+      "rival_priority_fee_wei": 0,
+      "rival_gas_used": 197234,
+      "base_fee_wei": 321972628,
+      "builder_extra_data": "bombora.build",
+      "swap_venues": [
+        "curve_tricrypto",
+        "univ2",
+        "univ4"
+      ],
+      "shared_pools": 1,
+      "is_control": false
+    },
+    {
+      "id": "live-b26595228-tx125-42ac",
+      "name": "live-b26595228-tx125-42ac",
+      "block": 26595228,
+      "parent_block": 26595227,
+      "victim_tx_index": 125,
+      "victim_tx_hash": "0x42ac9492dcadaa589dd77459ed4ad4cb9d08a9d1c13fac866a319591622f381f",
+      "victim": {
+        "hash": "0x42ac9492dcadaa589dd77459ed4ad4cb9d08a9d1c13fac866a319591622f381f"
+      },
+      "rival_tx_index": 126,
+      "rival_tx_hash": "0xf1a7098fe004a8ff1a6ab1f282ae025c4a70c091fe50e5d12b0b951037e1a6a3",
+      "rival_builder_pay_wei": 13161629001328174,
+      "rival_coinbase_wei": 13161629001328174,
+      "rival_priority_fee_wei": 0,
+      "rival_gas_used": 351020,
+      "base_fee_wei": 348745486,
+      "builder_extra_data": "BuilderNet",
+      "swap_venues": [
+        "univ2",
+        "univ3",
+        "univ4"
+      ],
+      "shared_pools": 2,
+      "is_control": false
+    },
+    {
+      "id": "live-b26595288-tx38-c252",
+      "name": "live-b26595288-tx38-c252",
+      "block": 26595288,
+      "parent_block": 26595287,
+      "victim_tx_index": 38,
+      "victim_tx_hash": "0xc2522170fc830de43e492e691de96fb137e1d9918331620b39e9299d6243d0ad",
+      "victim": {
+        "hash": "0xc2522170fc830de43e492e691de96fb137e1d9918331620b39e9299d6243d0ad"
+      },
+      "rival_tx_index": 39,
+      "rival_tx_hash": "0x4415a5e2f1ac96b05df9354ba4a7005122c77166befe605e148f588348f20a15",
+      "rival_builder_pay_wei": 239835484133296,
+      "rival_coinbase_wei": 237843764133296,
+      "rival_priority_fee_wei": 1991720000000,
+      "rival_gas_used": 199172,
+      "base_fee_wei": 236052810,
+      "builder_extra_data": "Builder+ www.btcs.com/builder",
+      "swap_venues": [
+        "univ2",
+        "univ3",
+        "univ4"
+      ],
+      "shared_pools": 1,
+      "is_control": false
+    },
+    {
+      "id": "live-b26595381-tx229-33fe",
+      "name": "live-b26595381-tx229-33fe",
+      "block": 26595381,
+      "parent_block": 26595380,
+      "victim_tx_index": 229,
+      "victim_tx_hash": "0x33fe00cb4c531927e2ea1388f07b582dbe56e6509b7feeb20acb8521ea4c82f0",
+      "victim": {
+        "hash": "0x33fe00cb4c531927e2ea1388f07b582dbe56e6509b7feeb20acb8521ea4c82f0"
+      },
+      "rival_tx_index": 230,
+      "rival_tx_hash": "0xf7200220083d5949b854feff314c26c169594886bf618214f5570bed8a1aa3c3",
+      "rival_builder_pay_wei": 865494743974056,
+      "rival_coinbase_wei": 865494743974056,
+      "rival_priority_fee_wei": 0,
+      "rival_gas_used": 2359740,
+      "base_fee_wei": 214788206,
+      "builder_extra_data": "Titan (titanbuilder.xyz)",
+      "swap_venues": [
+        "balancer_v2",
+        "curve_stable",
+        "curve_tricrypto",
+        "univ2",
+        "univ3",
+        "univ4"
+      ],
+      "shared_pools": 1,
+      "is_control": false
+    },
+    {
+      "id": "live-b26595387-tx226-17cd",
+      "name": "live-b26595387-tx226-17cd",
+      "block": 26595387,
+      "parent_block": 26595386,
+      "victim_tx_index": 226,
+      "victim_tx_hash": "0x17cd19402c80152180913f4ace898d7be87b216124f4abf0db95203bf6ef90c7",
+      "victim": {
+        "hash": "0x17cd19402c80152180913f4ace898d7be87b216124f4abf0db95203bf6ef90c7"
+      },
+      "rival_tx_index": 227,
+      "rival_tx_hash": "0xff56106bc3f964f552ba97492b4ca144712a581da3bcdf5d002e0bbb22873d23",
+      "rival_builder_pay_wei": 288065568728775,
+      "rival_coinbase_wei": 288065568728775,
+      "rival_priority_fee_wei": 0,
+      "rival_gas_used": 1315212,
+      "base_fee_wei": 253038605,
+      "builder_extra_data": "Titan (titanbuilder.xyz)",
+      "swap_venues": [
+        "balancer_v2",
+        "univ2",
+        "univ3",
+        "univ4"
+      ],
+      "shared_pools": 1,
+      "is_control": false
+    },
+    {
+      "id": "live-b26595426-tx1-a0d1",
+      "name": "live-b26595426-tx1-a0d1",
+      "block": 26595426,
+      "parent_block": 26595425,
+      "victim_tx_index": 1,
+      "victim_tx_hash": "0xa0d1f8a471b499aedc1e4b2926eb191a86165c81df7f82ae7646a87549cbefa2",
+      "victim": {
+        "hash": "0xa0d1f8a471b499aedc1e4b2926eb191a86165c81df7f82ae7646a87549cbefa2"
+      },
+      "rival_tx_index": 2,
+      "rival_tx_hash": "0x745f2e60680d8485b2e005a9f4c1c85cad35d09e97a07150d3db632927fc529f",
+      "rival_builder_pay_wei": 2067479287855550,
+      "rival_coinbase_wei": 2067479287855550,
+      "rival_priority_fee_wei": 0,
+      "rival_gas_used": 608910,
+      "base_fee_wei": 217723713,
+      "builder_extra_data": "BuilderNet",
+      "swap_venues": [
+        "curve_tricrypto",
+        "univ3",
+        "univ4"
+      ],
+      "shared_pools": 1,
+      "is_control": false
+    },
+    {
+      "id": "live-b26595465-tx8-f409",
+      "name": "live-b26595465-tx8-f409",
+      "block": 26595465,
+      "parent_block": 26595464,
+      "victim_tx_index": 8,
+      "victim_tx_hash": "0xf409921bfd5ff11fb881465eddf00f6e4081396ab548c7d7010ab3c35b6dd7d9",
+      "victim": {
+        "hash": "0xf409921bfd5ff11fb881465eddf00f6e4081396ab548c7d7010ab3c35b6dd7d9"
+      },
+      "rival_tx_index": 9,
+      "rival_tx_hash": "0xcea899440faf564bd799c17c58d9519e1db76224d8d964b7a21b134ee4c8ff56",
+      "rival_builder_pay_wei": 1439700333977699,
+      "rival_coinbase_wei": 1439700333977699,
+      "rival_priority_fee_wei": 0,
+      "rival_gas_used": 379356,
+      "base_fee_wei": 148184899,
+      "builder_extra_data": "bombora.build",
+      "swap_venues": [
+        "univ2",
+        "univ3",
+        "univ4"
+      ],
+      "shared_pools": 1,
+      "is_control": false
+    },
+    {
+      "id": "live-b26595651-tx53-514f",
+      "name": "live-b26595651-tx53-514f",
+      "block": 26595651,
+      "parent_block": 26595650,
+      "victim_tx_index": 53,
+      "victim_tx_hash": "0x514f7efa67dd04cff5e88d0c7681d42781b09bbcb7b84429df7502d15ea1e668",
+      "victim": {
+        "hash": "0x514f7efa67dd04cff5e88d0c7681d42781b09bbcb7b84429df7502d15ea1e668"
+      },
+      "rival_tx_index": 54,
+      "rival_tx_hash": "0xfde73391a435e5d48f37e0fc3bf360e268a986c36e421afbfcebffc14df15d5b",
+      "rival_builder_pay_wei": 2366426576877022,
+      "rival_coinbase_wei": 2366426576877022,
+      "rival_priority_fee_wei": 0,
+      "rival_gas_used": 1427658,
+      "base_fee_wei": 170596688,
+      "builder_extra_data": "Quasar (quasar.win)",
+      "swap_venues": [
+        "curve_stable",
+        "univ2",
+        "univ3",
+        "univ4"
+      ],
+      "shared_pools": 5,
+      "is_control": false
+    },
+    {
+      "id": "live-b26595681-tx1-b0ce",
+      "name": "live-b26595681-tx1-b0ce",
+      "block": 26595681,
+      "parent_block": 26595680,
+      "victim_tx_index": 1,
+      "victim_tx_hash": "0xb0cee018025d7996927d68c9f8c057830ffd170d23a588af939308ffe694aeb7",
+      "victim": {
+        "hash": "0xb0cee018025d7996927d68c9f8c057830ffd170d23a588af939308ffe694aeb7"
+      },
+      "rival_tx_index": 2,
+      "rival_tx_hash": "0xe04c5e5dcc310568459afe9efc7ce23b669df8077711b921c12504615a62fc2d",
+      "rival_builder_pay_wei": 82498836931552333,
+      "rival_coinbase_wei": 82498836931552333,
+      "rival_priority_fee_wei": 0,
+      "rival_gas_used": 418474,
+      "base_fee_wei": 136945242,
+      "builder_extra_data": "Eureka (eurekabuilder.xyz)",
+      "swap_venues": [
+        "univ3",
+        "univ4"
+      ],
+      "shared_pools": 1,
+      "is_control": false
+    },
+    {
+      "id": "live-b26595729-tx1-d3ac",
+      "name": "live-b26595729-tx1-d3ac",
+      "block": 26595729,
+      "parent_block": 26595728,
+      "victim_tx_index": 1,
+      "victim_tx_hash": "0xd3ac37804ac5e102933fec2782325df3f75b85ce37afa0ec2ad20b2325dbf7d1",
+      "victim": {
+        "hash": "0xd3ac37804ac5e102933fec2782325df3f75b85ce37afa0ec2ad20b2325dbf7d1"
+      },
+      "rival_tx_index": 2,
+      "rival_tx_hash": "0xfe6f54953a9092351ed535f378a577d22bab1c735290e6898a273cb0e531a81b",
+      "rival_builder_pay_wei": 124418700691235,
+      "rival_coinbase_wei": 124418700691235,
+      "rival_priority_fee_wei": 0,
+      "rival_gas_used": 331610,
+      "base_fee_wei": 132256130,
+      "builder_extra_data": "Eureka (eurekabuilder.xyz)",
+      "swap_venues": [
+        "curve_stable",
+        "univ3",
+        "univ4"
+      ],
+      "shared_pools": 1,
+      "is_control": false
+    },
+    {
+      "id": "ctrl-b26595000-tx9-215a",
+      "name": "ctrl-b26595000-tx9-215a",
+      "block": 26595000,
+      "parent_block": 26594999,
+      "victim_tx_index": 9,
+      "victim_tx_hash": "0x215a29e286e9463113122a1d2aabea2774ab72da76bea7f28049fe9c8c3ffd32",
+      "victim": {
+        "hash": "0x215a29e286e9463113122a1d2aabea2774ab72da76bea7f28049fe9c8c3ffd32"
+      },
+      "rival_tx_index": null,
+      "rival_tx_hash": null,
+      "rival_builder_pay_wei": 0,
+      "rival_coinbase_wei": 0,
+      "rival_priority_fee_wei": 0,
+      "rival_gas_used": 0,
+      "base_fee_wei": 379391879,
+      "builder_extra_data": "Titan (titanbuilder.xyz)",
+      "swap_venues": [
+        "univ3"
+      ],
+      "shared_pools": 0,
+      "is_control": true
+    },
+    {
+      "id": "ctrl-b26595255-tx9-50d0",
+      "name": "ctrl-b26595255-tx9-50d0",
+      "block": 26595255,
+      "parent_block": 26595254,
+      "victim_tx_index": 9,
+      "victim_tx_hash": "0x50d0ff3d9fb043217f650be39d3e3f1f24f16281bade610f80f0715f184f095f",
+      "victim": {
+        "hash": "0x50d0ff3d9fb043217f650be39d3e3f1f24f16281bade610f80f0715f184f095f"
+      },
+      "rival_tx_index": null,
+      "rival_tx_hash": null,
+      "rival_builder_pay_wei": 0,
+      "rival_coinbase_wei": 0,
+      "rival_priority_fee_wei": 0,
+      "rival_gas_used": 0,
+      "base_fee_wei": 238126661,
+      "builder_extra_data": "bombora.build",
+      "swap_venues": [
+        "univ4"
+      ],
+      "shared_pools": 0,
+      "is_control": true
+    },
+    {
+      "id": "ctrl-b26595528-tx12-ec9f",
+      "name": "ctrl-b26595528-tx12-ec9f",
+      "block": 26595528,
+      "parent_block": 26595527,
+      "victim_tx_index": 12,
+      "victim_tx_hash": "0xec9f335296ea5d57e0f6640ed02497ef46b0fffe30bcc895add2a32f5f1a3176",
+      "victim": {
+        "hash": "0xec9f335296ea5d57e0f6640ed02497ef46b0fffe30bcc895add2a32f5f1a3176"
+      },
+      "rival_tx_index": null,
+      "rival_tx_hash": null,
+      "rival_builder_pay_wei": 0,
+      "rival_coinbase_wei": 0,
+      "rival_priority_fee_wei": 0,
+      "rival_gas_used": 0,
+      "base_fee_wei": 173174250,
+      "builder_extra_data": "Quasar (quasar.win)",
+      "swap_venues": [
+        "univ2",
+        "univ3"
+      ],
+      "shared_pools": 0,
+      "is_control": true
+    }
+  ]
+}

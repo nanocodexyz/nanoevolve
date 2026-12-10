@@ -329,6 +329,85 @@ impl AuctionModel {
         best_bps
     }
 
+    /// Optimal backrun bid in basis points of gross profit for low-to-high basefee blocks.
+    ///
+    /// Unlike top-of-block slots (whose inclusion floor is calibrated to `floor_ref_wei = 0.000272 ETH`),
+    /// a backrun rides behind an already-included victim tx so its marginal builder inclusion floor scales
+    /// with the block's actual gas cost (`0.5 * gas_cost_wei`, clamped to `[1e12 wei, floor_ref_wei]`).
+    /// This prevents low-basefee small-surplus backruns (0.00005-0.001 ETH at 0.1-0.4 gwei) from collapsing
+    /// to minimum bids while keeping `optimal_bid_bps` untouched for existing calibration & benchmarks.
+    pub fn optimal_backrun_bid_bps(
+        &self,
+        gross_profit_wei: u128,
+        gas_cost_wei: u128,
+        observed_rival_wei: u128,
+        min_bps: u16,
+        max_bps: u16,
+    ) -> u16 {
+        let lo = min_bps.clamp(1, 9_999);
+        let hi = max_bps.clamp(lo, 9_999);
+        if gross_profit_wei <= gas_cost_wei {
+            return NO_PROFITABLE_BID_BPS;
+        }
+        let surplus = gross_profit_wei - gas_cost_wei;
+        let rival = if observed_rival_wei > 0 {
+            observed_rival_wei as f64
+        } else {
+            (self.rival_frac * surplus as f64).max(1.0)
+        };
+        let dynamic_floor = (gas_cost_wei as f64 * 0.5).clamp(1_000_000_000_000.0, self.floor_ref_wei);
+        let share = self.market_share();
+        let max_feasible_bps = surplus
+            .saturating_mul(10_000)
+            .checked_div(gross_profit_wei)
+            .unwrap_or(0)
+            .min(hi as u128) as u16;
+        if max_feasible_bps < lo {
+            return NO_PROFITABLE_BID_BPS;
+        }
+        let mut best_bps = NO_PROFITABLE_BID_BPS;
+        let mut best_e = f64::NEG_INFINITY;
+        let mut eval_bps = |bps: u16| {
+            let bid = Self::bid_wei_for_bps(gross_profit_wei, bps);
+            if bid == 0 {
+                return;
+            }
+            let spent = bid.saturating_add(gas_cost_wei);
+            if spent < gross_profit_wei {
+                let net = (gross_profit_wei - spent) as f64;
+                let p_floor = sigmoid(self.floor_steepness * (bid as f64 / dynamic_floor).ln());
+                let p = share * self.p_beat(bid, rival) * p_floor;
+                let e = p * net;
+                if e > best_e {
+                    best_e = e;
+                    best_bps = bps;
+                }
+            }
+        };
+        let mut bps = lo;
+        let mut iters = 0usize;
+        const MAX_RANGE_ITERS: usize = (10_000 / BID_BPS_STEP as usize) + 2;
+        while bps <= max_feasible_bps {
+            iters += 1;
+            assert!(iters <= MAX_RANGE_ITERS, "backrun bid grid bound");
+            eval_bps(bps);
+            match bps.checked_add(BID_BPS_STEP) {
+                Some(next) => bps = next,
+                None => break,
+            }
+        }
+        eval_bps(max_feasible_bps);
+        if max_feasible_bps > lo {
+            eval_bps(max_feasible_bps - 1);
+        }
+        if best_bps != NO_PROFITABLE_BID_BPS {
+            let bid = Self::bid_wei_for_bps(gross_profit_wei, best_bps);
+            assert!(bid.saturating_add(gas_cost_wei) < gross_profit_wei, "backrun optimum must keep net profit > 0");
+            assert!((lo..=hi).contains(&best_bps), "backrun optimum inside requested range");
+        }
+        best_bps
+    }
+
     /// Online update from one bundle outcome: `market_share` from every outcome, `rival_frac` only
     /// from contested outcomes (our builder built the block, no rival bid observed).
     pub fn observe(&mut self, o: &BidOutcome) {
@@ -351,5 +430,47 @@ impl AuctionModel {
         }
         self.observations += 1;
         assert!(self.rival_frac.is_finite() && self.market_share().is_finite(), "model stays finite");
+    }
+}
+
+#[cfg(test)]
+mod backrun_bid_tests {
+    use super::*;
+
+    #[test]
+    fn small_surplus_low_basefee_backrun_does_not_collapse_to_min_bid() {
+        let model = AuctionModel::default();
+        // Low-basefee mainnet regime (0.1-0.4 gwei): 250k gas costs ~0.000025-0.0001 ETH.
+        // Gross profits in 0.00005-0.001 ETH must bid competitively, never collapsing to 100 bps.
+        let cases: &[(u128, u128)] = &[
+            (50_000_000_000_000, 20_000_000_000_000),    // 0.00005 ETH gross, 0.00002 ETH gas
+            (100_000_000_000_000, 30_000_000_000_000),   // 0.00010 ETH gross, 0.00003 ETH gas
+            (300_000_000_000_000, 35_000_000_000_000),   // 0.00030 ETH gross, 0.000035 ETH gas
+            (1_000_000_000_000_000, 40_000_000_000_000), // 0.00100 ETH gross, 0.00004 ETH gas
+        ];
+        for &(gross, gas) in cases {
+            let bps = model.optimal_backrun_bid_bps(gross, gas, 0, 100, 9_500);
+            assert!(bps > 1_000, "gross={gross} gas={gas} collapsed to low bid {bps} bps");
+            let bid = AuctionModel::bid_wei_for_bps(gross, bps);
+            assert!(bid + gas < gross, "must keep positive net profit");
+        }
+    }
+
+    #[test]
+    fn backrun_bid_respects_range_and_observes_online() {
+        let mut model = AuctionModel::default();
+        let bps = model.optimal_backrun_bid_bps(200_000_000_000_000, 30_000_000_000_000, 0, 100, 5_000);
+        assert!((100..=5_000).contains(&bps));
+
+        let rf_before = model.rival_frac();
+        model.observe(&BidOutcome {
+            bid_wei: 100_000_000_000_000,
+            gross_profit_wei: 200_000_000_000_000,
+            observed_rival_wei: 0,
+            built_by_our_builders: true,
+            landed: false,
+        });
+        assert!(model.rival_frac() > rf_before, "miss on our builder should raise rival_frac");
+        assert_eq!(model.observations(), 1);
     }
 }

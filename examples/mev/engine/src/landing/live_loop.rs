@@ -78,7 +78,25 @@ impl PendingBundleTracker {
         ts_secs: u64,
         guard: &mut SafetyGuard,
         ledger: &mut Ledger,
+        check_receipt: F,
+    ) -> (usize, usize)
+    where
+        F: FnMut(&B256) -> Option<ReceiptInfo>,
+    {
+        let mut unused = Vec::new();
+        self.reconcile_with_outcomes(head_block, ts_secs, guard, ledger, check_receipt, &mut unused)
+    }
+
+    /// Reconciles pending bundles and appends each resolved bundle's outcome into `outcomes_out`
+    /// so the caller can feed canonical block headers into [AuctionModel::observe].
+    pub fn reconcile_with_outcomes<F>(
+        &mut self,
+        head_block: u64,
+        ts_secs: u64,
+        guard: &mut SafetyGuard,
+        ledger: &mut Ledger,
         mut check_receipt: F,
+        outcomes_out: &mut Vec<ReconciledBundle>,
     ) -> (usize, usize)
     where
         F: FnMut(&B256) -> Option<ReceiptInfo>,
@@ -95,8 +113,15 @@ impl PendingBundleTracker {
                 continue;
             }
 
+            let entry_bundle_id = entry.bundle_id;
+            let entry_target_block = entry.target_block;
+            let entry_bid_wei = entry.bid_wei;
+            let entry_gross_est = (entry.expected_net_profit_wei.max(0) as u128).saturating_add(entry.bid_wei);
+
             let mut found = false;
             let mut confirmed_hash = B256::ZERO;
+            let mut confirmed_block = entry_target_block;
+            let mut observed_bid_wei = entry_bid_wei;
             // Reconcile strictly on our own searcher tx (the final tx in a 1-tx TOB or 2-tx [victim, arb] bundle)
             // so a victim landing without our arb never records a false receipt_confirmed.
             if entry.tx_count > 0 {
@@ -128,6 +153,10 @@ impl PendingBundleTracker {
                     confirmed += 1;
                     found = true;
                     confirmed_hash = our_hash;
+                    confirmed_block = info.block_number;
+                    if info.coinbase_bid_wei > 0 {
+                        observed_bid_wei = info.coinbase_bid_wei;
+                    }
                 }
             }
 
@@ -143,6 +172,14 @@ impl PendingBundleTracker {
                 let _ = ledger.append(&rec);
                 missed += 1;
             }
+
+            outcomes_out.push(ReconciledBundle {
+                bundle_id: entry_bundle_id,
+                target_block: if found { confirmed_block } else { entry_target_block },
+                bid_wei: observed_bid_wei,
+                gross_profit_wei: entry_gross_est,
+                landed: found,
+            });
 
             // Release the permit
             if let Some(permit) = self.permits[i].take() {
@@ -231,6 +268,91 @@ pub struct ReceiptInfo {
     pub coinbase_bid_wei: u128,
     pub post_eth_wei: u128,
     pub post_weth_wei: u128,
+}
+
+/// Resolved bundle outcome produced by [PendingBundleTracker::reconcile_with_outcomes] for online
+/// [AuctionModel::observe] updates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReconciledBundle {
+    pub bundle_id: u64,
+    pub target_block: u64,
+    pub bid_wei: u128,
+    pub gross_profit_wei: u128,
+    pub landed: bool,
+}
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Identifies whether a canonical Ethereum block header (`miner` fee recipient + `extra_data`)
+/// was built by one of our configured [BuilderKind] endpoints.
+pub fn is_our_builder_block(
+    miner: alloy_primitives::Address,
+    extra_data: &[u8],
+    builder_kinds: &[super::titan::BuilderKind],
+) -> bool {
+    use super::titan::BuilderKind;
+    use alloy_primitives::address;
+
+    const TITAN_MINER: alloy_primitives::Address = address!("4838B106FCe9647Bdf1E7877BF73cE8B0BAD5f97");
+    const QUASAR_MINER: alloy_primitives::Address = address!("396343362be2A4dA1cE0C1C210945346fb82Aa49");
+    const BEAVER_MINER: alloy_primitives::Address = address!("95222290DD7278Aa3Ddd389Cc1E1d165CC4BAfe5");
+    const RSYNC_MINER: alloy_primitives::Address = address!("1f9090aaE28b8a3dCeaDf281B0F12828e676c326");
+    const FLASHBOTS_MINER: alloy_primitives::Address = address!("4675C7e5BaAFBFFbca748158bEcBA61ef3b0a263");
+    const BTCS_MINER: alloy_primitives::Address = address!("7122182f93C5a15f8a578874fc326ffaf26a7dde");
+
+    for &kind in builder_kinds {
+        let matched = match kind {
+            BuilderKind::Titan => {
+                miner == TITAN_MINER || contains_ascii_case_insensitive(extra_data, b"titan")
+            }
+            BuilderKind::Quasar => {
+                miner == QUASAR_MINER || contains_ascii_case_insensitive(extra_data, b"quasar")
+            }
+            BuilderKind::BuilderNet => {
+                miner == FLASHBOTS_MINER
+                    || miner == BEAVER_MINER
+                    || miner == RSYNC_MINER
+                    || contains_ascii_case_insensitive(extra_data, b"buildernet")
+                    || contains_ascii_case_insensitive(extra_data, b"flashbots")
+                    || contains_ascii_case_insensitive(extra_data, b"illuminate")
+                    || contains_ascii_case_insensitive(extra_data, b"beaverbuild")
+                    || contains_ascii_case_insensitive(extra_data, b"rsync")
+            }
+            BuilderKind::Beaverbuild => {
+                miner == BEAVER_MINER || contains_ascii_case_insensitive(extra_data, b"beaver")
+            }
+            BuilderKind::Flashbots => {
+                miner == FLASHBOTS_MINER
+                    || contains_ascii_case_insensitive(extra_data, b"flashbots")
+                    || contains_ascii_case_insensitive(extra_data, b"illuminate")
+                    || contains_ascii_case_insensitive(extra_data, b"buildernet")
+            }
+            BuilderKind::Eureka => contains_ascii_case_insensitive(extra_data, b"eureka"),
+            BuilderKind::Btcs => {
+                miner == BTCS_MINER
+                    || contains_ascii_case_insensitive(extra_data, b"btcs")
+                    || contains_ascii_case_insensitive(extra_data, b"builder+")
+            }
+            BuilderKind::Bombora => contains_ascii_case_insensitive(extra_data, b"bombora"),
+            BuilderKind::BobTheBuilder => {
+                contains_ascii_case_insensitive(extra_data, b"bobthebuilder")
+                    || contains_ascii_case_insensitive(extra_data, b"bob the builder")
+            }
+            BuilderKind::BobaBuilder => contains_ascii_case_insensitive(extra_data, b"boba"),
+            BuilderKind::Custom => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -918,5 +1040,63 @@ mod tests {
         assert_eq!(tracker.count(), 0);
         assert_eq!(guard.pending(), 0);
         assert_eq!(ledger.daily_realized_pnl_wei(T0 + 12), 1_000);
+    }
+
+    #[test]
+    fn builder_block_identification_matches_miner_and_extra_data() {
+        use super::super::titan::BuilderKind;
+        use alloy_primitives::address;
+
+        let titan_miner = address!("4838B106FCe9647Bdf1E7877BF73cE8B0BAD5f97");
+        let unknown_miner = address!("0000000000000000000000000000000000001234");
+        let kinds = [BuilderKind::Titan, BuilderKind::Quasar, BuilderKind::BuilderNet, BuilderKind::Btcs];
+
+        assert!(is_our_builder_block(titan_miner, b"", &kinds));
+        assert!(is_our_builder_block(unknown_miner, b"Titan (titanbuilder.xyz)", &kinds));
+        assert!(is_our_builder_block(unknown_miner, b"Quasar (quasar.win)", &kinds));
+        assert!(is_our_builder_block(unknown_miner, b"Builder+ www.btcs.com/builder", &kinds));
+        assert!(is_our_builder_block(unknown_miner, b"Illuminate Dmocratize Dstribute", &[BuilderKind::Flashbots]));
+        assert!(is_our_builder_block(unknown_miner, b"flashbots.net", &[BuilderKind::Flashbots]));
+        assert!(!is_our_builder_block(unknown_miner, b"vanilla-geth", &kinds));
+        assert!(!is_our_builder_block(titan_miner, b"Titan", &[BuilderKind::Quasar]));
+    }
+
+    #[test]
+    fn reconcile_with_outcomes_emits_landed_and_missed() {
+        let dir = TempDir::new("rec_outcomes");
+        let mut guard = make_guard(&dir);
+        let mut ledger = Ledger::open(dir.path()).unwrap();
+        let mut tracker = PendingBundleTracker::new();
+
+        let p1 = guard.authorize_send(T0, &make_intent(100), &make_sim(101)).unwrap();
+        let b1 = make_pending(1, 101);
+        let h1 = b1.tx_hashes[0];
+        tracker.track(p1, b1);
+
+        let p2 = guard.authorize_send(T0, &make_intent(100), &make_sim(101)).unwrap();
+        let mut b2 = make_pending(2, 101);
+        b2.tx_hashes[0] = B256::repeat_byte(0x99);
+        tracker.track(p2, b2);
+
+        let mut outcomes = Vec::new();
+        let (c, m) = tracker.reconcile_with_outcomes(101, T0 + 12, &mut guard, &mut ledger, |h| {
+            if *h == h1 {
+                Some(ReceiptInfo {
+                    block_number: 101,
+                    tx_success: true,
+                    gas_used: 200_000,
+                    effective_gas_price_wei: 1_000_000_000,
+                    coinbase_bid_wei: 500,
+                    post_eth_wei: ETH + 1_000,
+                    post_weth_wei: ETH,
+                })
+            } else {
+                None
+            }
+        }, &mut outcomes);
+        assert_eq!((c, m), (1, 1));
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.iter().any(|o| o.bundle_id == 1 && o.landed && o.target_block == 101));
+        assert!(outcomes.iter().any(|o| o.bundle_id == 2 && !o.landed && o.target_block == 101));
     }
 }

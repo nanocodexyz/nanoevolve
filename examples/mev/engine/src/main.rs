@@ -135,25 +135,16 @@ fn default_discovery_cfg(lookback: u64) -> DiscoveryConfig {
     }
 }
 
-/// Live-only discovery: wider than the backtest config so the daemon covers more pools.
+/// Live-only discovery: expanded coverage over V2/V3/V4/Curve/Balancer/Vault/Ring pools.
 /// Kept separate from `default_discovery_cfg` so `cmd_backtest` benchmarks stay comparable.
-/// Totals stay far under `MAX_POOLS` (2048).
+/// Totals stay strictly under `MAX_POOLS` (2048).
 fn live_discovery_cfg(lookback: u64) -> DiscoveryConfig {
-    DiscoveryConfig {
-        lookback_blocks: lookback,
-        cap_v2: 350,
-        cap_v3: 350,
-        cap_v4: 180,
-        cap_curve: 80,
-        cap_balancer: 40,
-        cap_vault: 40,
-        cap_ring: 60,
-        tick_words: 4,
-        ..DiscoveryConfig::default()
-    }
+    let mut cfg = DiscoveryConfig::live_expanded();
+    cfg.lookback_blocks = lookback;
+    cfg
 }
 
-const LIVE_DISCOVERY_LOOKBACK: u64 = 128;
+const LIVE_DISCOVERY_LOOKBACK: u64 = 256;
 
 /// Cleanly re-hydrates the live pool graph at `head` (no snapshot cache: it is shared with the backtest).
 fn rehydrate_graph(rpc: &ChainRpc, head: u64) -> Result<Box<mevbot::graph::PoolGraph>, String> {
@@ -941,8 +932,7 @@ fn harvest_code_cache(db: &BlockchainDb, code_cache: &mut AddressMap<Bytes>) {
 }
 
 /// Seeds db with exact block accounts and storage slots touched by one or more calls via
-/// a single batched debug_traceCall(prestateTracer, disableCode: true) RPC roundtrip, filling
-/// bytecodes from the persistent code_cache (and fetching only unseen bytecodes in one batch).
+/// a single batched debug_traceCall(prestateTracer, disableCode: true) RPC roundtrip.
 fn prefetch_prestate_calls(
     rpc: &ChainRpc,
     block: u64,
@@ -951,78 +941,193 @@ fn prefetch_prestate_calls(
     code_cache: &mut AddressMap<Bytes>,
     db: &BlockchainDb,
 ) {
-    if calls.is_empty() {
-        return;
-    }
-    let block_hex = format!("0x{block:x}");
-    let mut reqs: Vec<(&'static str, serde_json::Value)> = Vec::with_capacity(calls.len());
-    for (call_obj, overrides) in calls {
-        let mut cfg = json!({
-            "tracer": "prestateTracer",
-            "tracerConfig": { "disableCode": true }
-        });
-        if let Some(ov) = overrides {
-            cfg["stateOverrides"] = ov.clone();
-        }
-        reqs.push(("debug_traceCall", json!([call_obj, block_hex, cfg])));
-    }
-    let resps = rpc.batch(reqs);
+    let _ = mevbot::fork::prestate::prefetch_prestate_calls(
+        rpc, block, calls, skip_override_addr, code_cache, db,
+    );
+}
 
-    let mut accounts: AddressMap<(U256, u64)> = AddressMap::default();
-    let mut slots: Vec<(Address, U256, U256)> = Vec::new();
-    for resp in resps.into_iter().flatten() {
-        let Some(obj) = resp.as_object() else { continue };
-        for (addr_s, acct) in obj {
-            let Ok(addr) = addr_s.parse::<Address>() else { continue };
-            if skip_override_addr == Some(addr) {
+/// Returns true iff `route` actually touches at least one pool modified by the victim tx.
+/// Prevents stale top-of-block routes from being re-submitted as fake backruns on unrelated victims.
+fn route_touches_victim_pool(
+    route: &PlannedRoute,
+    graph: &mevbot::graph::PoolGraph,
+    touched: &[mevbot::types::PoolId],
+) -> bool {
+    for &pid in touched {
+        let Some(entry) = graph.pools.get(pid.0 as usize).and_then(|o| o.as_ref()) else {
+            continue;
+        };
+        let singleton_pid: Option<B256> = match &entry.data {
+            mevbot::types::PoolData::UniV4(s) => Some(s.pool_id),
+            mevbot::types::PoolData::BalancerV2(s) => Some(s.pool_id),
+            _ => None,
+        };
+        for s in 0..route.step_count.min(mevbot::limits::MAX_STEPS_PER_TX) {
+            let step = &route.steps[s];
+            if step.pool != entry.address {
                 continue;
             }
-            let bal = acct.get("balance").and_then(parse_u256_json).unwrap_or(U256::ZERO);
-            let nonce = acct.get("nonce").and_then(parse_u64_json).unwrap_or(0);
-            accounts.entry(addr).or_insert((bal, nonce));
-            if let Some(st) = acct.get("storage").and_then(|v| v.as_object()) {
-                for (slot_s, val_v) in st {
-                    if let Ok(slot_b) = slot_s.parse::<B256>()
-                        && let Some(val) = parse_u256_json(val_v)
-                    {
-                        slots.push((addr, slot_b.into(), val));
+            if let Some(expected_pid) = singleton_pid {
+                if step.pool_id == expected_pid {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Fetches canonical headers for reconciled target blocks in one JSON-RPC batch and feeds each
+/// resolved bundle outcome into `AuctionModel::observe`.
+fn observe_reconciled_outcomes(
+    rpc: &ChainRpc,
+    auction: &mut AuctionModel,
+    builder_kinds: &[mevbot::landing::BuilderKind],
+    outcomes: &[mevbot::landing::live_loop::ReconciledBundle],
+) {
+    if outcomes.is_empty() {
+        return;
+    }
+    let mut unique_blocks: Vec<u64> = Vec::with_capacity(outcomes.len());
+    for o in outcomes {
+        if !unique_blocks.contains(&o.target_block) {
+            unique_blocks.push(o.target_block);
+        }
+    }
+    let reqs: Vec<(&'static str, serde_json::Value)> = unique_blocks
+        .iter()
+        .map(|&blk| ("eth_getBlockByNumber", json!([format!("0x{blk:x}"), false])))
+        .collect();
+    let resps = rpc.batch(reqs);
+    let mut headers: std::collections::HashMap<u64, (Address, Vec<u8>)> =
+        std::collections::HashMap::with_capacity(unique_blocks.len());
+    for (blk, resp_opt) in unique_blocks.into_iter().zip(resps) {
+        if let Some(hdr) = resp_opt {
+            let miner = hdr
+                .get("miner")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<Address>().ok())
+                .unwrap_or(Address::ZERO);
+            let extra = hdr
+                .get("extraData")
+                .and_then(discovery::hex_value)
+                .unwrap_or_default();
+            headers.insert(blk, (miner, extra));
+        }
+    }
+    for o in outcomes {
+        let built_by_our_builders = if o.landed {
+            // Invariant of AuctionModel::observe: a landed private bundle was necessarily built by a builder we reached.
+            true
+        } else if let Some((miner, extra)) = headers.get(&o.target_block) {
+            mevbot::landing::live_loop::is_our_builder_block(*miner, extra, builder_kinds)
+        } else {
+            continue;
+        };
+        auction.observe(&mevbot::landing::BidOutcome {
+            bid_wei: o.bid_wei,
+            gross_profit_wei: o.gross_profit_wei,
+            observed_rival_wei: 0,
+            built_by_our_builders,
+            landed: o.landed,
+        });
+    }
+}
+
+/// Spawns at most one background graph rehydration thread so the live slot loop never stalls.
+fn spawn_bg_rehydrate(
+    rpc_urls: String,
+    target_head: u64,
+    in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ready: std::sync::Arc<std::sync::Mutex<Option<(u64, Box<mevbot::graph::PoolGraph>, u128)>>>,
+) {
+    use std::sync::atomic::Ordering;
+    if in_flight.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    struct InFlightGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let spawned = std::thread::Builder::new()
+        .name("mev-rehydrate".to_string())
+        .spawn(move || {
+            let _guard = InFlightGuard(in_flight);
+            let t0 = Instant::now();
+            let bg_rpc = match ChainRpc::connect(&rpc_urls) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("live rehydrate bg blk {target_head} connect failed: {e}");
+                    return;
+                }
+            };
+            match rehydrate_graph(&bg_rpc, target_head) {
+                Ok(new_graph) => {
+                    let elapsed_ms = t0.elapsed().as_millis();
+                    if let Ok(mut slot) = ready.lock() {
+                        *slot = Some((target_head, new_graph, elapsed_ms));
                     }
                 }
+                Err(e) => {
+                    eprintln!(
+                        "live rehydrate bg blk {target_head} failed ({}ms): {e}",
+                        t0.elapsed().as_millis()
+                    );
+                }
             }
-        }
+        });
+    if spawned.is_err() {
+        // Fallback if OS thread creation fails; guard wasn't moved into thread.
+        eprintln!("live rehydrate bg blk {target_head}: failed to spawn background thread");
     }
+}
 
-    let missing_code: Vec<Address> = accounts
-        .keys()
-        .copied()
-        .filter(|a| !code_cache.contains_key(a) && db.account(a).is_none())
-        .collect();
-    if !missing_code.is_empty() {
-        let code_reqs: Vec<(&'static str, serde_json::Value)> = missing_code
-            .iter()
-            .map(|a| ("eth_getCode", json!([a, block_hex])))
-            .collect();
-        let code_resps = rpc.batch(code_reqs);
-        for (addr, resp_opt) in missing_code.into_iter().zip(code_resps) {
-            if let Some(v) = resp_opt
-                && let Some(raw) = discovery::hex_value(&v)
-            {
-                code_cache.insert(addr, Bytes::from(raw));
-            }
+/// Drains pending transactions from the dual-node WS ingestor (zero sleep when queued),
+/// automatically falling back to HTTP `eth_getBlockByNumber("pending", true)` when WS is unavailable.
+fn fetch_pending_batch(
+    ws: &mevbot::landing::ws::WsIngestor,
+    rpc: &ChainRpc,
+    poll_interval: Duration,
+    last_http_poll_ms: &mut u64,
+    out: &mut Vec<alloy_rpc_types_eth::Transaction>,
+) -> bool {
+    out.clear();
+    let t_now = now_ms();
+    if ws.is_enabled() {
+        let got = ws.recv_pending_timeout(out, 256, Duration::from_millis(50));
+        if got > 0 {
+            return true;
+        }
+        if ws.is_healthy(t_now, 15_000) {
+            return false;
         }
     }
-
-    for (addr, (bal, nonce)) in accounts {
-        if db.account(&addr).is_some() {
-            continue;
-        }
-        if let Some(code) = code_cache.get(&addr) {
-            db.insert_account(addr, account_from_parts(bal, nonce, code.clone()));
-        }
+    // HTTP polling fallback when WS is disabled or has not delivered events recently.
+    let poll_ms = poll_interval.as_millis() as u64;
+    if t_now.saturating_sub(*last_http_poll_ms) < poll_ms {
+        std::thread::sleep(Duration::from_millis(25));
+        return false;
     }
-    for (addr, slot, val) in slots {
-        db.insert_storage(addr, slot, val);
+    *last_http_poll_ms = t_now;
+    let pending_block: Option<alloy_rpc_types_eth::Block> = rpc.rt.block_on(async {
+        rpc.provider
+            .raw_request::<_, Option<alloy_rpc_types_eth::Block>>(
+                "eth_getBlockByNumber".into(),
+                ("pending", true),
+            )
+            .await
+            .ok()
+            .flatten()
+    });
+    if let Some(pb) = pending_block {
+        out.extend(pb.transactions.into_transactions());
+        return !out.is_empty();
     }
+    false
 }
 
 /// Fast live-slot route verifier: runs at most 3 pre-prefetched candidates (full route, first
@@ -1129,11 +1234,24 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     let max_gas_per_bundle: u64 = a.get("max-gas-per-bundle").and_then(|s| s.parse().ok()).unwrap_or(3_000_000).clamp(300_000, MAX_TX_GAS);
     let priority_fee_wei: u128 = a.get("priority-fee-wei").and_then(|s| s.parse().ok()).unwrap_or(0);
     let mempool_enabled = a.get("mempool").map(|v| v == "1" || v == "true").unwrap_or_else(|| a.has_flag("mempool"));
+    let mev_share_enabled = match a.get("mev-share") {
+        Some(v) => v == "1" || v == "true",
+        None => a.has_flag("mev-share") || mempool_enabled,
+    };
+    let mev_share_refund_pct: u8 = a
+        .get("mev-share-refund-pct")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(mevbot::landing::mev_share::MEV_SHARE_DEFAULT_REFUND_PCT)
+        .clamp(1, 99);
+    let mev_share_url = a
+        .get("mev-share-url")
+        .unwrap_or(mevbot::landing::mev_share::MEV_SHARE_SSE_URL)
+        .to_string();
     let poll_ms: u64 = a.get("poll-ms").and_then(|s| s.parse().ok()).unwrap_or(250).clamp(50, 5_000);
     let mut safety_cfg = SafetyConfig::new(&data_dir, send_mode);
     safety_cfg.max_daily_loss_wei = (max_loss_eth * 1e18) as u128;
     safety_cfg.max_gas_per_bundle = max_gas_per_bundle;
-    safety_cfg.max_pending_bundles = 16;
+    safety_cfg.max_pending_bundles = 32;
     let mut ledger = Ledger::open(&data_dir).map_err(|e| format!("ledger: {e}"))?;
     let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let mut guard = SafetyGuard::new(safety_cfg);
@@ -1144,9 +1262,31 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     let builder_names: Vec<&str> = builders.iter().map(|b| b.kind.name()).collect();
     let auth = FlashbotsAuth::from_env_or_ephemeral().map_err(|e| format!("auth: {e}"))?;
     let client = LandingClient::new(builders, auth).map_err(|e| format!("client: {e}"))?;
-    let auction = AuctionModel::for_builders(&builder_kinds[..builder_count]).with_rival_frac(rival_frac);
+    let mev_share_client = if mev_share_enabled {
+        let ms_auth = FlashbotsAuth::from_env_or_ephemeral().map_err(|e| format!("mev-share auth: {e}"))?;
+        Some(mevbot::landing::mev_share::MevShareClient::flashbots_mainnet(ms_auth)
+            .map_err(|e| format!("mev-share client: {e}"))?)
+    } else {
+        None
+    };
+    let mut auction = AuctionModel::for_builders(&builder_kinds[..builder_count]).with_rival_frac(rival_frac);
 
-    let rpc = ChainRpc::connect(&a.rpc_urls()?)?;
+    let rpc_urls_str = a.rpc_urls()?;
+    let rpc = ChainRpc::connect(&rpc_urls_str)?;
+    let mev_share_stream = if mev_share_enabled {
+        Some(mevbot::landing::mev_share::MevShareStream::start(mev_share_url.clone(), rpc.rt.handle().clone()))
+    } else {
+        None
+    };
+    let ws_urls = mevbot::landing::ws::derive_ws_urls(&rpc_urls_str, a.get("ws-rpc"));
+    let ws_ingestor = if ws_urls.is_empty() {
+        mevbot::landing::ws::WsIngestor::empty()
+    } else {
+        mevbot::landing::ws::WsIngestor::start(ws_urls.clone())
+    };
+    let rehydrate_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rehydrate_ready: std::sync::Arc<std::sync::Mutex<Option<(u64, Box<mevbot::graph::PoolGraph>, u128)>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
     let initcode = load_executor_initcode(a.get("executor-json"))?;
     let cache_dir = discovery::cache_dir();
     let _ = &cache_dir; // live hydrates fresh with live_discovery_cfg; the snapshot cache belongs to backtest
@@ -1185,8 +1325,12 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     let mut phantom_tob = mevbot::landing::live_loop::PhantomTobCache::new();
     let mut transfer_addrs = collect_transfer_addrs(&graph);
     let mut known_targets = collect_known_mempool_targets(&graph);
+    let mut tracked_pool_addrs = mevbot::landing::mev_share::collect_tracked_pool_addrs(&graph);
+    let mut mev_share_seen: std::collections::HashSet<B256> = std::collections::HashSet::with_capacity(2048);
+    let mut mev_share_hints_buf: Vec<mevbot::landing::mev_share::MevShareHint> =
+        Vec::with_capacity(mevbot::landing::mev_share::MEV_SHARE_MAX_DRAIN_PER_TICK);
     let mut code_cache: AddressMap<Bytes> = AddressMap::default();
-    let max_sim_per_slot: usize = a.get("max-pending-sim").and_then(|s| s.parse().ok()).unwrap_or(16).min(64);
+    let max_sim_per_slot: usize = a.get("max-pending-sim").and_then(|s| s.parse().ok()).unwrap_or(16).clamp(1, 64);
 
     // Pre-warm WETH and executor bytecodes once at startup.
     {
@@ -1214,19 +1358,67 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     const LIVE_MAX_ROUTE_STEPS: usize = 32;
 
     eprintln!(
-        "mevbot live: searcher {}, mode {:?}, start head {last}, pools={}, transfer_addrs={}, builders={builder_count} [{}], max_bid_bps={max_bid_bps}, rival_frac={rival_frac:.2}, max_gas={max_gas_per_bundle}, mempool={mempool_enabled}, poll_ms={poll_ms}, max_pending_sim={max_sim_per_slot}",
-        signer.address(), send_mode, graph.pool_count, transfer_addrs.len(), builder_names.join(",")
+        "mevbot live: searcher {}, mode {:?}, start head {last}, pools={}, transfer_addrs={}, builders={builder_count} [{}], ws_nodes={} [{}], mev_share={mev_share_enabled}(refund={mev_share_refund_pct}%), max_bid_bps={max_bid_bps}, rival_frac={rival_frac:.2}, max_gas={max_gas_per_bundle}, mempool={mempool_enabled}, poll_ms={poll_ms}, max_pending_sim={max_sim_per_slot}",
+        signer.address(), send_mode, graph.pool_count, transfer_addrs.len(), builder_names.join(","), ws_urls.len(), ws_urls.join(",")
     );
 
+    let mut pending_batch: Vec<alloy_rpc_types_eth::Transaction> = Vec::with_capacity(256);
+    let mut reconciled_outcomes: Vec<mevbot::landing::live_loop::ReconciledBundle> = Vec::with_capacity(32);
+    let mut last_http_head_poll_ms: u64 = 0;
+
     while count < max_blocks {
-        let head = rpc.head()?;
-        if head <= last {
-            std::thread::sleep(Duration::from_millis(50));
-            continue;
-        }
+        // Wait for next block via WS newHeads push when healthy, with automatic HTTP rpc.head() fallback.
+        let head = if ws_ingestor.is_enabled() {
+            if let Some(ev) = ws_ingestor.wait_next_head(last, Duration::from_millis(50)) {
+                ev.number
+            } else {
+                let t = now_ms();
+                let should_poll_http = !ws_ingestor.is_healthy(t, 20_000) || t.saturating_sub(last_http_head_poll_ms) >= 1_000;
+                if should_poll_http {
+                    last_http_head_poll_ms = t;
+                    let h = rpc.head()?;
+                    if h <= last { continue; }
+                    h
+                } else {
+                    continue;
+                }
+            }
+        } else {
+            let h = rpc.head()?;
+            if h <= last {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            h
+        };
         let prev_last = last;
         last = head;
         count += 1;
+
+        // Swap in a freshly completed background rehydration atomically (<5ms) before syncing logs.
+        let mut sync_from_prev = prev_last;
+        if let Ok(mut slot) = rehydrate_ready.try_lock()
+            && let Some((hydrated_blk, new_graph, bg_ms)) = slot.take()
+        {
+            if head.saturating_sub(hydrated_blk) <= 32 {
+                let t_swap = Instant::now();
+                graph = new_graph;
+                updater.rebuild(&graph);
+                victim_graph.clone_from(&graph);
+                transfer_addrs = collect_transfer_addrs(&graph);
+                known_targets = collect_known_mempool_targets(&graph);
+                tracked_pool_addrs = mevbot::landing::mev_share::collect_tracked_pool_addrs(&graph);
+                code_cache.retain(|_, c| !c.is_empty());
+                phantom_tob = mevbot::landing::live_loop::PhantomTobCache::new();
+                sync_from_prev = hydrated_blk.min(prev_last);
+                eprintln!(
+                    "live rehydrate swap blk {head} (from {hydrated_blk}): pools={}, bg={bg_ms}ms, swap={}ms",
+                    graph.pool_count, t_swap.elapsed().as_millis()
+                );
+            } else {
+                eprintln!("live rehydrate bg blk {hydrated_blk} too stale at head {head}, discarding");
+            }
+        }
 
         // Hot-reload params
         match reloader.poll() {
@@ -1236,10 +1428,11 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         }
         let params = *reloader.params();
 
-        // Reconcile pending bundles on the new head using real on-chain receipts and ETH/WETH balances.
+        // Reconcile pending bundles on the new head and feed canonical builder headers into AuctionModel::observe.
         let reconcile_ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let signer_addr = signer.address();
-        let (confirmed, missed) = tracker.reconcile(head, reconcile_ts, &mut guard, &mut ledger, |tx_hash| {
+        reconciled_outcomes.clear();
+        let (confirmed, missed) = tracker.reconcile_with_outcomes(head, reconcile_ts, &mut guard, &mut ledger, |tx_hash| {
             let receipt = rpc.rt.block_on(async { rpc.provider.get_transaction_receipt(*tx_hash).await }).ok()??;
             let post_eth = rpc.rt.block_on(async { rpc.provider.get_balance(signer_addr).await }).unwrap_or(U256::ZERO);
             let mut bal_call = vec![0x70, 0xa0, 0x82, 0x31];
@@ -1261,15 +1454,19 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                 post_eth_wei: post_eth.saturating_to::<u128>(),
                 post_weth_wei: post_weth.saturating_to::<u128>(),
             })
-        });
+        }, &mut reconciled_outcomes);
         if confirmed > 0 || missed > 0 {
-            eprintln!("live reconcile blk {head}: confirmed={confirmed} missed={missed} pending={}", tracker.count());
+            observe_reconciled_outcomes(&rpc, &mut auction, &builder_kinds[..builder_count], &reconciled_outcomes);
+            eprintln!(
+                "live reconcile blk {head}: confirmed={confirmed} missed={missed} pending={} share={:.3} rival_frac={:.3}",
+                tracker.count(), auction.market_share(), auction.rival_frac()
+            );
         }
 
         // Single-RTT batched sync: block header + nonce + balance + beneficiary + swap logs + address-filtered Transfers.
         let t_sync = Instant::now();
         let (head_env, next_env, live_nonce, live_eth_bal, beneficiary_bal, swap_logs) = sync_block_batch(
-            &rpc, prev_last, head, signer_addr, addrs::TITAN_BUILDER, &transfer_addrs,
+            &rpc, sync_from_prev, head, signer_addr, addrs::TITAN_BUILDER, &transfer_addrs,
         )?;
         let mut upd = UpdateResult::default();
         updater.apply_logs_into(&mut graph, &swap_logs, &mut upd);
@@ -1469,75 +1666,244 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         }
         let tob_ms = t_tob.elapsed().as_millis();
 
-        // --- Mempool backrunning: slot-clocked scan with DEX prioritization & batched prestate prefetch ---
+        // --- Mempool + MEV-Share SSE backrunning: slot-clocked scan with DEX prioritization & batched prestate prefetch ---
         let mut pending_scanned = 0usize;
         let mut victim_hits = 0usize;
         let mut bundles_sent = 0usize;
-        if mempool_enabled {
+        let mut mev_share_slot_sent = 0usize;
+        if mempool_enabled || mev_share_enabled {
             let poll_interval = Duration::from_millis(poll_ms);
+            let mut last_http_poll_ms: u64 = 0;
+            let mut last_head_check_ms: u64 = now_ms();
 
             while now_ms() < send_cutoff_ms {
-                if let Ok(new_head) = rpc.head()
-                    && new_head > head
-                {
+                if ws_ingestor.latest_head() > head {
                     break;
                 }
+                let loop_now = now_ms();
+                if (!ws_ingestor.is_healthy(loop_now, 15_000) || loop_now.saturating_sub(last_head_check_ms) >= 1_000)
+                    && let Ok(new_head) = rpc.head()
+                {
+                    last_head_check_ms = loop_now;
+                    if new_head > head {
+                        break;
+                    }
+                }
 
-                let pending_block: Option<alloy_rpc_types_eth::Block> = rpc.rt.block_on(async {
-                    rpc.provider.raw_request::<_, Option<alloy_rpc_types_eth::Block>>(
-                        "eth_getBlockByNumber".into(),
-                        ("pending", true),
-                    ).await.ok().flatten()
-                });
+                // Drain Flashbots MEV-Share SSE hints non-blockingly and submit mev_sendBundle on profitable unredacted logs.
+                if let (Some(ms_stream), Some(ms_client)) = (mev_share_stream.as_ref(), mev_share_client.as_ref()) {
+                    mev_share_hints_buf.clear();
+                    let got_hints = ms_stream.drain_hints(
+                        &mut mev_share_hints_buf,
+                        mevbot::landing::mev_share::MEV_SHARE_MAX_DRAIN_PER_TICK,
+                    );
+                    if got_hints > 0 {
+                        if mev_share_seen.len() > 2048 {
+                            mev_share_seen.clear();
+                        }
+                        for hi in 0..mev_share_hints_buf.len() {
+                            if now_ms() >= send_cutoff_ms || ws_ingestor.latest_head() > head {
+                                break;
+                            }
+                            let hint = &mev_share_hints_buf[hi];
+                            if !mev_share_seen.insert(hint.hash) {
+                                continue;
+                            }
+                            if !hint.touches_tracked_pool(&tracked_pool_addrs) {
+                                continue;
+                            }
+                            let (full_logs, _redacted_logs) = hint.log_breakdown();
+                            ms_stream.record_tracked_hit(full_logs > 0);
+                            if full_logs == 0 {
+                                continue;
+                            }
+                            let Some(cand) = mevbot::landing::mev_share::plan_mev_share_hint(
+                                hint,
+                                &graph,
+                                &mut victim_graph,
+                                &mut updater,
+                                &mut arena,
+                                &params,
+                                &hybrid,
+                                next_bf,
+                                head + 1,
+                                LIVE_MAX_ROUTE_STEPS,
+                            ) else {
+                                continue;
+                            };
+                            let mut ms_route = cand.route;
+                            let ms_gross = u128::try_from(ms_route.expected_gross_profit).unwrap_or(0);
+                            let ms_gas_est = ms_route.estimated_gas.clamp(150_000, MAX_TX_GAS);
+                            let ms_gas_cost = next_bf.saturating_mul(ms_gas_est as u128);
+                            if ms_gross <= ms_gas_cost {
+                                continue;
+                            }
+                            let ms_bid_bps = auction.optimal_backrun_bid_bps(
+                                ms_gross, ms_gas_cost, 0, min_bid_bps, max_bid_bps,
+                            );
+                            if ms_bid_bps == mevbot::landing::auction::NO_PROFITABLE_BID_BPS {
+                                continue;
+                            }
+                            let ms_surplus = ms_gross.saturating_sub(ms_gas_cost);
+                            let ms_bid_wei = ms_surplus.saturating_mul(ms_bid_bps as u128) / 10_000;
+                            let ms_net_wei = ms_surplus.saturating_sub(ms_bid_wei);
+                            if ms_net_wei == 0 {
+                                continue;
+                            }
+                            ms_route.bid_bps = ms_bid_bps;
+                            ms_route.min_profit = U256::from(ms_gas_cost);
+                            let ms_calldata = encode_execute_and_bid(&ms_route);
+                            let ms_max_fee = next_bf.saturating_mul(145) / 100;
+                            let ms_gas_limit = (ms_gas_est * 13 / 10).min(MAX_TX_GAS);
+                            let ms_ts = now_ms() / 1_000;
+                            let ms_sim = SimVerification {
+                                target_block: head + 1,
+                                sim_ok: true,
+                                net_profit_wei: ms_net_wei.min(i128::MAX as u128) as i128,
+                                gas_used: ms_gas_est,
+                                bid_wei: ms_bid_wei,
+                                executor_has_profit_guard: true,
+                            };
+                            let ms_intent = BundleIntent {
+                                target_block: head + 1,
+                                current_head: head,
+                                base_fee_wei: next_bf,
+                                max_fee_per_gas_wei: ms_max_fee,
+                                gas_limit: ms_gas_limit,
+                            };
+                            let Some(exec_to) = executor_addr else { continue };
+                            match guard.authorize_send(ms_ts, &ms_intent, &ms_sim) {
+                                Ok(permit) => {
+                                    let signed = match sign_eip1559(&guard, &signer, &TxParams {
+                                        chain_id: 1,
+                                        nonce: live_nonce,
+                                        gas_limit: ms_gas_limit,
+                                        max_fee_per_gas: ms_max_fee,
+                                        max_priority_fee_per_gas: 0,
+                                        to: exec_to,
+                                        value: U256::ZERO,
+                                        input: ms_calldata,
+                                    }) {
+                                        Ok(s) => s,
+                                        Err(e) => {
+                                            guard.finish_bundle(permit);
+                                            eprintln!("mev-share blk {head} sign failed: {e}");
+                                            continue;
+                                        }
+                                    };
+                                    let ms_req = mevbot::landing::mev_share::MevShareBundleRequest::from_signed(
+                                        cand.victim_hash,
+                                        &signed,
+                                        head + 1,
+                                        head + 3,
+                                        mev_share_refund_pct,
+                                        signer_addr,
+                                    );
+                                    match rpc.rt.block_on(ms_client.send_bundle(&guard, &permit, &ms_req)) {
+                                        Ok(res) => {
+                                            ms_stream.record_bundle(res.accepted);
+                                            let sent_ms = now_ms();
+                                            let bundle_id = count * 1000 + 500 + mev_share_slot_sent as u64;
+                                            let _ = ledger.append(&LedgerRecord::bundle_submitted(
+                                                sent_ms / 1_000,
+                                                bundle_id,
+                                                head + 1,
+                                                res.bundle_hash.clone(),
+                                                &[cand.victim_hash, signed.hash],
+                                                ms_bid_wei,
+                                                ms_sim.net_profit_wei,
+                                                u8::from(res.accepted),
+                                                send_mode == SendMode::Live,
+                                            ));
+                                            if res.accepted || res.dry_run {
+                                                let pending_bundle = PendingBundle {
+                                                    bundle_id,
+                                                    target_block: head + 3,
+                                                    tx_hashes: [cand.victim_hash, signed.hash, B256::ZERO, B256::ZERO],
+                                                    tx_count: 2,
+                                                    expected_net_profit_wei: ms_sim.net_profit_wei,
+                                                    bid_wei: ms_bid_wei,
+                                                    pre_eth_balance: live_eth_bal.saturating_to::<u128>(),
+                                                    pre_weth_balance: 0,
+                                                };
+                                                tracker.track(permit, pending_bundle);
+                                                mev_share_slot_sent += 1;
+                                            } else {
+                                                guard.finish_bundle(permit);
+                                            }
+                                            eprintln!(
+                                                "mev-share blk {head}->{}..{} hint={:#x} pools={} logs={} est_net={:.6} ETH bid={}bps accepted={} ({}ms) detail={:?}",
+                                                head + 1, head + 3, cand.victim_hash, cand.touched_pools, cand.logs_applied,
+                                                ms_net_wei as f64 / 1e18, ms_bid_bps, res.accepted, res.latency_ms, res.detail
+                                            );
+                                        }
+                                        Err(e) => {
+                                            guard.finish_bundle(permit);
+                                            eprintln!("mev-share blk {head} send failed: {e}");
+                                        }
+                                    }
+                                }
+                                Err(denial) => {
+                                    eprintln!("mev-share blk {head} denied: {}", denial.code());
+                                }
+                            }
+                        }
+                    }
+                }
 
-                let Some(pb) = pending_block else {
-                    std::thread::sleep(poll_interval);
+                if !mempool_enabled {
+                    std::thread::sleep(Duration::from_millis(25));
                     continue;
-                };
+                }
 
-                let pending_txs: Vec<alloy_rpc_types_eth::Transaction> = pb.transactions.into_transactions().collect();
+                if !fetch_pending_batch(&ws_ingestor, &rpc, poll_interval, &mut last_http_poll_ms, &mut pending_batch) {
+                    continue;
+                }
+
                 let mut filtered = FilteredPending::default();
-                pending_filter.filter_prioritized(&pending_txs, next_bf, &mut seen_ring, &known_targets, &mut filtered);
+                pending_filter.filter_prioritized(&pending_batch, next_bf, &mut seen_ring, &known_targets, &mut filtered);
                 pending_scanned += filtered.count;
 
                 let sim_cap = filtered.count.min(max_sim_per_slot);
                 if sim_cap == 0 {
-                    std::thread::sleep(poll_interval);
                     continue;
                 }
 
                 if now_ms() >= send_cutoff_ms {
                     break;
                 }
-                // Batch-prefetch exact block head accounts & storage slots for ALL sim_cap victims in ONE RTT (~105ms).
+                // Batch-prefetch exact block head accounts & storage slots for ALL sim_cap victims in ONE RTT.
+                let mut victim_call_objs: Vec<Option<serde_json::Value>> = vec![None; sim_cap];
                 {
                     use alloy_consensus::Transaction as _;
                     let mut v_calls = Vec::with_capacity(sim_cap);
                     for fi in 0..sim_cap {
-                        let vtx = &pending_txs[filtered.indices[fi]];
+                        let vtx = &pending_batch[filtered.indices[fi]];
                         let from = vtx.inner.signer();
                         let Some(to) = vtx.inner.inner().to() else { continue };
                         let gas = vtx.inner.inner().gas_limit();
                         let val = vtx.inner.inner().value();
                         let input = vtx.inner.inner().input();
-                        v_calls.push((json!({
+                        let call_obj = json!({
                             "from": from,
                             "to": to,
                             "gas": format!("0x{gas:x}"),
                             "value": format!("{val:#x}"),
                             "data": format!("0x{}", alloy_primitives::hex::encode(input)),
-                        }), None));
+                        });
+                        victim_call_objs[fi] = Some(call_obj.clone());
+                        v_calls.push((call_obj, None));
                     }
                     prefetch_prestate_calls(&rpc, head, &v_calls, None, &mut code_cache, backend.data());
                 }
 
                 for fi in 0..sim_cap {
-                    if now_ms() >= send_cutoff_ms {
+                    if now_ms() >= send_cutoff_ms || ws_ingestor.latest_head() > head {
                         break;
                     }
                     let victim_idx = filtered.indices[fi];
                     let victim_hash = filtered.hashes[fi];
-                    let victim_tx_rpc = &pending_txs[victim_idx];
+                    let victim_tx_rpc = &pending_batch[victim_idx];
 
                     let (envelope, v_signer_addr) = victim_tx_rpc.inner.clone().into_parts();
                     let victim_recovered = alloy_consensus::transaction::Recovered::new_unchecked(
@@ -1576,20 +1942,21 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                         continue;
                     }
 
-                    let mut chosen_route: Option<(mevbot::types::PlannedRoute, u64)> = None;
+                    // Require the backrun route to actually touch at least one pool modified by this victim
+                    // so stale TOB routes are never re-submitted as fake backruns on unrelated victims.
+                    let mut chosen_route: Option<mevbot::types::PlannedRoute> = None;
                     for ri in 0..victim_po.route_count.min(MAX_CALLS_PER_PLAN) {
                         let r = victim_po.routes[ri];
                         if r.step_count == 0 || r.step_count > LIVE_MAX_ROUTE_STEPS {
                             continue;
                         }
-                        let r_sig = mevbot::landing::live_loop::PhantomTobCache::route_sig(&r);
-                        if phantom_tob.is_suppressed(r_sig, head) {
+                        if !route_touches_victim_pool(&r, &victim_graph, victim_upd.touched_pools()) {
                             continue;
                         }
-                        chosen_route = Some((r, r_sig));
+                        chosen_route = Some(r);
                         break;
                     }
-                    let Some((mut best_v_route, best_v_sig)) = chosen_route else {
+                    let Some(mut best_v_route) = chosen_route else {
                         continue;
                     };
 
@@ -1597,7 +1964,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
 
                     let est_v_gross = u128::try_from(best_v_route.expected_gross_profit).unwrap_or(0);
                     let est_v_gas = next_bf.saturating_mul(best_v_route.estimated_gas.max(120_000) as u128);
-                    let est_v_bid = auction.optimal_bid_bps_in_range(est_v_gross, est_v_gas, 0, min_bid_bps, max_bid_bps);
+                    let est_v_bid = auction.optimal_backrun_bid_bps(est_v_gross, est_v_gas, 0, min_bid_bps, max_bid_bps);
                     if est_v_bid == mevbot::landing::auction::NO_PROFITABLE_BID_BPS {
                         continue;
                     }
@@ -1605,7 +1972,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                     best_v_route.min_profit = U256::from(est_v_gas);
 
                     let v_cands = build_live_candidates(best_v_route, U256::from(est_v_gas));
-                    // Prefetch backrun route candidates + WETH.balanceOf in one RTT with trace_gp >= head_bf.
+                    // Prefetch [victim, arb_cand_i] bundle prestates via debug_traceCallMany (+ WETH.balanceOf) in one RTT.
                     if let Some(exec_addr) = executor_addr {
                         let trace_gp = next_bf.max(head_bf).saturating_add(1);
                         let mut bal_cd = vec![0x70, 0xa0, 0x82, 0x31];
@@ -1614,23 +1981,45 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                         let searcher_ov = json!({
                             format!("{signer_addr:#x}"): { "balance": format!("0x{SEARCHER_BALANCE:x}") }
                         });
-                        let mut pref_calls = Vec::with_capacity(v_cands.len() + 1);
-                        for c in &v_cands {
-                            let probe_cd = encode_execute_and_bid(c);
-                            pref_calls.push((json!({
+                        let arb_calls: Vec<serde_json::Value> = v_cands
+                            .iter()
+                            .map(|c| {
+                                let probe_cd = encode_execute_and_bid(c);
+                                json!({
+                                    "from": signer_addr,
+                                    "to": exec_addr,
+                                    "gas": format!("0x{MAX_TX_GAS:x}"),
+                                    "gasPrice": format!("0x{trace_gp:x}"),
+                                    "data": format!("0x{}", alloy_primitives::hex::encode(&probe_cd)),
+                                })
+                            })
+                            .collect();
+                        let extra_calls = vec![(
+                            json!({
                                 "from": signer_addr,
-                                "to": exec_addr,
-                                "gas": format!("0x{MAX_TX_GAS:x}"),
-                                "gasPrice": format!("0x{trace_gp:x}"),
-                                "data": format!("0x{}", alloy_primitives::hex::encode(&probe_cd)),
-                            }), Some(searcher_ov.clone())));
+                                "to": addrs::WETH,
+                                "data": format!("0x{}", alloy_primitives::hex::encode(&bal_cd)),
+                            }),
+                            None,
+                        )];
+                        if let Some(ref v_call_obj) = victim_call_objs[fi] {
+                            let _ = mevbot::fork::prestate::prefetch_prestate_bundle(
+                                &rpc,
+                                head,
+                                v_call_obj,
+                                &arb_calls,
+                                Some(&searcher_ov),
+                                &extra_calls,
+                                Some(signer_addr),
+                                &mut code_cache,
+                                backend.data(),
+                            );
+                        } else {
+                            let mut pref_calls: Vec<(serde_json::Value, Option<serde_json::Value>)> =
+                                arb_calls.into_iter().map(|c| (c, Some(searcher_ov.clone()))).collect();
+                            pref_calls.extend(extra_calls);
+                            prefetch_prestate_calls(&rpc, head, &pref_calls, Some(signer_addr), &mut code_cache, backend.data());
                         }
-                        pref_calls.push((json!({
-                            "from": signer_addr,
-                            "to": addrs::WETH,
-                            "data": format!("0x{}", alloy_primitives::hex::encode(&bal_cd)),
-                        }), None));
-                        prefetch_prestate_calls(&rpc, head, &pref_calls, Some(signer_addr), &mut code_cache, backend.data());
                     }
 
                     let exec_spec = match executor_addr {
@@ -1644,17 +2033,17 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                         Ok(v) => v,
                         Err(_) => continue,
                     };
+                    // NEVER poison phantom_tob on a failed backrun route (victim-specific state differs from TOB).
                     let Some((mut v_route, v_vr)) = verify_live_candidates(&victim_verifier, &v_cands, send_cutoff_ms) else {
-                        phantom_tob.insert_with_ttl(best_v_sig, &best_v_route, head, 50);
                         continue;
                     };
 
-                    // Size bid from EVM-verified actual gross profit.
+                    // Size bid from EVM-verified actual gross profit using low-basefee-aware backrun bidding.
                     let v_gas_cost = next_bf.saturating_mul(v_vr.gas_used as u128);
                     let v_actual_gross = (v_vr.profit_wei.max(0) as u128)
                         .saturating_add(u128::try_from(v_vr.coinbase_wei).unwrap_or(0))
                         .saturating_add(v_gas_cost);
-                    let v_bid_bps = auction.optimal_bid_bps_in_range(v_actual_gross, v_gas_cost, 0, min_bid_bps, max_bid_bps);
+                    let v_bid_bps = auction.optimal_backrun_bid_bps(v_actual_gross, v_gas_cost, 0, min_bid_bps, max_bid_bps);
                     if v_bid_bps == mevbot::landing::auction::NO_PROFITABLE_BID_BPS {
                         continue;
                     }
@@ -1673,28 +2062,39 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                     }
 
                     // Verify head hasn't advanced before committing a live submission.
-                    if rpc.head().unwrap_or(head) != head {
+                    let t_now_ms = now_ms();
+                    if ws_ingestor.latest_head() > head
+                        || (!ws_ingestor.is_healthy(t_now_ms, 15_000) && rpc.head().unwrap_or(head) != head)
+                    {
                         break;
                     }
-                    let t_now_ms = now_ms();
-                    let targets: &[u64] = if t_now_ms < send_cutoff_ms {
-                        &[head + 1, head + 2]
+                    let max_ahead = mevbot::landing::safety::MAX_TARGET_BLOCKS_AHEAD;
+                    let candidate_targets: &[u64] = if t_now_ms < send_cutoff_ms {
+                        &[head + 1, head + 2, head + 3]
                     } else if t_now_ms < next_block_ts_ms.saturating_add(500) {
-                        &[head + 2]
+                        &[head + 2, head + 3]
                     } else {
                         continue;
                     };
+                    let targets: Vec<u64> = candidate_targets
+                        .iter()
+                        .copied()
+                        .filter(|&blk| blk <= head.saturating_add(max_ahead))
+                        .collect();
+                    if targets.is_empty() {
+                        continue;
+                    }
 
-                    // 1.30x next_bf covers two consecutive +12.5% base fee increases for head+2 inclusion.
-                    let v_max_fee = next_bf.saturating_mul(130) / 100;
+                    // 1.45x next_bf covers up to three consecutive +12.5% base fee increases for multi-block inclusion.
+                    let v_max_fee = next_bf.saturating_mul(145) / 100;
                     let v_gas_limit = v_re.gas_used * 12 / 10;
                     let v_bid_wei = u128::try_from(v_re.coinbase_wei).unwrap_or(u128::MAX);
                     let target_raw = encode_victim_raw(&victim_recovered);
                     let mut signed_opt = None;
+                    let mut prepared = Vec::with_capacity(targets.len());
 
-                    for &tgt_blk in targets {
-                        let v_ts_ms = now_ms();
-                        let v_ts = v_ts_ms / 1_000;
+                    for &tgt_blk in &targets {
+                        let v_ts = now_ms() / 1_000;
                         let v_sim = SimVerification {
                             target_block: tgt_blk, sim_ok: v_re.status, net_profit_wei: v_re.profit_wei,
                             gas_used: v_re.gas_used, bid_wei: v_bid_wei,
@@ -1721,66 +2121,82 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                 req.push(our_tx).map_err(|e| format!("push arb: {e}"))?;
                                 assert_eq!(req.len(), 2, "backrun bundle must be exactly 2 txs");
                                 assert_ne!(req.txs().first(), req.txs().last(), "txs must differ");
-
-                                let report = rpc.rt.block_on(client.send_bundle(&guard, &permit, &req)).map_err(|e| format!("send: {e}"))?;
-                                let sent_ms = now_ms();
-                                let bundle_id = count * 1000 + bundles_sent as u64;
-                                let _ = ledger.append(&LedgerRecord::bundle_submitted(
-                                    sent_ms / 1_000, bundle_id, tgt_blk,
-                                    report.first_bundle_hash().map(str::to_string),
-                                    &[victim_hash, our_tx.hash], v_sim.bid_wei, v_re.profit_wei,
-                                    report.accepted() as u8, send_mode == SendMode::Live,
-                                ));
-                                let pending_bundle = PendingBundle {
-                                    bundle_id, target_block: tgt_blk,
-                                    tx_hashes: [victim_hash, our_tx.hash, B256::ZERO, B256::ZERO], tx_count: 2,
-                                    expected_net_profit_wei: v_re.profit_wei, bid_wei: v_sim.bid_wei,
-                                    pre_eth_balance: live_eth_bal.saturating_to::<u128>(), pre_weth_balance: 0,
-                                };
-                                tracker.track(permit, pending_bundle);
-                                bundles_sent += 1;
-                                eprintln!(
-                                    "backrun blk {head}->{tgt_blk} target={:#x} profit {:.6} ETH, bid {}bps ({:.6} ETH), slot=+{}ms, sent={}/{} [{}]",
-                                    victim_hash, v_re.profit_wei as f64 / 1e18, v_bid_bps, v_sim.bid_wei as f64 / 1e18,
-                                    sent_ms.saturating_sub(head_ts_ms), report.accepted(), report.count, report.summary()
-                                );
+                                prepared.push((tgt_blk, permit, req, v_sim, our_tx.hash));
                             }
                             Err(denial) => {
                                 eprintln!("mempool blk {head}->{tgt_blk} denied: {}", denial.code());
                             }
                         }
                     }
-                }
 
-                if now_ms() < send_cutoff_ms {
-                    std::thread::sleep(poll_interval);
+                    if !prepared.is_empty() {
+                        // Send all target blocks concurrently in one parallel async fanout.
+                        let send_results = rpc.rt.block_on(futures_util::future::join_all(
+                            prepared.iter().map(|(_, permit, req, _, _)| client.send_bundle(&guard, permit, req)),
+                        ));
+                        let sent_ms = now_ms();
+                        for ((tgt_blk, permit, _req, v_sim, our_hash), res) in
+                            prepared.into_iter().zip(send_results)
+                        {
+                            match res {
+                                Ok(report) => {
+                                    let bundle_id = count * 1000 + bundles_sent as u64;
+                                    let _ = ledger.append(&LedgerRecord::bundle_submitted(
+                                        sent_ms / 1_000, bundle_id, tgt_blk,
+                                        report.first_bundle_hash().map(str::to_string),
+                                        &[victim_hash, our_hash], v_sim.bid_wei, v_re.profit_wei,
+                                        report.accepted() as u8, send_mode == SendMode::Live,
+                                    ));
+                                    let pending_bundle = PendingBundle {
+                                        bundle_id, target_block: tgt_blk,
+                                        tx_hashes: [victim_hash, our_hash, B256::ZERO, B256::ZERO], tx_count: 2,
+                                        expected_net_profit_wei: v_re.profit_wei, bid_wei: v_sim.bid_wei,
+                                        pre_eth_balance: live_eth_bal.saturating_to::<u128>(), pre_weth_balance: 0,
+                                    };
+                                    tracker.track(permit, pending_bundle);
+                                    bundles_sent += 1;
+                                    eprintln!(
+                                        "backrun blk {head}->{tgt_blk} target={:#x} profit {:.6} ETH, bid {}bps ({:.6} ETH), slot=+{}ms, sent={}/{} [{}]",
+                                        victim_hash, v_re.profit_wei as f64 / 1e18, v_bid_bps, v_sim.bid_wei as f64 / 1e18,
+                                        sent_ms.saturating_sub(head_ts_ms), report.accepted(), report.count, report.summary()
+                                    );
+                                }
+                                Err(e) => {
+                                    guard.finish_bundle(permit);
+                                    eprintln!("mempool blk {head}->{tgt_blk} send failed: {e}");
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
 
         // Per-block telemetry
+        let ws_st = ws_ingestor.stats();
+        let ms_telemetry = if let Some(ms) = mev_share_stream.as_ref() {
+            let st = ms.stats();
+            format!(
+                " mev_share=(conn={},hints={},hits={}/{},sent={}/{})",
+                st.connected, st.hints_received, st.full_log_hits, st.redacted_swap_hits, st.bundles_accepted, st.bundles_sent
+            )
+        } else {
+            String::new()
+        };
         eprintln!(
-            "live blk {head}: sync={sync_ms}ms, tob_ms={tob_ms}ms, tob_routes={tob_routes}, pending_scanned={pending_scanned}, target_hits={victim_hits}, bundles_sent={}, slot=+{}ms",
-            tob_sent + bundles_sent, now_ms().saturating_sub(head_ts_ms)
+            "live blk {head}: sync={sync_ms}ms, tob_ms={tob_ms}ms, tob_routes={tob_routes}, pending_scanned={pending_scanned}, target_hits={victim_hits}, bundles_sent={}, ws={}/{}(heads={},tx={},dedup={}){ms_telemetry}, slot=+{}ms",
+            tob_sent + bundles_sent + mev_share_slot_sent, ws_st.connected_nodes, ws_st.endpoints, ws_st.heads_received, ws_st.pending_received, ws_st.pending_deduped, now_ms().saturating_sub(head_ts_ms)
         );
 
-        // Periodic clean re-hydration: picks up new pools and drops dead ones, then resumes log sync
-        // from last (== head). Safety guard, tracker, seen ring, params reloader and nonce are untouched.
+        // Non-blocking background re-hydration: spawns at most one thread and swaps atomically
+        // at the top of the next block (<5ms stall instead of 23-44s inline stall).
         if rehydrate_blocks > 0 && count % rehydrate_blocks == 0 {
-            let t_re = Instant::now();
-            match rehydrate_graph(&rpc, head) {
-                Ok(new_graph) => {
-                    graph = new_graph;
-                    updater.rebuild(&graph);
-                    victim_graph.clone_from(&graph);
-                    transfer_addrs = collect_transfer_addrs(&graph);
-                    known_targets = collect_known_mempool_targets(&graph);
-                    code_cache.retain(|_, c| !c.is_empty());
-                    phantom_tob = mevbot::landing::live_loop::PhantomTobCache::new();
-                    eprintln!("live rehydrate blk {head}: pools={} ({}ms)", graph.pool_count, t_re.elapsed().as_millis());
-                }
-                Err(e) => eprintln!("live rehydrate blk {head} failed ({}ms), keeping existing graph: {e}", t_re.elapsed().as_millis()),
-            }
+            spawn_bg_rehydrate(
+                rpc_urls_str.clone(),
+                head,
+                std::sync::Arc::clone(&rehydrate_in_flight),
+                std::sync::Arc::clone(&rehydrate_ready),
+            );
         }
     }
     // Final reconciliation

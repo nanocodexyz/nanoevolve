@@ -9,8 +9,10 @@
 pub mod auction;
 pub mod ledger;
 pub mod live_loop;
+pub mod mev_share;
 pub mod safety;
 pub mod titan;
+pub mod ws;
 
 pub use auction::{AuctionModel, BidOutcome};
 pub use ledger::{Ledger, LedgerRecord, LedgerStats, MissReason};

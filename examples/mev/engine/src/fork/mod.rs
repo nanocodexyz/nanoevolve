@@ -30,7 +30,7 @@ pub use multi::*;
 
 mod prefetch;
 
-mod prestate;
+pub mod prestate;
 
 /// A forked database: a local [`CacheDB`] overlay over a [`SharedBackend`].
 ///

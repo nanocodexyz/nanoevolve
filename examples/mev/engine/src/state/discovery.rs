@@ -137,6 +137,26 @@ impl Default for DiscoveryConfig {
     }
 }
 
+impl DiscoveryConfig {
+    /// Expanded live-daemon discovery preset covering deeper V2/V3/V4/Curve/Balancer/Vault/Ring
+    /// liquidity over a 256-block window while staying bounded under `MAX_POOLS` (2048).
+    /// Separate from `Default` so offline backtest benchmarks remain apples-to-apples.
+    pub fn live_expanded() -> Self {
+        Self {
+            lookback_blocks: 256,
+            cap_v2: 500,
+            cap_v3: 500,
+            cap_v4: 250,
+            cap_curve: 120,
+            cap_balancer: 60,
+            cap_vault: 60,
+            cap_ring: 80,
+            tick_words: 4,
+            ..Self::default()
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // JSON-RPC access
 // ---------------------------------------------------------------------------------------------
@@ -1433,8 +1453,30 @@ pub fn load_or_discover(rpc: &ChainRpc, dir: &Path, cfg: &DiscoveryConfig, max_a
 
 #[cfg(test)]
 mod tests {
-    use super::{cl_needs_tick_refresh, cl_tick_words};
+    use super::{DiscoveryConfig, cl_needs_tick_refresh, cl_tick_words};
+    use crate::limits::MAX_POOLS;
     use crate::types::TickEntry;
+
+    #[test]
+    fn live_expanded_respects_max_pools_and_preserves_default() {
+        let def = DiscoveryConfig::default();
+        assert_eq!(def.lookback_blocks, 64);
+        assert_eq!(def.cap_v2, 400);
+        assert_eq!(def.cap_v3, 300);
+
+        let exp = DiscoveryConfig::live_expanded();
+        assert_eq!(exp.lookback_blocks, 256);
+        let cap_sum = exp.cap_v2
+            + exp.cap_v3
+            + exp.cap_v4
+            + exp.cap_curve
+            + exp.cap_balancer
+            + exp.cap_vault
+            + exp.cap_ring
+            + usize::from(exp.lite_psm);
+        assert!(cap_sum <= MAX_POOLS, "expanded caps {cap_sum} exceed MAX_POOLS {MAX_POOLS}");
+        assert!(exp.cap_v3 > def.cap_v3 && exp.cap_v4 > def.cap_v4 && exp.cap_curve > def.cap_curve);
+    }
 
     #[test]
     fn cl_tick_words_scales_for_narrow_spacing() {
