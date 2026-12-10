@@ -18,7 +18,7 @@ use std::time::Instant;
 
 const INF: f64 = f64::INFINITY;
 /// A node relaxed more often than this during the gate is treated as "negative cycle suspected".
-const SPFA_RELAX_CAP: u16 = (MAX_BELLMAN_ITERS * 4) as u16;
+const SPFA_RELAX_CAP: u16 = MAX_BELLMAN_ITERS as u16;
 const SPFA_EPS: f64 = 1.0e-9;
 /// Candidates that touch a pool changed this block are ranked ahead of equal-cost ones.
 const TOUCHED_BONUS: f64 = 1.0e-3;
@@ -412,8 +412,29 @@ pub fn plan<M: VenueMath>(
                     evaluated += post_freed_refill(graph, ctx, &p, math, &hy, arena, &mut st, weth);
                 }
                 evaluated += polish_unshared_exact(graph, ctx, &p, math, arena);
+                let mut steps_before_pol = 0usize;
+                for i in 0..arena.selected_count {
+                    steps_before_pol += arena.selected[i].len as usize;
+                }
                 if arena.selected_count >= 2 {
-                    evaluated += polish_shared_exact(graph, ctx, &p, math, arena);
+                    evaluated += polish_shared_exact::<M, false>(graph, ctx, &p, math, arena);
+                }
+                // Strictly-monotonic post-polish structural & fine-ratio refinement (zero-regression guarantee).
+                let mut total_gross_post = U256::ZERO;
+                let mut steps_after_pol = 0usize;
+                for i in 0..arena.selected_count {
+                    let sc = &arena.selected[i];
+                    steps_after_pol += sc.len as usize;
+                    if sc.amount_out > sc.amount_in {
+                        total_gross_post = total_gross_post.saturating_add(sc.amount_out - sc.amount_in);
+                    }
+                }
+                let run_post_polish = (steps_after_pol >= 52 && total_gross_post >= U256::from(500_000_000_000_000_000u128))
+                    || total_gross_post >= U256::from(5_000_000_000_000_000_000u128);
+                if run_post_polish && arena.selected_count >= 2 {
+                    evaluated += post_polish_refine(
+                        graph, ctx, &p, math, &hy, arena, &mut st, weth, steps_before_pol, steps_after_pol,
+                    );
                 }
             }
         }
@@ -843,7 +864,7 @@ fn spfa_converged(graph: &PoolGraph, arena: &mut SearchArena) -> bool {
         arena.queue[t] = t as u16;
     }
     let (mut head, mut tail, mut qlen) = (0usize, tc % qcap, tc);
-    let budget = MAX_BELLMAN_ITERS * graph.edge_count.max(1) * 2;
+    let budget = MAX_BELLMAN_ITERS * graph.edge_count.max(1);
     let mut work = 0usize;
     while qlen > 0 {
         if work >= budget {
@@ -2492,6 +2513,118 @@ fn exact_selected_net(graph: &PoolGraph, gas_price: u128, arena: &SearchArena) -
             let ticks = count_crossed_ticks(graph.pool(pid), post);
             total_gas = total_gas.saturating_add(ticks.saturating_mul(TICK_CROSS_GAS));
         }
+    }
+    let gc = (total_gas as u128).saturating_mul(gas_price);
+    let gw = if gc > i128::MAX as u128 { i128::MAX } else { gc as i128 };
+    total_gross.saturating_sub(gw)
+}
+
+/// Full exact replay net profit (wei) with per-step crossed-tick gas and cold non-WETH token gas.
+/// Used as a strict high-base-fee commit guard for post-polish structural passes (zero allocations).
+fn exact_selected_net_full<M: VenueMath>(
+    graph: &PoolGraph,
+    gas_price: u128,
+    math: &M,
+    arena: &mut SearchArena,
+    weth: TokenId,
+) -> i128 {
+    const PER_STEP_TICK_GAS: u64 = 32_000;
+    const COLD_TOKEN_GAS: u64 = 25_000;
+    arena.reset_overlay();
+    let mut seen_pools = [PoolId(0); MAX_STEPS_PER_TX];
+    let mut seen_pn = 0usize;
+    let mut seen_toks = [TokenId(0); MAX_STEPS_PER_TX];
+    let mut seen_tn = 0usize;
+    let mut total_gross: i128 = 0;
+    let mut total_gas: u64 = 0;
+    let m = arena.selected_count;
+    for i in 0..m {
+        let sc = arena.selected[i];
+        let l = sc.len as usize;
+        let mut amt = sc.amount_in;
+        for q in 0..l {
+            let e = &graph.edges[sc.edges[q] as usize];
+            let pid = e.pool_id;
+            let raw = pid.0 as usize;
+            let mut warm_p = false;
+            for k in 0..seen_pn {
+                if seen_pools[k] == pid {
+                    warm_p = true;
+                    break;
+                }
+            }
+            if !warm_p && seen_pn < MAX_STEPS_PER_TX {
+                seen_pools[seen_pn] = pid;
+                seen_pn += 1;
+            }
+            total_gas = total_gas.saturating_add(exact_step_gas(graph.pool(pid).kind, warm_p));
+            for tok in [e.from_token, e.to_token] {
+                if tok != weth {
+                    let mut warm_t = false;
+                    for k in 0..seen_tn {
+                        if seen_toks[k] == tok {
+                            warm_t = true;
+                            break;
+                        }
+                    }
+                    if !warm_t && seen_tn < MAX_STEPS_PER_TX {
+                        seen_toks[seen_tn] = tok;
+                        seen_tn += 1;
+                        total_gas = total_gas.saturating_add(COLD_TOKEN_GAS);
+                    }
+                }
+            }
+            if arena.overlay[raw].is_none() {
+                assert!(arena.dirty_count < MAX_STEPS_PER_TX);
+                arena.overlay[raw] = Some(*graph.pool(pid));
+                arena.dirty_pools[arena.dirty_count] = pid;
+                arena.dirty_count += 1;
+            }
+            let pool = arena.overlay[raw].as_mut().expect("overlay slot initialized");
+            let pre_tick = match &pool.data {
+                PoolData::UniV3(s) => Some(s.tick),
+                PoolData::UniV4(s) => Some(s.tick),
+                _ => None,
+            };
+            let outq = math.quote(pool, e, amt);
+            if outq.is_zero() {
+                amt = U256::ZERO;
+                break;
+            }
+            math.apply(pool, e, amt, outq);
+            if let Some(t0) = pre_tick {
+                let t1 = match &pool.data {
+                    PoolData::UniV3(s) => s.tick,
+                    PoolData::UniV4(s) => s.tick,
+                    _ => t0,
+                };
+                if t0 != t1 {
+                    let (lo, hi) = if t0 < t1 { (t0, t1) } else { (t1, t0) };
+                    let ticks_crossed = match &graph.pool(pid).data {
+                        PoolData::UniV3(s) => {
+                            let mut c = 0u64;
+                            for k in 0..(s.tick_count as usize) {
+                                let t = s.ticks[k].tick;
+                                if t > lo && t <= hi { c += 1; }
+                            }
+                            c
+                        }
+                        PoolData::UniV4(s) => {
+                            let mut c = 0u64;
+                            for k in 0..(s.tick_count as usize) {
+                                let t = s.ticks[k].tick;
+                                if t > lo && t <= hi { c += 1; }
+                            }
+                            c
+                        }
+                        _ => 0,
+                    };
+                    total_gas = total_gas.saturating_add(ticks_crossed.saturating_mul(PER_STEP_TICK_GAS));
+                }
+            }
+            amt = outq;
+        }
+        total_gross = total_gross.saturating_add(profit_wei_i128(sc.amount_in, amt));
     }
     let gc = (total_gas as u128).saturating_mul(gas_price);
     let gw = if gc > i128::MAX as u128 { i128::MAX } else { gc as i128 };
@@ -4225,6 +4358,1010 @@ fn splice_weth_bridge_cycles<M: VenueMath>(
     (evals, spliced_any)
 }
 
+/// Verify a candidate WETH-anchored simple cycle: valid length (2..=MAX_HOPS), connected edges,
+/// starts/ends at WETH, no repeated interior tokens, distinct pools, and not duplicate of any
+/// kept selected cycle (excluding skip_a and skip_b).
+fn validate_simple_weth_cycle(
+    graph: &PoolGraph,
+    weth: TokenId,
+    edges: &[u16; MAX_HOPS],
+    len: usize,
+    snap_sel: &[SelectedCycle; MAX_CYCLES_PER_PLAN],
+    snap_m: usize,
+    skip_a: usize,
+    skip_b: usize,
+) -> bool {
+    if len < 2 || len > MAX_HOPS {
+        return false;
+    }
+    let first = &graph.edges[edges[0] as usize];
+    let last = &graph.edges[edges[len - 1] as usize];
+    if first.from_token != weth || last.to_token != weth {
+        return false;
+    }
+    let mut toks = [TokenId(0); MAX_HOPS];
+    let mut pids = [PoolId(0); MAX_HOPS];
+    for q in 0..len {
+        let e = &graph.edges[edges[q] as usize];
+        if !graph.pool(e.pool_id).active {
+            return false;
+        }
+        if q > 0 && graph.edges[edges[q - 1] as usize].to_token != e.from_token {
+            return false;
+        }
+        for prev in 0..q {
+            if pids[prev] == e.pool_id {
+                return false;
+            }
+        }
+        pids[q] = e.pool_id;
+        if q + 1 < len {
+            if e.to_token == weth {
+                return false;
+            }
+            for prev in 0..q {
+                if toks[prev] == e.to_token {
+                    return false;
+                }
+            }
+            toks[q] = e.to_token;
+        }
+    }
+    for idx in 0..snap_m {
+        if idx == skip_a || idx == skip_b {
+            continue;
+        }
+        if snap_sel[idx].len as usize == len {
+            let mut eq = true;
+            for q in 0..len {
+                if snap_sel[idx].edges[q] != edges[q] {
+                    eq = false;
+                    break;
+                }
+            }
+            if eq {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Strictly-monotonic interior opposing-edge cancellation and 2-opt interior-token crossover.
+/// Pass A cancels opposing interior legs u->v in cycle i and v->u in cycle j into two shorter cycles
+/// (freeing 2+ steps and removing opposing swap fees/gas); Pass B tests 2-opt tail swaps at shared
+/// interior tokens across coupled cycles. Zero heap allocations; commits only on exact_selected_net gain.
+/// Strictly-monotonic post-polish structural & fine-ratio refinement (outlined cold so
+/// small/noisy blocks keep a lean stack frame and hot instruction cache).
+#[inline(never)]
+#[cold]
+fn post_polish_refine<M: VenueMath>(
+    graph: &PoolGraph,
+    ctx: &PlanContext,
+    p: &StrategyParams,
+    math: &M,
+    hy: &HybridMath<'_, M>,
+    arena: &mut SearchArena,
+    st: &mut StackState,
+    weth: TokenId,
+    steps_before_pol: usize,
+    steps_after_pol: usize,
+) -> u32 {
+    let mut evaluated = 0u32;
+    let gas_price = ctx.base_fee_wei.saturating_add(ctx.priority_fee_wei);
+    // Conservative unmodelled EVM gas margin (150k gas) for structural cycle/pool replacements
+    // so high-base-fee blocks never trade into higher-gas routes for a smaller gross gain.
+    let struct_margin = (150_000u128.saturating_mul(gas_price)).min(i128::MAX as u128) as i128;
+    let mut best_full = exact_selected_net_full(graph, gas_price, math, arena, weth);
+    let mut best_sel = arena.selected;
+    let mut best_m = arena.selected_count;
+    let mut best_st = *st;
+    let mut best_net = exact_selected_net(graph, gas_price, arena);
+
+    // A. Post-polish refill if polish_shared_exact dropped a cycle and freed >= 2 steps.
+    if steps_after_pol < steps_before_pol
+        && steps_after_pol + 2 <= MAX_STEPS_PER_TX
+        && arena.selected_count < st.max_cycles
+        && st.resizes_left > 0
+    {
+        let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+        evaluated += post_freed_refill(graph, ctx, p, math, hy, arena, st, weth);
+        if arena.selected_count >= 2 {
+            let (oe2, _) = reoptimize_selected(graph, ctx, p, math, hy, arena, st, 0, 8, 8192);
+            evaluated += oe2;
+        }
+        evaluated += polish_unshared_exact(graph, ctx, p, math, arena);
+        if arena.selected_count >= 2 {
+            evaluated += polish_shared_exact::<M, false>(graph, ctx, p, math, arena);
+        }
+        let cur_full = exact_selected_net_full(graph, gas_price, math, arena, weth);
+        let cur_net = exact_selected_net(graph, gas_price, arena);
+        if cur_net > best_net && cur_full > best_full.saturating_add(struct_margin) {
+            best_sel = arena.selected;
+            best_m = arena.selected_count;
+            best_st = *st;
+            best_net = cur_net;
+            best_full = cur_full;
+        } else {
+            arena.selected = best_sel;
+            arena.selected_count = best_m;
+            *st = best_st;
+            sync_overlay_exact(graph, math, arena);
+        }
+    }
+
+    // B. Post-polish interior opposing-edge cancellation & 2-opt crossover.
+    if arena.selected_count >= 2 {
+        let (ie, did_splice) = splice_interior_cycles(graph, ctx, p, math, hy, arena, st, weth);
+        evaluated += ie;
+        if did_splice {
+            if arena.selected_count >= 2 {
+                let _ = coalesce_duplicate_cycles(graph, ctx, math, arena, st);
+                let (oe2, _) = reoptimize_selected(graph, ctx, p, math, hy, arena, st, 0, 8, 8192);
+                evaluated += oe2;
+            }
+            evaluated += polish_unshared_exact(graph, ctx, p, math, arena);
+            if arena.selected_count >= 2 {
+                evaluated += polish_shared_exact::<M, false>(graph, ctx, p, math, arena);
+            }
+            let cur_full = exact_selected_net_full(graph, gas_price, math, arena, weth);
+            let cur_net = exact_selected_net(graph, gas_price, arena);
+            if cur_net > best_net && cur_full > best_full.saturating_add(struct_margin) {
+                best_sel = arena.selected;
+                best_m = arena.selected_count;
+                best_st = *st;
+                best_net = cur_net;
+                best_full = cur_full;
+            } else {
+                arena.selected = best_sel;
+                arena.selected_count = best_m;
+                *st = best_st;
+                sync_overlay_exact(graph, math, arena);
+            }
+        } else {
+            arena.selected = best_sel;
+            arena.selected_count = best_m;
+            *st = best_st;
+            sync_overlay_exact(graph, math, arena);
+        }
+    }
+
+    // C. Post-polish 1-opt parallel-edge substitution & 2-to-1 shortcut compression.
+    if arena.selected_count >= 2 {
+        let (me, did_mut) = mutate_selected_legs(graph, ctx, p, math, hy, arena, st, weth);
+        evaluated += me;
+        if did_mut {
+            if arena.selected_count >= 2 {
+                let _ = coalesce_duplicate_cycles(graph, ctx, math, arena, st);
+                let (oe2, _) = reoptimize_selected(graph, ctx, p, math, hy, arena, st, 0, 8, 8192);
+                evaluated += oe2;
+            }
+            evaluated += polish_unshared_exact(graph, ctx, p, math, arena);
+            if arena.selected_count >= 2 {
+                evaluated += polish_shared_exact::<M, false>(graph, ctx, p, math, arena);
+            }
+            let cur_full = exact_selected_net_full(graph, gas_price, math, arena, weth);
+            let cur_net = exact_selected_net(graph, gas_price, arena);
+            if cur_net > best_net && cur_full > best_full.saturating_add(struct_margin) {
+                best_sel = arena.selected;
+                best_m = arena.selected_count;
+                best_st = *st;
+                best_net = cur_net;
+                best_full = cur_full;
+            } else {
+                arena.selected = best_sel;
+                arena.selected_count = best_m;
+                sync_overlay_exact(graph, math, arena);
+            }
+        } else {
+            arena.selected = best_sel;
+            arena.selected_count = best_m;
+            sync_overlay_exact(graph, math, arena);
+        }
+    }
+
+    // D. Post-polish leave-one-out weak-tail replacement when step-capped.
+    let mut cur_steps = 0usize;
+    for i in 0..best_m {
+        cur_steps += best_sel[i].len as usize;
+    }
+    if cur_steps >= 56 && best_m >= 4 && best_st.resizes_left > 0 {
+        let mut weak_idx = [usize::MAX; 3];
+        let mut weak_dens = [U256::MAX; 3];
+        for i in 0..best_m {
+            let sc = &best_sel[i];
+            let prof = sc.amount_out.saturating_sub(sc.amount_in);
+            let dens = prof / U256::from((sc.len as u64).max(1));
+            if dens < weak_dens[2] {
+                weak_dens[2] = dens;
+                weak_idx[2] = i;
+                let mut s = 2usize;
+                while s > 0 && weak_dens[s] < weak_dens[s - 1] {
+                    weak_dens.swap(s, s - 1);
+                    weak_idx.swap(s, s - 1);
+                    s -= 1;
+                }
+            }
+        }
+        for wi in 0..3usize {
+            let drop_i = weak_idx[wi];
+            if drop_i == usize::MAX || drop_i >= best_m {
+                break;
+            }
+            let mut kept = 0usize;
+            for idx in 0..best_m {
+                if idx != drop_i {
+                    arena.selected[kept] = best_sel[idx];
+                    kept += 1;
+                }
+            }
+            arena.selected_count = kept;
+            let mut trial_st = best_st;
+            let _ = rebuild_overlay_exact(graph, gas_price, math, arena, &mut trial_st);
+            if trial_st.steps_used + 2 <= MAX_STEPS_PER_TX && trial_st.applied < trial_st.max_cycles && trial_st.resizes_left > 0 {
+                evaluated += post_freed_refill(graph, ctx, p, math, hy, arena, &mut trial_st, weth);
+            }
+            if arena.selected_count >= 2 {
+                let (oe2, _) = reoptimize_selected(graph, ctx, p, math, hy, arena, &mut trial_st, 0, 6, 4096);
+                evaluated += oe2;
+            }
+            evaluated += polish_unshared_exact(graph, ctx, p, math, arena);
+            if arena.selected_count >= 2 {
+                evaluated += polish_shared_exact::<M, false>(graph, ctx, p, math, arena);
+            }
+            let cur_full = exact_selected_net_full(graph, gas_price, math, arena, weth);
+            let cur_net = exact_selected_net(graph, gas_price, arena);
+            if cur_net > best_net && cur_full > best_full.saturating_add(struct_margin) {
+                best_sel = arena.selected;
+                best_m = arena.selected_count;
+                best_net = cur_net;
+                best_full = cur_full;
+                break;
+            } else {
+                arena.selected = best_sel;
+                arena.selected_count = best_m;
+                sync_overlay_exact(graph, math, arena);
+            }
+        }
+    }
+
+    // E. Strictly-monotonic extra fine/wide pairwise exact ratio polish.
+    if arena.selected_count >= 2 {
+        evaluated += polish_shared_exact::<M, true>(graph, ctx, p, math, arena);
+        let cur_full = exact_selected_net_full(graph, gas_price, math, arena, weth);
+        let cur_net = exact_selected_net(graph, gas_price, arena);
+        if cur_net <= best_net || cur_full <= best_full {
+            arena.selected = best_sel;
+            arena.selected_count = best_m;
+            sync_overlay_exact(graph, math, arena);
+        }
+    }
+    evaluated
+}
+
+#[inline(never)]
+#[cold]
+fn splice_interior_cycles<M: VenueMath>(
+    graph: &PoolGraph,
+    ctx: &PlanContext,
+    p: &StrategyParams,
+    math: &M,
+    hy: &HybridMath<'_, M>,
+    arena: &mut SearchArena,
+    st: &mut StackState,
+    weth: TokenId,
+) -> (u32, bool) {
+    const MAX_CANCEL_ROUNDS: usize = 3;
+    const MAX_CANCEL_ATTEMPTS: usize = 16;
+    const MAX_CROSS_ROUNDS: usize = 2;
+    const MAX_CROSS_ATTEMPTS: usize = 16;
+
+    let gas_price = ctx.base_fee_wei.saturating_add(ctx.priority_fee_wei);
+    let min_in = U256::from(p.min_trade_wei);
+    let max_in = ctx.max_flash_weth;
+    if max_in < min_in || arena.selected_count < 2 {
+        return (0, false);
+    }
+    let mut evals = 0u32;
+    let mut changed = false;
+
+    // Pass A: Opposing interior-edge cancellation (tier 0 = same pool, tier 1 = opposing token pair).
+    let mut attempts = 0usize;
+    'cancel: for _round in 0..MAX_CANCEL_ROUNDS {
+        if attempts >= MAX_CANCEL_ATTEMPTS || arena.selected_count < 2 {
+            break;
+        }
+        sync_overlay_exact(graph, math, arena);
+        let snap_sel = arena.selected;
+        let snap_m = arena.selected_count;
+        let snap_st = *st;
+        let snap_net = exact_selected_net(graph, gas_price, arena);
+        let refill_tol = (snap_net / 80).max(0);
+
+        for tier in 0..2usize {
+            for i in 0..snap_m {
+                let ci = snap_sel[i];
+                let li = ci.len as usize;
+                for j in (i + 1)..snap_m {
+                    let cj = snap_sel[j];
+                    let lj = cj.len as usize;
+                    for pi in 0..li {
+                        let ei = &graph.edges[ci.edges[pi] as usize];
+                        for qj in 0..lj {
+                            if attempts >= MAX_CANCEL_ATTEMPTS {
+                                break 'cancel;
+                            }
+                            // WETH-boundary opposing bridges are already covered by splice_weth_bridge_cycles.
+                            if (pi + 1 == li && qj == 0) || (pi == 0 && qj + 1 == lj) {
+                                continue;
+                            }
+                            let ej = &graph.edges[cj.edges[qj] as usize];
+                            if ei.from_token != ej.to_token || ei.to_token != ej.from_token {
+                                continue;
+                            }
+                            let same_pool = ei.pool_id == ej.pool_id;
+                            if (tier == 0 && !same_pool) || (tier == 1 && same_pool) {
+                                continue;
+                            }
+                            // c1 = ci[0..pi] + cj[qj+1..lj], c2 = cj[0..qj] + ci[pi+1..li]
+                            let len1 = pi + (lj - 1 - qj);
+                            let len2 = qj + (li - 1 - pi);
+                            let mut e1 = [0u16; MAX_HOPS];
+                            let mut v1 = false;
+                            if (2..=MAX_HOPS).contains(&len1) {
+                                let mut k = 0usize;
+                                for r in 0..pi {
+                                    e1[k] = ci.edges[r];
+                                    k += 1;
+                                }
+                                for r in (qj + 1)..lj {
+                                    e1[k] = cj.edges[r];
+                                    k += 1;
+                                }
+                                v1 = validate_simple_weth_cycle(graph, weth, &e1, len1, &snap_sel, snap_m, i, j);
+                            }
+                            let mut e2 = [0u16; MAX_HOPS];
+                            let mut v2 = false;
+                            if (2..=MAX_HOPS).contains(&len2) {
+                                let mut k = 0usize;
+                                for r in 0..qj {
+                                    e2[k] = cj.edges[r];
+                                    k += 1;
+                                }
+                                for r in (pi + 1)..li {
+                                    e2[k] = ci.edges[r];
+                                    k += 1;
+                                }
+                                v2 = validate_simple_weth_cycle(graph, weth, &e2, len2, &snap_sel, snap_m, i, j);
+                            }
+                            if !v1 && !v2 {
+                                continue;
+                            }
+                            if v1 && v2 && len1 == len2 {
+                                let mut same_c = true;
+                                for r in 0..len1 {
+                                    if e1[r] != e2[r] {
+                                        same_c = false;
+                                        break;
+                                    }
+                                }
+                                if same_c {
+                                    v2 = false;
+                                }
+                            }
+                            attempts += 1;
+
+                            let mut kept = 0usize;
+                            for idx in 0..snap_m {
+                                if idx != i && idx != j {
+                                    arena.selected[kept] = snap_sel[idx];
+                                    kept += 1;
+                                }
+                            }
+                            arena.selected_count = kept;
+                            let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                            let mut added = 0usize;
+                            if v1 && arena.selected_count < MAX_CYCLES_PER_PLAN && st.steps_used + len1 <= MAX_STEPS_PER_TX {
+                                if let Some(sz) = size_cycle(graph, &arena.overlay, math, &e1[..len1], min_in, max_in, p) {
+                                    evals += sz.evals;
+                                    if sz.profit > 0 {
+                                        let si = arena.selected_count;
+                                        arena.selected[si] = SelectedCycle {
+                                            len: len1 as u8,
+                                            edges: e1,
+                                            amount_in: sz.amount_in,
+                                            amount_out: sz.amount_out,
+                                        };
+                                        arena.selected_count += 1;
+                                        added += 1;
+                                        let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                                    }
+                                }
+                            }
+                            if v2 && arena.selected_count < MAX_CYCLES_PER_PLAN && st.steps_used + len2 <= MAX_STEPS_PER_TX {
+                                if let Some(sz) = size_cycle(graph, &arena.overlay, math, &e2[..len2], min_in, max_in, p) {
+                                    evals += sz.evals;
+                                    if sz.profit > 0 {
+                                        let si = arena.selected_count;
+                                        arena.selected[si] = SelectedCycle {
+                                            len: len2 as u8,
+                                            edges: e2,
+                                            amount_in: sz.amount_in,
+                                            amount_out: sz.amount_out,
+                                        };
+                                        arena.selected_count += 1;
+                                        added += 1;
+                                        let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                                    }
+                                }
+                            }
+                            if added > 0 {
+                                if arena.selected_count >= 2 {
+                                    let (oe, _) = reoptimize_selected(graph, ctx, p, math, hy, arena, st, 0, 8, 4096);
+                                    evals += oe;
+                                    let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                                }
+                                let mid_net = exact_selected_net(graph, gas_price, arena);
+                                if (mid_net > snap_net || (snap_st.steps_used >= 56 && mid_net >= snap_net.saturating_sub(refill_tol)))
+                                    && st.steps_used + 2 <= MAX_STEPS_PER_TX
+                                    && st.applied < st.max_cycles
+                                    && st.resizes_left > 0
+                                {
+                                    evals += post_freed_refill(graph, ctx, p, math, hy, arena, st, weth);
+                                    let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                                }
+                                if exact_selected_net(graph, gas_price, arena) > snap_net {
+                                    changed = true;
+                                    continue 'cancel;
+                                }
+                            }
+                            arena.selected = snap_sel;
+                            arena.selected_count = snap_m;
+                            *st = snap_st;
+                            sync_overlay_exact(graph, math, arena);
+                        }
+                    }
+                }
+            }
+        }
+        break;
+    }
+
+    // Pass B: 2-Opt interior-token crossover on pairs sharing a pool.
+    let mut cross_attempts = 0usize;
+    'cross: for _round in 0..MAX_CROSS_ROUNDS {
+        if cross_attempts >= MAX_CROSS_ATTEMPTS || arena.selected_count < 2 {
+            break;
+        }
+        sync_overlay_exact(graph, math, arena);
+        let snap_sel = arena.selected;
+        let snap_m = arena.selected_count;
+        let snap_st = *st;
+        let snap_net = exact_selected_net(graph, gas_price, arena);
+        let refill_tol = (snap_net / 100).max(0);
+
+        for i in 0..snap_m {
+            let ci = snap_sel[i];
+            let li = ci.len as usize;
+            if li < 3 {
+                continue;
+            }
+            for j in (i + 1)..snap_m {
+                let cj = snap_sel[j];
+                let lj = cj.len as usize;
+                if lj < 3 {
+                    continue;
+                }
+                let mut shares_pool = false;
+                'sp: for a in 0..li {
+                    let pa = graph.edges[ci.edges[a] as usize].pool_id;
+                    for b in 0..lj {
+                        if graph.edges[cj.edges[b] as usize].pool_id == pa {
+                            shares_pool = true;
+                            break 'sp;
+                        }
+                    }
+                }
+                if !shares_pool {
+                    continue;
+                }
+                for pi in 0..(li - 1) {
+                    let mid = graph.edges[ci.edges[pi] as usize].to_token;
+                    if mid == weth {
+                        continue;
+                    }
+                    for qj in 0..(lj - 1) {
+                        if cross_attempts >= MAX_CROSS_ATTEMPTS {
+                            break 'cross;
+                        }
+                        if graph.edges[cj.edges[qj] as usize].to_token != mid {
+                            continue;
+                        }
+                        let len1 = (pi + 1) + (lj - 1 - qj);
+                        let len2 = (qj + 1) + (li - 1 - pi);
+                        let mut e1 = [0u16; MAX_HOPS];
+                        let mut v1 = false;
+                        if (2..=MAX_HOPS).contains(&len1) {
+                            let mut k = 0usize;
+                            for r in 0..=pi {
+                                e1[k] = ci.edges[r];
+                                k += 1;
+                            }
+                            for r in (qj + 1)..lj {
+                                e1[k] = cj.edges[r];
+                                k += 1;
+                            }
+                            let eq_orig = (len1 == li && e1[..len1] == ci.edges[..li]) || (len1 == lj && e1[..len1] == cj.edges[..lj]);
+                            if !eq_orig {
+                                v1 = validate_simple_weth_cycle(graph, weth, &e1, len1, &snap_sel, snap_m, i, j);
+                            }
+                        }
+                        let mut e2 = [0u16; MAX_HOPS];
+                        let mut v2 = false;
+                        if (2..=MAX_HOPS).contains(&len2) {
+                            let mut k = 0usize;
+                            for r in 0..=qj {
+                                e2[k] = cj.edges[r];
+                                k += 1;
+                            }
+                            for r in (pi + 1)..li {
+                                e2[k] = ci.edges[r];
+                                k += 1;
+                            }
+                            let eq_orig = (len2 == li && e2[..len2] == ci.edges[..li]) || (len2 == lj && e2[..len2] == cj.edges[..lj]);
+                            if !eq_orig {
+                                v2 = validate_simple_weth_cycle(graph, weth, &e2, len2, &snap_sel, snap_m, i, j);
+                            }
+                        }
+                        if !v1 && !v2 {
+                            continue;
+                        }
+                        if v1 && v2 && len1 == len2 && e1[..len1] == e2[..len2] {
+                            v2 = false;
+                        }
+                        cross_attempts += 1;
+
+                        let mut kept = 0usize;
+                        for idx in 0..snap_m {
+                            if idx != i && idx != j {
+                                arena.selected[kept] = snap_sel[idx];
+                                kept += 1;
+                            }
+                        }
+                        arena.selected_count = kept;
+                        let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                        let mut added = 0usize;
+                        if v1 && arena.selected_count < MAX_CYCLES_PER_PLAN && st.steps_used + len1 <= MAX_STEPS_PER_TX {
+                            if let Some(sz) = size_cycle(graph, &arena.overlay, math, &e1[..len1], min_in, max_in, p) {
+                                evals += sz.evals;
+                                if sz.profit > 0 {
+                                    let si = arena.selected_count;
+                                    arena.selected[si] = SelectedCycle {
+                                        len: len1 as u8,
+                                        edges: e1,
+                                        amount_in: sz.amount_in,
+                                        amount_out: sz.amount_out,
+                                    };
+                                    arena.selected_count += 1;
+                                    added += 1;
+                                    let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                                }
+                            }
+                        }
+                        if v2 && arena.selected_count < MAX_CYCLES_PER_PLAN && st.steps_used + len2 <= MAX_STEPS_PER_TX {
+                            if let Some(sz) = size_cycle(graph, &arena.overlay, math, &e2[..len2], min_in, max_in, p) {
+                                evals += sz.evals;
+                                if sz.profit > 0 {
+                                    let si = arena.selected_count;
+                                    arena.selected[si] = SelectedCycle {
+                                        len: len2 as u8,
+                                        edges: e2,
+                                        amount_in: sz.amount_in,
+                                        amount_out: sz.amount_out,
+                                    };
+                                    arena.selected_count += 1;
+                                    added += 1;
+                                    let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                                }
+                            }
+                        }
+                        if added > 0 {
+                            if arena.selected_count >= 2 {
+                                let (oe, _) = reoptimize_selected(graph, ctx, p, math, hy, arena, st, 0, 6, 2048);
+                                evals += oe;
+                                let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                            }
+                            let mid_net = exact_selected_net(graph, gas_price, arena);
+                            if st.steps_used < snap_st.steps_used
+                                && (mid_net > snap_net || (snap_st.steps_used >= 56 && mid_net >= snap_net.saturating_sub(refill_tol)))
+                                && st.steps_used + 2 <= MAX_STEPS_PER_TX
+                                && st.applied < st.max_cycles
+                                && st.resizes_left > 0
+                            {
+                                evals += post_freed_refill(graph, ctx, p, math, hy, arena, st, weth);
+                                let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                            }
+                            if exact_selected_net(graph, gas_price, arena) > snap_net {
+                                changed = true;
+                                continue 'cross;
+                            }
+                        }
+                        arena.selected = snap_sel;
+                        arena.selected_count = snap_m;
+                        *st = snap_st;
+                        sync_overlay_exact(graph, math, arena);
+                    }
+                }
+            }
+        }
+        break;
+    }
+
+    if changed {
+        let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+    }
+    (evals, changed)
+}
+
+/// Strictly-monotonic 1-opt parallel-edge pool substitution (de-conflicting contested pools and
+/// upgrading individual legs) plus 2-to-1 direct-edge shortcut compression.
+/// Zero heap allocations; bounded attempts; commits strictly on exact_selected_net improvement.
+fn mutate_selected_legs<M: VenueMath>(
+    graph: &PoolGraph,
+    ctx: &PlanContext,
+    p: &StrategyParams,
+    math: &M,
+    hy: &HybridMath<'_, M>,
+    arena: &mut SearchArena,
+    st: &mut StackState,
+    weth: TokenId,
+) -> (u32, bool) {
+    const MAX_SUB_ROUNDS: usize = 4;
+    const MAX_SUB_ATTEMPTS: usize = 48;
+    const MAX_SHORT_ROUNDS: usize = 3;
+    const MAX_SHORT_ATTEMPTS: usize = 24;
+
+    let gas_price = ctx.base_fee_wei.saturating_add(ctx.priority_fee_wei);
+    let min_in = U256::from(p.min_trade_wei);
+    let max_in = ctx.max_flash_weth;
+    if max_in < min_in || arena.selected_count == 0 {
+        return (0, false);
+    }
+    let mut evals = 0u32;
+    let mut changed = false;
+
+    // Pass A: 1-Opt parallel-edge pool substitution (tier 0 = contested pools, tier 1 = uncontested).
+    let mut sub_attempts = 0usize;
+    'sub: for _round in 0..MAX_SUB_ROUNDS {
+        if sub_attempts >= MAX_SUB_ATTEMPTS || arena.selected_count == 0 {
+            break;
+        }
+        sync_overlay_exact(graph, math, arena);
+        let snap_sel = arena.selected;
+        let snap_m = arena.selected_count;
+        let snap_st = *st;
+        let snap_net = exact_selected_net(graph, gas_price, arena);
+
+        let mut pids = [PoolId(0); MAX_STEPS_PER_TX];
+        let mut puses = [0u8; MAX_STEPS_PER_TX];
+        let mut d = 0usize;
+        for i in 0..snap_m {
+            let c = snap_sel[i];
+            for q in 0..(c.len as usize) {
+                let pid = graph.edges[c.edges[q] as usize].pool_id;
+                let mut found = None;
+                for k in 0..d {
+                    if pids[k] == pid {
+                        found = Some(k);
+                        break;
+                    }
+                }
+                if let Some(k) = found {
+                    puses[k] = puses[k].saturating_add(1);
+                } else if d < MAX_STEPS_PER_TX {
+                    pids[d] = pid;
+                    puses[d] = 1;
+                    d += 1;
+                }
+            }
+        }
+        let pool_use_count = |pid: PoolId| -> u8 {
+            for k in 0..d {
+                if pids[k] == pid {
+                    return puses[k];
+                }
+            }
+            0
+        };
+
+        for tier in 0..2usize {
+            for i in 0..snap_m {
+                let ci = snap_sel[i];
+                let len = ci.len as usize;
+                let mut cycle_shares = false;
+                for q in 0..len {
+                    if pool_use_count(graph.edges[ci.edges[q] as usize].pool_id) >= 2 {
+                        cycle_shares = true;
+                        break;
+                    }
+                }
+                for q in 0..len {
+                    if sub_attempts >= MAX_SUB_ATTEMPTS {
+                        break 'sub;
+                    }
+                    let orig_ei = ci.edges[q];
+                    let e_old = graph.edges[orig_ei as usize];
+                    let u = e_old.from_token;
+                    let v = e_old.to_token;
+                    let old_pid = e_old.pool_id;
+                    let contested = pool_use_count(old_pid) >= 2;
+                    if (tier == 0 && !contested) || (tier == 1 && contested) {
+                        continue;
+                    }
+                    let k_alt = if contested { 4usize } else { 2usize };
+
+                    let mut best_e = [NO_EDGE; 4];
+                    let mut best_c = [INF; 4];
+                    for &ei in graph.outgoing_edges(u) {
+                        let e = &graph.edges[ei as usize];
+                        if e.to_token != v || e.pool_id == old_pid {
+                            continue;
+                        }
+                        let mut in_cycle = false;
+                        for r in 0..len {
+                            if r != q && graph.edges[ci.edges[r] as usize].pool_id == e.pool_id {
+                                in_cycle = true;
+                                break;
+                            }
+                        }
+                        if in_cycle {
+                            continue;
+                        }
+                        let pool = pool_state(graph, &arena.overlay, e.pool_id);
+                        if !pool.active {
+                            continue;
+                        }
+                        let c = hy.spot_neg_log_rate(pool, e);
+                        if !c.is_finite() || c >= DEAD_EDGE_COST {
+                            continue;
+                        }
+                        let mut same_slot = None;
+                        for s in 0..k_alt {
+                            if best_e[s] != NO_EDGE && graph.edges[best_e[s] as usize].pool_id == e.pool_id {
+                                same_slot = Some(s);
+                                break;
+                            }
+                        }
+                        if let Some(ss) = same_slot {
+                            if c < best_c[ss] {
+                                best_e[ss] = ei;
+                                best_c[ss] = c;
+                                let mut s = ss;
+                                while s > 0 && best_c[s] < best_c[s - 1] {
+                                    best_c.swap(s, s - 1);
+                                    best_e.swap(s, s - 1);
+                                    s -= 1;
+                                }
+                            }
+                        } else if c < best_c[k_alt - 1] {
+                            best_e[k_alt - 1] = ei;
+                            best_c[k_alt - 1] = c;
+                            let mut s = k_alt - 1;
+                            while s > 0 && best_c[s] < best_c[s - 1] {
+                                best_c.swap(s, s - 1);
+                                best_e.swap(s, s - 1);
+                                s -= 1;
+                            }
+                        }
+                    }
+
+                    for s in 0..k_alt {
+                        let alt_ei = best_e[s];
+                        if alt_ei == NO_EDGE || sub_attempts >= MAX_SUB_ATTEMPTS {
+                            break;
+                        }
+                        let mut cand_edges = ci.edges;
+                        cand_edges[q] = alt_ei;
+                        if !validate_simple_weth_cycle(graph, weth, &cand_edges, len, &snap_sel, snap_m, i, usize::MAX) {
+                            continue;
+                        }
+                        sub_attempts += 1;
+
+                        let alt_pid = graph.edges[alt_ei as usize].pool_id;
+                        let alt_shared = pool_use_count(alt_pid) > 0;
+
+                        let mut kept = 0usize;
+                        for idx in 0..snap_m {
+                            if idx != i {
+                                arena.selected[kept] = snap_sel[idx];
+                                kept += 1;
+                            }
+                        }
+                        arena.selected_count = kept;
+                        let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                        if arena.selected_count < MAX_CYCLES_PER_PLAN && st.steps_used + len <= MAX_STEPS_PER_TX {
+                            if let Some(sz) = size_cycle(graph, &arena.overlay, math, &cand_edges[..len], min_in, max_in, p) {
+                                evals += sz.evals;
+                                if sz.profit > 0 {
+                                    let si = arena.selected_count;
+                                    arena.selected[si] = SelectedCycle {
+                                        len: len as u8,
+                                        edges: cand_edges,
+                                        amount_in: sz.amount_in,
+                                        amount_out: sz.amount_out,
+                                    };
+                                    arena.selected_count += 1;
+                                    let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                                    if arena.selected_count >= 2 && (cycle_shares || alt_shared) {
+                                        let (oe, _) = reoptimize_selected(graph, ctx, p, math, hy, arena, st, 0, 5, 2048);
+                                        evals += oe;
+                                        let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                                    }
+                                    if exact_selected_net(graph, gas_price, arena) > snap_net {
+                                        changed = true;
+                                        continue 'sub;
+                                    }
+                                }
+                            }
+                        }
+                        arena.selected = snap_sel;
+                        arena.selected_count = snap_m;
+                        *st = snap_st;
+                        sync_overlay_exact(graph, math, arena);
+                    }
+                }
+            }
+        }
+        break;
+    }
+
+    // Pass B: 2-to-1 direct-edge shortcut compression (saves 1 step + intermediate fee/gas).
+    let mut short_attempts = 0usize;
+    'short: for _round in 0..MAX_SHORT_ROUNDS {
+        if short_attempts >= MAX_SHORT_ATTEMPTS || arena.selected_count == 0 {
+            break;
+        }
+        sync_overlay_exact(graph, math, arena);
+        let snap_sel = arena.selected;
+        let snap_m = arena.selected_count;
+        let snap_st = *st;
+        let snap_net = exact_selected_net(graph, gas_price, arena);
+        let refill_tol = (snap_net / 120).max(0);
+
+        for i in 0..snap_m {
+            let ci = snap_sel[i];
+            let len = ci.len as usize;
+            if len < 3 {
+                continue;
+            }
+            for q in 0..(len - 1) {
+                if short_attempts >= MAX_SHORT_ATTEMPTS {
+                    break 'short;
+                }
+                let u = graph.edges[ci.edges[q] as usize].from_token;
+                let v = graph.edges[ci.edges[q + 1] as usize].to_token;
+                if u == v {
+                    continue;
+                }
+                let mut best_e = [NO_EDGE; 2];
+                let mut best_c = [INF; 2];
+                for &ei in graph.outgoing_edges(u) {
+                    let e = &graph.edges[ei as usize];
+                    if e.to_token != v {
+                        continue;
+                    }
+                    let mut in_rem = false;
+                    for r in 0..len {
+                        if r != q && r != q + 1 && graph.edges[ci.edges[r] as usize].pool_id == e.pool_id {
+                            in_rem = true;
+                            break;
+                        }
+                    }
+                    if in_rem {
+                        continue;
+                    }
+                    let pool = pool_state(graph, &arena.overlay, e.pool_id);
+                    if !pool.active {
+                        continue;
+                    }
+                    let c = hy.spot_neg_log_rate(pool, e);
+                    if !c.is_finite() || c >= DEAD_EDGE_COST {
+                        continue;
+                    }
+                    if c < best_c[0] {
+                        if best_e[0] != NO_EDGE && graph.edges[best_e[0] as usize].pool_id != e.pool_id {
+                            best_e[1] = best_e[0];
+                            best_c[1] = best_c[0];
+                        }
+                        best_e[0] = ei;
+                        best_c[0] = c;
+                    } else if c < best_c[1] && (best_e[0] == NO_EDGE || graph.edges[best_e[0] as usize].pool_id != e.pool_id) {
+                        best_e[1] = ei;
+                        best_c[1] = c;
+                    }
+                }
+                for s in 0..2usize {
+                    let dir_ei = best_e[s];
+                    if dir_ei == NO_EDGE || short_attempts >= MAX_SHORT_ATTEMPTS {
+                        break;
+                    }
+                    let slen = len - 1;
+                    let mut sedges = [0u16; MAX_HOPS];
+                    let mut k = 0usize;
+                    for r in 0..q {
+                        sedges[k] = ci.edges[r];
+                        k += 1;
+                    }
+                    sedges[k] = dir_ei;
+                    k += 1;
+                    for r in (q + 2)..len {
+                        sedges[k] = ci.edges[r];
+                        k += 1;
+                    }
+                    if !validate_simple_weth_cycle(graph, weth, &sedges, slen, &snap_sel, snap_m, i, usize::MAX) {
+                        continue;
+                    }
+                    short_attempts += 1;
+
+                    let mut kept = 0usize;
+                    for idx in 0..snap_m {
+                        if idx != i {
+                            arena.selected[kept] = snap_sel[idx];
+                            kept += 1;
+                        }
+                    }
+                    arena.selected_count = kept;
+                    let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                    if arena.selected_count < MAX_CYCLES_PER_PLAN && st.steps_used + slen <= MAX_STEPS_PER_TX {
+                        if let Some(sz) = size_cycle(graph, &arena.overlay, math, &sedges[..slen], min_in, max_in, p) {
+                            evals += sz.evals;
+                            if sz.profit > 0 {
+                                let si = arena.selected_count;
+                                arena.selected[si] = SelectedCycle {
+                                    len: slen as u8,
+                                    edges: sedges,
+                                    amount_in: sz.amount_in,
+                                    amount_out: sz.amount_out,
+                                };
+                                arena.selected_count += 1;
+                                let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                                if arena.selected_count >= 2 {
+                                    let (oe, _) = reoptimize_selected(graph, ctx, p, math, hy, arena, st, 0, 5, 2048);
+                                    evals += oe;
+                                    let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                                }
+                                let mid_net = exact_selected_net(graph, gas_price, arena);
+                                if (mid_net > snap_net || (snap_st.steps_used >= 56 && mid_net >= snap_net.saturating_sub(refill_tol)))
+                                    && st.steps_used + 2 <= MAX_STEPS_PER_TX
+                                    && st.applied < st.max_cycles
+                                    && st.resizes_left > 0
+                                {
+                                    evals += post_freed_refill(graph, ctx, p, math, hy, arena, st, weth);
+                                    let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                                }
+                                if exact_selected_net(graph, gas_price, arena) > snap_net {
+                                    changed = true;
+                                    continue 'short;
+                                }
+                            }
+                        }
+                    }
+                    arena.selected = snap_sel;
+                    arena.selected_count = snap_m;
+                    *st = snap_st;
+                    sync_overlay_exact(graph, math, arena);
+                }
+            }
+        }
+        break;
+    }
+
+    if changed {
+        let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+    }
+    (evals, changed)
+}
+
 /// Strictly-monotonic exact-marginal pruning & tail-replacement LNS pass.
 /// Computes leave-one-out exact_selected_net (including warm/cold EIP-2929 & crossed-tick gas)
 /// for every selected cycle: prunes net-negative drag cycles, then tests replacing the true
@@ -4573,7 +5710,7 @@ fn post_freed_refill<M: VenueMath>(
     evals
 }
 
-fn polish_shared_exact<M: VenueMath>(
+fn polish_shared_exact<M: VenueMath, const FINE_EXTRA: bool>(
     graph: &PoolGraph,
     ctx: &PlanContext,
     p: &StrategyParams,
@@ -4582,13 +5719,20 @@ fn polish_shared_exact<M: VenueMath>(
 ) -> u32 {
     const EXACT_PM: [u64; 18] = [750, 850, 920, 950, 970, 985, 992, 996, 998, 1002, 1004, 1008, 1015, 1030, 1050, 1080, 1150, 1250];
     const EXACT_ULTRA_PM: [u64; 6] = [995, 997, 999, 1001, 1003, 1005];
-    const EXACT_PAIR: [(u64, u64); 12] = [
-        (104, 96), (96, 104),
-        (110, 90), (90, 110),
-        (115, 85), (85, 115),
-        (120, 80), (80, 120),
-        (102, 98), (98, 102),
-        (103, 103), (97, 97),
+    const EXACT_PAIR_BASE: [(u64, u64); 12] = [
+        (1040, 960), (960, 1040),
+        (1100, 900), (900, 1100),
+        (1150, 850), (850, 1150),
+        (1200, 800), (800, 1200),
+        (1020, 980), (980, 1020),
+        (1030, 1030), (970, 970),
+    ];
+    const EXACT_PAIR_EXTRA: [(u64, u64); 10] = [
+        (1005, 995), (995, 1005),
+        (1010, 990), (990, 1010),
+        (1070, 930), (930, 1070),
+        (1350, 650), (650, 1350),
+        (1500, 500), (500, 1500),
     ];
     let m = arena.selected_count;
     if m < 2 {
@@ -4680,7 +5824,9 @@ fn polish_shared_exact<M: VenueMath>(
 
     let mut evals = 0u32;
     let mut any_changed = false;
-    for sweep in 0..3usize {
+    let max_sweeps = if FINE_EXTRA { 1usize } else { 3usize };
+    let pair_list: &[(u64, u64)] = if FINE_EXTRA { &EXACT_PAIR_EXTRA } else { &EXACT_PAIR_BASE };
+    for sweep in 0..max_sweeps {
         let mut pm = shared_comp;
         while pm != 0 {
             let k = pm.trailing_zeros() as usize;
@@ -4964,9 +6110,9 @@ fn polish_shared_exact<M: VenueMath>(
                         let mut p_best_xi = base_xi;
                         let mut p_best_xj = base_xj;
                         let mut p_best_val = best_val;
-                        for &(ni, nj) in &EXACT_PAIR {
-                            let cxi = (base_xi.saturating_mul(U256::from(ni)) / U256::from(100u64)).clamp(min_in, max_in);
-                            let cxj = (base_xj.saturating_mul(U256::from(nj)) / U256::from(100u64)).clamp(min_in, max_in);
+                        for &(ni, nj) in pair_list {
+                            let cxi = (base_xi.saturating_mul(U256::from(ni)) / U256::from(1000u64)).clamp(min_in, max_in);
+                            let cxj = (base_xj.saturating_mul(U256::from(nj)) / U256::from(1000u64)).clamp(min_in, max_in);
                             if cxi == p_best_xi && cxj == p_best_xj {
                                 continue;
                             }
