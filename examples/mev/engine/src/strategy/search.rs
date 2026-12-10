@@ -356,7 +356,7 @@ pub fn plan<M: VenueMath>(
             // - Subsequent rounds: spot discovery with dirty-edge repricing fills remaining steps to MAX_STEPS_PER_TX.
             let step_bound = st.max_cycles * 4 > MAX_STEPS_PER_TX;
             let base_dens = if step_bound { 24 } else { 44 };
-            evaluated += run_search_passes(graph, ctx, &p, math, &hy, arena, &mut st, weth, step_bound, base_dens);
+            evaluated += run_search_passes(graph, ctx, &p, math, &hy, arena, &mut st, weth, step_bound, base_dens, 6);
             if step_bound && arena.selected_count >= 2 {
                 let mut total_gross = U256::ZERO;
                 for i in 0..arena.selected_count {
@@ -368,10 +368,11 @@ pub fn plan<M: VenueMath>(
                 let high_val = total_gross >= U256::from(500_000_000_000_000_000u128);
                 let big_val = total_gross >= U256::from(2_000_000_000_000_000_000u128);
                 if big_val || (high_val && st.steps_used >= 52) {
-                    evaluated += try_alt_ordering(graph, ctx, &p, math, &hy, arena, &mut st, weth, 0);
+                    evaluated += try_alt_ordering(graph, ctx, &p, math, &hy, arena, &mut st, weth, 0, 6);
                 }
                 if big_val {
-                    evaluated += try_alt_ordering(graph, ctx, &p, math, &hy, arena, &mut st, weth, MAX_STEPS_PER_TX);
+                    evaluated += try_alt_ordering(graph, ctx, &p, math, &hy, arena, &mut st, weth, MAX_STEPS_PER_TX, 6);
+                    evaluated += try_alt_ordering(graph, ctx, &p, math, &hy, arena, &mut st, weth, base_dens, 8);
                 }
                 let capped = st.steps_used >= 52;
                 if arena.selected_count >= 5 && ((capped && high_val) || big_val) {
@@ -2332,6 +2333,7 @@ fn run_search_passes<M: VenueMath>(
     weth: TokenId,
     step_bound: bool,
     density_from_steps: usize,
+    base_bcap: u8,
 ) -> u32 {
     const ROUND0_SCALES_DEEP: [(u128, u128); 4] = [(300, 1), (100, 1), (25, 1), (5, 1)];
     const ROUND0_SCALES_STD: [(u128, u128); 2] = [(25, 1), (5, 1)];
@@ -2362,7 +2364,7 @@ fn run_search_passes<M: VenueMath>(
         let is_spot_pass = pass >= 1 && !is_post_scale_pass && !is_mid_scale_pass;
         let use_diverse_spot = force_diverse_spot && is_spot_pass;
         force_diverse_spot = false;
-        let bucket_cap: u8 = if step_bound && (!is_spot_pass || use_diverse_spot) { 6 } else { 0 };
+        let bucket_cap: u8 = if step_bound && (!is_spot_pass || use_diverse_spot) { base_bcap } else { 0 };
         let had_touched = ctx.touched_count > 0 || arena.dirty_count > 0;
         arena.cands.reset_with_bucket_cap(p.max_candidates as usize, bucket_cap);
         for i in 0..arena.dirty_count {
@@ -2507,7 +2509,7 @@ fn run_search_passes<M: VenueMath>(
         {
             const REFILL_SCALES: [(u128, u128); 4] = [(25, 1), (5, 1), (1, 1), (1, 4)];
             let refill_rounds = if deep_room_refill || cap_evict_refill || freed_steps { 2usize } else { 1usize };
-            let refill_bcap: u8 = if deep_room_refill || cap_evict_refill { 6 } else { 0 };
+            let refill_bcap: u8 = if deep_room_refill || cap_evict_refill { base_bcap } else { 0 };
             for refill in 0..refill_rounds {
                 let had_touched = ctx.touched_count > 0 || arena.dirty_count > 0;
                 arena.cands.reset_with_bucket_cap(p.max_candidates as usize, refill_bcap);
@@ -2587,6 +2589,7 @@ fn try_alt_ordering<M: VenueMath>(
     st: &mut StackState,
     weth: TokenId,
     alt_density_from: usize,
+    alt_bcap: u8,
 ) -> u32 {
     let gas_price = ctx.base_fee_wei.saturating_add(ctx.priority_fee_wei);
     let saved_sel = arena.selected;
@@ -2603,7 +2606,7 @@ fn try_alt_ordering<M: VenueMath>(
         max_cycles: p.max_cycles_per_tx as usize,
         epoch: saved_st.epoch.saturating_add(1),
     };
-    let evals = run_search_passes(graph, ctx, p, math, hy, arena, &mut alt_st, weth, true, alt_density_from);
+    let evals = run_search_passes(graph, ctx, p, math, hy, arena, &mut alt_st, weth, true, alt_density_from, alt_bcap);
 
     let alt_net = exact_selected_net(graph, gas_price, arena);
     if alt_net > saved_net {
@@ -2643,29 +2646,40 @@ fn lns_polish_step_capped<M: VenueMath>(
     const LNS_SCALES_BIG: [(u128, u128); 4] = [(100, 1), (25, 1), (5, 1), (1, 1)];
     const LNS_SCALES_STD: [(u128, u128); 3] = [(25, 1), (5, 1), (1, 1)];
     const LNS_SCALES_R1: [(u128, u128); 2] = [(1, 1), (1, 4)];
-    const LNS_MOVES_CAPPED: [(usize, RuinKind, usize); 9] = [
-        (16, RuinKind::LowDensity, 0),
-        (28, RuinKind::LowDensity, 0),
-        (20, RuinKind::HotPool, 0),
-        (18, RuinKind::LongOnly, 0),
-        (20, RuinKind::Contested, 0),
-        (16, RuinKind::GrossWorst, 0),
-        (24, RuinKind::LowDensity, MAX_STEPS_PER_TX),
-        (20, RuinKind::HotPool2, 0),
-        (36, RuinKind::LowDensity, 0),
+    const LNS_MOVES_CAPPED: [(usize, RuinKind, usize, u8); 9] = [
+        (16, RuinKind::LowDensity, 0, 6),
+        (28, RuinKind::LowDensity, 0, 6),
+        (20, RuinKind::HotPool, 0, 6),
+        (18, RuinKind::LongOnly, 0, 6),
+        (20, RuinKind::Contested, 0, 6),
+        (16, RuinKind::GrossWorst, 0, 6),
+        (24, RuinKind::LowDensity, MAX_STEPS_PER_TX, 6),
+        (20, RuinKind::HotPool2, 0, 6),
+        (36, RuinKind::LowDensity, 0, 6),
     ];
-    const LNS_MOVES_OPEN: [(usize, RuinKind, usize); 4] = [
-        (20, RuinKind::Contested, 0),
-        (24, RuinKind::HotPool, 0),
-        (20, RuinKind::GrossWorst, MAX_STEPS_PER_TX),
-        (20, RuinKind::HotPool2, 0),
+    const LNS_MOVES_OPEN: [(usize, RuinKind, usize, u8); 4] = [
+        (20, RuinKind::Contested, 0, 6),
+        (24, RuinKind::HotPool, 0, 6),
+        (20, RuinKind::GrossWorst, MAX_STEPS_PER_TX, 6),
+        (20, RuinKind::HotPool2, 0, 6),
     ];
 
-    const LNS_MOVES_CAPPED_PASS2: [(usize, RuinKind, usize); 4] = [
-        (16, RuinKind::LowDensity, 0),
-        (20, RuinKind::HotPool, 0),
-        (20, RuinKind::HotPool2, 0),
-        (24, RuinKind::Contested, 0),
+    const LNS_MOVES_CAPPED_PASS2: [(usize, RuinKind, usize, u8); 4] = [
+        (16, RuinKind::LowDensity, 0, 6),
+        (20, RuinKind::HotPool, 0, 6),
+        (20, RuinKind::HotPool2, 0, 6),
+        (24, RuinKind::Contested, 0, 6),
+    ];
+    // Strictly monotonic wider-bucket polish appended after the proven bucket_cap=6 passes.
+    const LNS_MOVES_CAPPED_WIDE: [(usize, RuinKind, usize, u8); 4] = [
+        (20, RuinKind::HotPool, 0, 8),
+        (28, RuinKind::LowDensity, 0, 8),
+        (20, RuinKind::Contested, 0, 8),
+        (20, RuinKind::HotPool2, 0, 8),
+    ];
+    const LNS_MOVES_OPEN_WIDE: [(usize, RuinKind, usize, u8); 2] = [
+        (20, RuinKind::Contested, 0, 8),
+        (24, RuinKind::HotPool, 0, 8),
     ];
 
     let gas_price = ctx.base_fee_wei.saturating_add(ctx.priority_fee_wei);
@@ -2679,23 +2693,33 @@ fn lns_polish_step_capped<M: VenueMath>(
     let mut last_won = true;
     let mut any_improved = false;
 
-    let max_outer = if step_capped { 3usize } else { 1usize };
-    for outer in 0..max_outer {
-        if outer >= 1 {
-            if !any_improved || best_net.saturating_sub(prev_pass_net) < 1_000_000_000_000_000 {
-                break;
+    let wide_outer = if step_capped { 3usize } else { 1usize };
+    let mut base_done = false;
+    for outer in 0..=wide_outer {
+        let is_wide = outer == wide_outer;
+        if !is_wide {
+            if base_done {
+                continue;
             }
-            prev_pass_net = best_net;
+            if outer >= 1 {
+                if !any_improved || best_net.saturating_sub(prev_pass_net) < 1_000_000_000_000_000 {
+                    base_done = true;
+                    continue;
+                }
+                prev_pass_net = best_net;
+            }
         }
-        let moves: &[(usize, RuinKind, usize)] = if outer >= 1 {
+        let moves: &[(usize, RuinKind, usize, u8)] = if is_wide {
+            if step_capped { &LNS_MOVES_CAPPED_WIDE } else { &LNS_MOVES_OPEN_WIDE }
+        } else if outer >= 1 {
             &LNS_MOVES_CAPPED_PASS2
         } else if step_capped {
             &LNS_MOVES_CAPPED
         } else {
             &LNS_MOVES_OPEN
         };
-    for (mi, &(target_free, kind, dens_from)) in moves.iter().enumerate() {
-        if outer == 0 && step_capped && mi == moves.len() - 1 && !any_improved {
+    for (mi, &(target_free, kind, dens_from, lns_bcap)) in moves.iter().enumerate() {
+        if !is_wide && outer == 0 && step_capped && mi == moves.len() - 1 && !any_improved {
             break;
         }
         if best_m < 4 {
@@ -2862,7 +2886,7 @@ fn lns_polish_step_capped<M: VenueMath>(
                 break;
             }
             let had_touched = ctx.touched_count > 0 || arena.dirty_count > 0;
-            arena.cands.reset_with_bucket_cap(p.max_candidates as usize, 6);
+            arena.cands.reset_with_bucket_cap(p.max_candidates as usize, lns_bcap);
             for i in 0..arena.dirty_count {
                 arena.touched_mark[arena.dirty_pools[i].0 as usize] = true;
             }
@@ -2943,21 +2967,31 @@ fn lns_polish_step_capped<M: VenueMath>(
         let (oe, _) = reoptimize_selected(graph, ctx, p, math, hy, arena, st, 0, 10, 8192);
         evals += oe;
     }
-    // If final re-optimization freed steps (or left >= 2 unused steps), run one bounded refill pass.
-    if st.steps_used + 2 <= MAX_STEPS_PER_TX && st.applied < st.max_cycles && st.resizes_left > 0 {
+    // Post-LNS bounded refill / knapsack-evict top-up (covers both unused steps and step-63/64 swaps).
+    if (st.steps_used + 2 <= MAX_STEPS_PER_TX || any_improved || step_capped)
+        && st.applied < st.max_cycles
+        && st.resizes_left > 0
+    {
+        const TOPUP_SCALES: [(u128, u128); 4] = [(25, 1), (5, 1), (1, 1), (1, 4)];
         let snap_sel = arena.selected;
         let snap_m = arena.selected_count;
         let snap_st = *st;
         let snap_net = exact_selected_net(graph, gas_price, arena);
         let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
         let had_touched = ctx.touched_count > 0 || arena.dirty_count > 0;
-        arena.cands.reset_with_bucket_cap(p.max_candidates as usize, 6);
+        arena.cands.reset_with_bucket_cap(p.max_candidates as usize, 8);
         for i in 0..arena.dirty_count {
             arena.touched_mark[arena.dirty_pools[i].0 as usize] = true;
         }
-        reprice_at_scale(graph, hy, arena, 1, 1, false);
-        if !(p.spfa_gate && spfa_converged(graph, arena)) {
-            search_candidates(graph, hy, p, arena, weth, had_touched, 1u8);
+        let mut eff_s: (u128, u128) = (0, 0);
+        for &(sn, sd) in &TOPUP_SCALES {
+            let only_overlay = eff_s == (sn, sd);
+            reprice_at_scale(graph, hy, arena, sn, sd, only_overlay);
+            eff_s = (sn, sd);
+            let probe_mode = if sn <= 2 * sd { 1u8 } else { 0u8 };
+            if !(p.spfa_gate && spfa_converged(graph, arena)) {
+                search_candidates(graph, hy, p, arena, weth, had_touched, probe_mode);
+            }
         }
         for e in 0..graph.edge_count {
             arena.eff[e] = graph.edges[e].neg_log_rate;
