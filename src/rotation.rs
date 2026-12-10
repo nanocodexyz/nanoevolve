@@ -51,13 +51,16 @@ pub enum Strategy {
 
 impl ToJson for Strategy {
     fn to_json(&self) -> Value {
-        Value::String(match self {
-            Strategy::Evolve => "evolve",
-            Strategy::Reflective => "reflective",
-            Strategy::Rewrite => "rewrite",
-            Strategy::Crossover => "crossover",
-            Strategy::Autotune => "autotune",
-        }.to_owned())
+        Value::String(
+            match self {
+                Strategy::Evolve => "evolve",
+                Strategy::Reflective => "reflective",
+                Strategy::Rewrite => "rewrite",
+                Strategy::Crossover => "crossover",
+                Strategy::Autotune => "autotune",
+            }
+            .to_owned(),
+        )
     }
 }
 
@@ -216,12 +219,7 @@ impl ToJson for Win {
 impl FromJson for Win {
     fn from_json(v: &Value) -> crate::Result<Self> {
         let mut r = ObjReader::new(v, "win")?;
-        let w = Win {
-            program: r.req("program")?,
-            optimizer: r.req("optimizer")?,
-            score: r.req("score")?,
-            previous: r.req("previous")?,
-        };
+        let w = Win { program: r.req("program")?, optimizer: r.req("optimizer")?, score: r.req("score")?, previous: r.req("previous")? };
         Ok(w)
     }
 }
@@ -284,20 +282,12 @@ pub fn step(cfg: &RotationConfig, state: &mut State, recs: &[Rec], wave_slots: u
     if let Some(e) = current {
         let epoch_recs = in_epoch(e);
         let epoch_best = best_of(epoch_recs.iter().copied()).map_or(e.start_best, |b| b.1);
-        let gain_pct = if e.start_best.is_finite() && e.start_best > 0.0 {
-            100.0 * (epoch_best - e.start_best) / e.start_best.abs()
-        } else {
-            0.0
-        };
+        let gain_pct = if e.start_best.is_finite() && e.start_best > 0.0 { 100.0 * (epoch_best - e.start_best) / e.start_best.abs() } else { 0.0 };
         let window = if cfg.plateau_window > 0 { cfg.plateau_window } else { wave_slots.max(1) };
         let recent = epoch_recs.iter().rev().take(window).copied().collect::<Vec<_>>();
         let recent_best = best_of(recent.iter().copied()).map(|b| b.1);
-        let plateau = recent_best.map_or(false, |rb| {
-            let gain = if e.start_best.is_finite() && e.start_best > 0.0 {
-                100.0 * (rb - e.start_best) / e.start_best.abs()
-            } else {
-                0.0
-            };
+        let plateau = recent_best.is_some_and(|rb| {
+            let gain = if e.start_best.is_finite() && e.start_best > 0.0 { 100.0 * (rb - e.start_best) / e.start_best.abs() } else { 0.0 };
             gain < cfg.plateau_pct && epoch_recs.len() >= window
         });
         let slice_done = epoch_recs.len() >= cfg.slice_evals;
@@ -325,24 +315,26 @@ pub fn step(cfg: &RotationConfig, state: &mut State, recs: &[Rec], wave_slots: u
         } else {
             // Epoch still running.
             let opt = cfg.optimizers.iter().find(|o| o.name == e_optimizer).cloned();
-            return opt.map_or(Decision::Stop { reason: "current optimizer not found".into() }, |o| Decision::Run { optimizer: o, fresh: false, reason: "epoch in progress".into() });
+            return opt.map_or(Decision::Stop { reason: "current optimizer not found".into() }, |o| Decision::Run {
+                optimizer: o,
+                fresh: false,
+                reason: "epoch in progress".into(),
+            });
         }
     }
     if state.stuck.len() >= cfg.optimizers.len() {
-        let reason = "all optimizers stuck at current best".into();
-        state.stopped = Some(reason);
-        return Decision::Stop { reason: state.stopped.clone().unwrap() };
+        let reason: String = "all optimizers stuck at current best".into();
+        state.stopped = Some(reason.clone());
+        return Decision::Stop { reason };
     }
     let last_opt = state.epochs.last().map(|e| e.optimizer.clone()).unwrap_or_default();
     let wins_of = |name: &str| state.wins.iter().filter(|w| w.optimizer == name).count();
-    let next = cfg.optimizers.iter()
-        .filter(|o| !state.stuck.contains(&o.name) && o.name != last_opt)
-        .max_by_key(|o| wins_of(&o.name));
-    let next = next.or_else(|| cfg.optimizers.iter().filter(|o| !state.stuck.contains(&o.name)).next());
+    let next = cfg.optimizers.iter().filter(|o| !state.stuck.contains(&o.name) && o.name != last_opt).max_by_key(|o| wins_of(&o.name));
+    let next = next.or_else(|| cfg.optimizers.iter().find(|o| !state.stuck.contains(&o.name)));
     let Some(opt) = next.cloned() else {
-        let reason = "no available optimizer".into();
-        state.stopped = Some(reason);
-        return Decision::Stop { reason: state.stopped.clone().unwrap() };
+        let reason: String = "no available optimizer".into();
+        state.stopped = Some(reason.clone());
+        return Decision::Stop { reason };
     };
     let (fresh_id, fresh_best) = best_of(recs.iter()).unwrap_or((0, f64::NEG_INFINITY));
     let reason = format!("starting new epoch for {}", opt.name);
@@ -362,13 +354,7 @@ pub fn summary(state: &State) -> String {
         s += &format!("stopped: {r}\n");
     }
     for e in &state.epochs {
-        s += &format!(
-            "- epoch {}: best {:.4} from #{} {}\n",
-            e.optimizer,
-            e.start_best,
-            e.start_best_id,
-            e.closed.as_deref().map_or("(running)", |c| c)
-        );
+        s += &format!("- epoch {}: best {:.4} from #{} {}\n", e.optimizer, e.start_best, e.start_best_id, e.closed.as_deref().map_or("(running)", |c| c));
     }
     if !state.stuck.is_empty() {
         s += &format!("stuck: {}\n", state.stuck.join(", "));
@@ -383,18 +369,28 @@ mod tests {
     fn cfg2() -> RotationConfig {
         RotationConfig {
             optimizers: vec![
-                Optimizer { name: "a".into(), model: String::new(), thinking: "high".into(), harness: String::new(), strategy: Strategy::Evolve, inherit_history: true },
-                Optimizer { name: "b".into(), model: String::new(), thinking: "high".into(), harness: String::new(), strategy: Strategy::Rewrite, inherit_history: false },
+                Optimizer {
+                    name: "a".into(),
+                    model: String::new(),
+                    thinking: "high".into(),
+                    harness: String::new(),
+                    strategy: Strategy::Evolve,
+                    inherit_history: true,
+                },
+                Optimizer {
+                    name: "b".into(),
+                    model: String::new(),
+                    thinking: "high".into(),
+                    harness: String::new(),
+                    strategy: Strategy::Rewrite,
+                    inherit_history: false,
+                },
             ],
             plateau_pct: 1.0,
             plateau_window: 2,
             slice_evals: 4,
             budget_evals: 20,
         }
-    }
-
-    fn rec(id: usize, optimizer: &str, ok: bool, score: f64) -> Rec {
-        Rec { id, optimizer: optimizer.into(), ok, score }
     }
 
     #[test]

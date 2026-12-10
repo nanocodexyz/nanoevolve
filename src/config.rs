@@ -6,7 +6,12 @@
 //! (harness/), and every evaluation runs from that copy: mutation agents edit worktrees, never the
 //! harness, and the copy is hashed so a change to it during a wave is caught.
 
-use crate::{Result, guard, json::{FromJson, ObjReader, Value}, prefs, rotation, swarm, util::git};
+use crate::{
+    Result, guard,
+    json::{FromJson, ObjReader, Value},
+    prefs, rotation, swarm,
+    util::git,
+};
 use std::{
     collections::BTreeMap,
     fs,
@@ -71,10 +76,7 @@ pub struct Feature {
 impl FromJson for Feature {
     fn from_json(v: &Value) -> Result<Self> {
         let mut r = ObjReader::new(v, "feature")?;
-        let f = Feature {
-            metric: r.req("metric")?,
-            bins: r.req("bins")?,
-        };
+        let f = Feature { metric: r.req("metric")?, bins: r.req("bins")? };
         Ok(f)
     }
 }
@@ -94,14 +96,7 @@ pub struct AccuracyConfig {
 
 impl Default for AccuracyConfig {
     fn default() -> Self {
-        AccuracyConfig {
-            confirm_runs: 2,
-            confirm_mode: "eval".into(),
-            select: "lcb".into(),
-            z: 1.0,
-            min_gain_pct: 0.5,
-            confirm_max_runs: 8,
-        }
+        AccuracyConfig { confirm_runs: 2, confirm_mode: "eval".into(), select: "lcb".into(), z: 1.0, min_gain_pct: 0.5, confirm_max_runs: 8 }
     }
 }
 

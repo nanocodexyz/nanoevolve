@@ -95,20 +95,14 @@ pub struct State {
 
 impl ToJson for State {
     fn to_json(&self) -> Value {
-        crate::json::ObjBuilder::new()
-            .field("waves", &self.waves)
-            .field("flat", &self.flat)
-            .build()
+        crate::json::ObjBuilder::new().field("waves", &self.waves).field("flat", &self.flat).build()
     }
 }
 
 impl FromJson for State {
     fn from_json(v: &Value) -> crate::Result<Self> {
         let mut r = ObjReader::new(v, "swarm_state")?;
-        let state = State {
-            waves: r.opt_or("waves", Vec::new())?,
-            flat: r.opt_or("flat", 0)?,
-        };
+        let state = State { waves: r.opt_or("waves", Vec::new())?, flat: r.opt_or("flat", 0)? };
         Ok(state)
     }
 }
@@ -146,7 +140,10 @@ pub fn next_size(cfg: &SwarmConfig, state: &mut State, recs: &[Rec], switched: b
     if state.waves.is_empty() {
         return (cfg.initial, "initial wave".into());
     }
-    let last = state.waves.last().unwrap();
+    let Some(last) = state.waves.last() else {
+        // unreachable: is_empty check above guarantees at least one wave
+        return (cfg.min, "unexpected empty waves".into());
+    };
     let before = last.best_before;
     let after = best_from(recs, last.first_id);
     let gain_pct = if before.is_finite() && before > 0.0 {
@@ -223,10 +220,7 @@ mod tests {
 
     #[test]
     fn json_roundtrip() {
-        let s = State {
-            waves: vec![Wave { first_id: 1, size: 3, best_before: 0.5, optimizer: "a".into(), reason: "initial".into() }],
-            flat: 1,
-        };
+        let s = State { waves: vec![Wave { first_id: 1, size: 3, best_before: 0.5, optimizer: "a".into(), reason: "initial".into() }], flat: 1 };
         let j = crate::json::to_json_string_pretty(&s);
         let s2: State = crate::json::from_str(&j).unwrap();
         assert_eq!(s, s2);

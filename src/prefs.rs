@@ -231,30 +231,20 @@ pub struct Ratings {
 
 impl ToJson for Ratings {
     fn to_json(&self) -> Value {
-        ObjBuilder::new()
-            .field("agreement", &self.agreement)
-            .field("programs", &self.programs)
-            .build()
+        ObjBuilder::new().field("agreement", &self.agreement).field("programs", &self.programs).build()
     }
 }
 
 impl FromJson for Ratings {
     fn from_json(v: &Value) -> crate::Result<Self> {
         let mut r = ObjReader::new(v, "ratings")?;
-        let rt = Ratings {
-            agreement: r.opt_or("agreement", Agreement::default())?,
-            programs: r.opt_or("programs", BTreeMap::new())?,
-        };
+        let rt = Ratings { agreement: r.opt_or("agreement", Agreement::default())?, programs: r.opt_or("programs", BTreeMap::new())? };
         Ok(rt)
     }
 }
 
 fn read_jsonl<T: FromJson>(path: &Path) -> Vec<T> {
-    fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| crate::json::from_str(l).ok())
-        .collect()
+    fs::read_to_string(path).unwrap_or_default().lines().filter_map(|l| crate::json::from_str(l).ok()).collect()
 }
 
 pub fn append_jsonl<T: ToJson>(path: &Path, rows: &[T]) -> Result<()> {
@@ -276,11 +266,7 @@ fn write_atomic(path: &Path, body: &str) -> Result<()> {
 }
 
 pub fn judged_against(work: &Path, id: usize) -> Vec<usize> {
-    let mut by: Vec<usize> = read_jsonl::<Comparison>(&work.join("comparisons.jsonl"))
-        .iter()
-        .filter(|c| c.b == id && c.a != id)
-        .map(|c| c.a)
-        .collect();
+    let mut by: Vec<usize> = read_jsonl::<Comparison>(&work.join("comparisons.jsonl")).iter().filter(|c| c.b == id && c.a != id).map(|c| c.a).collect();
     by.sort_unstable();
     by.dedup();
     by
@@ -315,8 +301,14 @@ pub fn drop_comparisons(work: &Path, id: usize) -> Result<usize> {
     let kept: Vec<&Comparison> = all.iter().filter(|c| c.a != id).collect();
     let dropped = all.len() - kept.len();
     if dropped > 0 {
-        let body: String = kept.iter().map(|c| crate::json::to_json_string(*c) + "
-").collect();
+        let body: String = kept
+            .iter()
+            .map(|c| {
+                crate::json::to_json_string(*c)
+                    + "
+"
+            })
+            .collect();
         write_atomic(&path, &body)?;
     }
     Ok(dropped)
@@ -469,20 +461,14 @@ pub struct Shown {
 
 impl ToJson for Shown {
     fn to_json(&self) -> Value {
-        ObjBuilder::new()
-            .field("text", &self.text)
-            .field("images", &self.images)
-            .build()
+        ObjBuilder::new().field("text", &self.text).field("images", &self.images).build()
     }
 }
 
 impl FromJson for Shown {
     fn from_json(v: &Value) -> crate::Result<Self> {
         let mut r = ObjReader::new(v, "shown")?;
-        let s = Shown {
-            text: r.opt_or("text", String::new())?,
-            images: r.opt_or("images", Vec::new())?,
-        };
+        let s = Shown { text: r.opt_or("text", String::new())?, images: r.opt_or("images", Vec::new())? };
         Ok(s)
     }
 }
@@ -495,20 +481,14 @@ pub struct SurveyOption {
 
 impl ToJson for SurveyOption {
     fn to_json(&self) -> Value {
-        ObjBuilder::new()
-            .field("id", &self.id)
-            .field("label", &self.label)
-            .build()
+        ObjBuilder::new().field("id", &self.id).field("label", &self.label).build()
     }
 }
 
 impl FromJson for SurveyOption {
     fn from_json(v: &Value) -> crate::Result<Self> {
         let mut r = ObjReader::new(v, "survey_option")?;
-        let o = SurveyOption {
-            id: r.req("id")?,
-            label: r.req("label")?,
-        };
+        let o = SurveyOption { id: r.req("id")?, label: r.req("label")? };
         Ok(o)
     }
 }
@@ -642,13 +622,8 @@ impl FromJson for Answer {
     fn from_json(v: &Value) -> crate::Result<Self> {
         let mut r = ObjReader::new(v, "answer")?;
         // answered_unix: accepts both integer and fractional (JS) timestamps.
-        let answered_unix = if let Some(raw) = r.opt_raw("answered_unix") {
-            raw.as_u64()
-                .or_else(|| raw.as_f64().map(|f| f.max(0.0) as u64))
-                .unwrap_or(0)
-        } else {
-            0
-        };
+        let answered_unix =
+            if let Some(raw) = r.opt_raw("answered_unix") { raw.as_u64().or_else(|| raw.as_f64().map(|f| f.max(0.0) as u64)).unwrap_or(0) } else { 0 };
         let a = Answer {
             id: r.opt_or("id", String::new())?,
             choice: r.opt_or("choice", String::new())?,
@@ -670,11 +645,7 @@ struct SavedItem {
 impl FromJson for SavedItem {
     fn from_json(v: &Value) -> crate::Result<Self> {
         let mut r = ObjReader::new(v, "saved_item")?;
-        let s = SavedItem {
-            prompt: r.opt_or("prompt", String::new())?,
-            text: r.opt_or("text", String::new())?,
-            image: r.opt("image")?,
-        };
+        let s = SavedItem { prompt: r.opt_or("prompt", String::new())?, text: r.opt_or("text", String::new())?, image: r.opt("image")? };
         Ok(s)
     }
 }
@@ -718,22 +689,14 @@ struct Done {
 
 impl ToJson for Done {
     fn to_json(&self) -> Value {
-        ObjBuilder::new()
-            .field("survey", &self.survey)
-            .field("answer", &self.answer)
-            .field("preference", &self.preference)
-            .build()
+        ObjBuilder::new().field("survey", &self.survey).field("answer", &self.answer).field("preference", &self.preference).build()
     }
 }
 
 impl FromJson for Done {
     fn from_json(v: &Value) -> crate::Result<Self> {
         let mut r = ObjReader::new(v, "done")?;
-        let d = Done {
-            survey: r.req("survey")?,
-            answer: r.opt_or("answer", Answer::default())?,
-            preference: r.opt("preference")?,
-        };
+        let d = Done { survey: r.req("survey")?, answer: r.opt_or("answer", Answer::default())?, preference: r.opt("preference")? };
         Ok(d)
     }
 }
@@ -821,14 +784,13 @@ pub fn plan_surveys(work: &Path, cfg: &PrefConfig, target: &str, ratings: &Ratin
         items_used.insert(c.item.clone());
         chosen.push((*p, reason.clone(), c.clone()));
     }
-    if explore {
-        if let Some((p, _, _, c)) = scored
+    if explore
+        && let Some((p, _, _, c)) = scored
             .iter()
             .filter(|x| x.1 > 0.5 && !chosen.iter().any(|y| y.2.a == x.3.a && y.2.b == x.3.b && y.2.item == x.3.item))
             .max_by(|a, b| (a.0 * a.1).total_cmp(&(b.0 * b.1)))
-        {
-            chosen.push((*p, "calibration: the judge is confident here".into(), c.clone()));
-        }
+    {
+        chosen.push((*p, "calibration: the judge is confident here".into(), c.clone()));
     }
     let run = work.file_name().and_then(|s| s.to_str()).unwrap_or("run").to_owned();
     let mut out = Vec::new();
@@ -938,11 +900,7 @@ pub fn ingest(work: &Path, now: u64) -> Result<Vec<Preference>> {
     for s in surveys_in(&pending_dir) {
         if s.expires_unix > 0 && s.expires_unix < now {
             let id = s.id.clone();
-            let done = Done {
-                survey: s,
-                answer: Answer { id: id.clone(), choice: "expired".into(), ..Default::default() },
-                preference: None,
-            };
+            let done = Done { survey: s, answer: Answer { id: id.clone(), choice: "expired".into(), ..Default::default() }, preference: None };
             write_atomic(&done_dir.join(format!("{id}.json")), &crate::json::to_json_string_pretty(&done))?;
             let _ = fs::remove_file(pending_dir.join(format!("{id}.json")));
         }

@@ -49,10 +49,18 @@ impl Operator {
 
     pub const fn prompt_guidance(self) -> &'static str {
         match self {
-            Operator::Mutate => "Operator: Mutate. Make one focused algorithmic or implementation improvement over the parent while keeping all correctness gates green.",
-            Operator::Crossover => "Operator: Crossover. Combine the complementary strengths of your parent and the Pareto partner below so the merged program dominates both across scenarios. Keep only merged ideas that pay on ./ne quick.",
-            Operator::Repair => "Operator: Repair. Recent sibling attempts from this lineage failed (see failure diagnostics below). Diagnose the root cause of those failures and implement a clean, verified improvement that avoids those exact failure modes.",
-            Operator::Simplify => "Operator: Simplify. Reduce code complexity, branching, allocations, and diff size relative to the parent while preserving or improving the score across every scenario.",
+            Operator::Mutate => {
+                "Operator: Mutate. Make one focused algorithmic or implementation improvement over the parent while keeping all correctness gates green."
+            }
+            Operator::Crossover => {
+                "Operator: Crossover. Combine the complementary strengths of your parent and the Pareto partner below so the merged program dominates both across scenarios. Keep only merged ideas that pay on ./ne quick."
+            }
+            Operator::Repair => {
+                "Operator: Repair. Recent sibling attempts from this lineage failed (see failure diagnostics below). Diagnose the root cause of those failures and implement a clean, verified improvement that avoids those exact failure modes."
+            }
+            Operator::Simplify => {
+                "Operator: Simplify. Reduce code complexity, branching, allocations, and diff size relative to the parent while preserving or improving the score across every scenario."
+            }
         }
     }
 }
@@ -102,16 +110,7 @@ pub struct AttemptStats {
 impl AttemptStats {
     #[inline]
     pub const fn new() -> Self {
-        Self {
-            attempted: 0,
-            passed: 0,
-            eval_failed: 0,
-            timed_out: 0,
-            agent_error: 0,
-            disqualified: 0,
-            noop: 0,
-            setup_error: 0,
-        }
+        Self { attempted: 0, passed: 0, eval_failed: 0, timed_out: 0, agent_error: 0, disqualified: 0, noop: 0, setup_error: 0 }
     }
 
     #[inline]
@@ -148,11 +147,7 @@ impl AttemptStats {
 
     #[inline]
     pub fn pass_rate(&self) -> f64 {
-        if self.attempted == 0 {
-            0.0
-        } else {
-            (self.passed as f64) / (self.attempted as f64)
-        }
+        if self.attempted == 0 { 0.0 } else { (self.passed as f64) / (self.attempted as f64) }
     }
 
     pub fn classify_program(p: &Program) -> AttemptClass {
@@ -162,11 +157,7 @@ impl AttemptStats {
             AttemptClass::Noop
         } else if p.eval.stage == "setup" {
             AttemptClass::SetupError
-        } else if p.eval.stage == "guard"
-            || p.eval.stage == "integrity"
-            || p.eval.stage == "audit"
-            || (p.eval.ok && !counts(p))
-        {
+        } else if p.eval.stage == "guard" || p.eval.stage == "integrity" || p.eval.stage == "audit" || (p.eval.ok && !counts(p)) {
             AttemptClass::Disqualified
         } else if p.timed_out {
             AttemptClass::TimedOut
@@ -254,13 +245,7 @@ pub struct FailureRecord {
 }
 
 impl FailureRecord {
-    pub const EMPTY: Self = Self {
-        program_id: 0,
-        parent_id: 0,
-        island: 0,
-        class: AttemptClass::EvalFailed,
-        stage_hash: 0,
-    };
+    pub const EMPTY: Self = Self { program_id: 0, parent_id: 0, island: 0, class: AttemptClass::EvalFailed, stage_hash: 0 };
 }
 
 /// Fixed-capacity ring buffer of recent failures (zero heap allocation).
@@ -350,7 +335,7 @@ pub struct ArchivePool {
 
 impl ArchivePool {
     pub fn new(island_count: usize) -> Self {
-        assert!(island_count >= 1 && island_count <= MAX_ISLANDS, "island_count {island_count} out of 1..={MAX_ISLANDS}");
+        assert!((1..=MAX_ISLANDS).contains(&island_count), "island_count {island_count} out of 1..={MAX_ISLANDS}");
         Self {
             entries: [ArchiveEntry::EMPTY; MAX_ARCHIVE_PROGRAMS],
             len: 0,
@@ -400,12 +385,7 @@ impl ArchivePool {
     }
 
     pub fn find_index(&self, id: u32) -> Option<usize> {
-        for i in 0..self.len {
-            if self.entries[i].active && self.entries[i].id == id {
-                return Some(i);
-            }
-        }
-        None
+        (0..self.len).find(|&i| self.entries[i].active && self.entries[i].id == id)
     }
 
     /// Inserts an entry with zero heap allocation. If full (`len == MAX_ARCHIVE_PROGRAMS`),
@@ -492,13 +472,7 @@ impl ArchivePool {
     }
 
     pub fn passed_count(&self) -> usize {
-        let mut c = 0usize;
-        for i in 0..self.len {
-            if self.entries[i].is_eligible() {
-                c += 1;
-            }
-        }
-        c
+        self.entries[..self.len].iter().filter(|e| e.is_eligible()).count()
     }
 
     /// Collects eligible indices belonging to `island` (including migrants) into `out` with zero allocation.
@@ -506,11 +480,10 @@ impl ArchivePool {
         assert!(island < self.island_count);
         let floor = self.island_reset_floor[island];
         let mut n = 0usize;
-        for i in 0..self.len {
+        for (i, e) in self.entries.iter().enumerate().take(self.len) {
             if n >= out.len() {
                 break;
             }
-            let e = &self.entries[i];
             if e.is_eligible() && e.id != 0 && (e.island as usize) == island && e.id > floor {
                 out[n] = i;
                 n += 1;
@@ -567,8 +540,8 @@ impl ArchivePool {
         for &idx in &pool[..pool_len] {
             let e = &self.entries[idx];
             let mut found = None;
-            for c in 0..elite_len {
-                if elite_cells[c] == e.cell_hash {
+            for (c, &cell) in elite_cells.iter().enumerate().take(elite_len) {
+                if cell == e.cell_hash {
                     found = Some(c);
                     break;
                 }
@@ -809,8 +782,7 @@ impl ArchivePool {
         let threshold = if best_score > 0.0 { best_score * 0.90 } else { best_score - 0.1 };
         let mut chosen = best_idx;
         let mut max_lines = self.entries[best_idx].lines_changed;
-        for i in 0..self.len {
-            let e = &self.entries[i];
+        for (i, e) in self.entries.iter().enumerate().take(self.len) {
             if e.is_eligible() && e.score >= threshold && e.lines_changed > max_lines {
                 chosen = i;
                 max_lines = e.lines_changed;
@@ -844,13 +816,7 @@ impl ArchivePool {
             let Some(bid) = *maybe_id else { continue };
             let to = (i + 1) % self.island_count;
             let mlen = self.migrant_lens[to];
-            let mut already = false;
-            for m in 0..mlen {
-                if self.migrants[to][m] == bid {
-                    already = true;
-                    break;
-                }
-            }
+            let already = self.migrants[to][..mlen].contains(&bid);
             if !already {
                 if mlen < MAX_MIGRANTS_PER_ISLAND {
                     self.migrants[to][mlen] = bid;
@@ -877,9 +843,9 @@ impl ArchivePool {
         }
         let mut scores = [(0usize, f64::NEG_INFINITY, None::<u32>); MAX_ISLANDS];
         let mut max_id = 0u32;
-        for i in 0..self.len {
-            if self.entries[i].active && self.entries[i].id > max_id {
-                max_id = self.entries[i].id;
+        for e in self.entries[..self.len].iter() {
+            if e.active && e.id > max_id {
+                max_id = e.id;
             }
         }
         for (i, item) in scores.iter_mut().enumerate().take(self.island_count) {
@@ -926,9 +892,9 @@ impl ArchivePool {
 
     pub fn assert_invariants(&self) {
         assert!(self.len <= MAX_ARCHIVE_PROGRAMS);
-        assert!(self.island_count >= 1 && self.island_count <= MAX_ISLANDS);
-        for i in 0..self.island_count {
-            assert!(self.migrant_lens[i] <= MAX_MIGRANTS_PER_ISLAND);
+        assert!((1..=MAX_ISLANDS).contains(&self.island_count));
+        for &mlen in self.migrant_lens.iter().take(self.island_count) {
+            assert!(mlen <= MAX_MIGRANTS_PER_ISLAND);
         }
         assert!(self.failed_ring.len() <= MAX_FAILED_RING);
         if let Some(b) = self.best() {

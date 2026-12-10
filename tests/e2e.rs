@@ -191,7 +191,11 @@ fn guard_rejects_code_that_names_the_harness() {
 
 #[test]
 fn external_plan_and_ingest() {
-    let t = toy("external", nanoevolve::json!({"accuracy": nanoevolve::json!({"confirm_runs": 2}), "guard": nanoevolve::json!({"audit": "new_best"})}), &agent_with_verdict("clean"));
+    let t = toy(
+        "external",
+        nanoevolve::json!({"accuracy": nanoevolve::json!({"confirm_runs": 2}), "guard": nanoevolve::json!({"audit": "new_best"})}),
+        &agent_with_verdict("clean"),
+    );
     let out = ne(&t, &["plan", "0", "some-model", "some-harness"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let plan: nanoevolve::json::Value = nanoevolve::json::from_slice(&out.stdout).unwrap();
@@ -209,10 +213,10 @@ fn external_plan_and_ingest() {
     let out = ne(&t, &["ingest", &id, reply.to_str().unwrap(), "12"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let r: nanoevolve::json::Value = nanoevolve::json::from_slice(&out.stdout).unwrap();
-    assert_eq!(r["ok"].as_bool().unwrap_or(false), true);
+    assert!(r["ok"].as_bool().unwrap_or(false));
     assert_eq!(r["score"].as_f64().unwrap_or(0.0), 10.0);
     assert_eq!(r["confirmed_runs"].as_f64().unwrap_or(0.0), 2.0, "a new best is re-measured, once for a deterministic evaluator");
-    assert_eq!(r["audit"].as_bool().unwrap_or(false), true, "the default reviews new bests");
+    assert!(r["audit"].as_bool().unwrap_or(false), "the default reviews new bests");
     // Recording a clean verdict keeps it; a second ingest of the same id is refused.
     fs::write(t.root.join("verdict.txt"), "clean").unwrap();
     let out = ne(&t, &["audit", &id, t.root.join("verdict.txt").to_str().unwrap()]);

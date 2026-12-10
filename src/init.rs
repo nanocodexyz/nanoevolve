@@ -30,8 +30,12 @@ pub fn init(dir: &Path, editable: &[String]) -> Result<()> {
         "agent_timeout_min": 45u64,
         "guard": crate::json!({"audit": "off"})
     });
-    fs::write(dir.join("nanoevolve.json"), crate::json::to_string_pretty(&manifest) + "
-")?;
+    fs::write(
+        dir.join("nanoevolve.json"),
+        crate::json::to_string_pretty(&manifest)
+            + "
+",
+    )?;
     fs::write(dir.join("task.md"), TASK)?;
     let ev = dir.join("evaluate.sh");
     fs::write(&ev, EVALUATE)?;

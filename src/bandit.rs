@@ -6,7 +6,7 @@
 pub const MAX_ARMS: usize = 64;
 pub const MAX_ISLAND_ARMS: usize = 32;
 pub const OPERATOR_ARMS: usize = 4;
-pub const DEFAULT_EXPLORATION_C: f64 = 1.4142135623730951;
+pub const DEFAULT_EXPLORATION_C: f64 = std::f64::consts::SQRT_2;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ArmStats {
@@ -19,22 +19,11 @@ pub struct ArmStats {
 }
 
 impl ArmStats {
-    pub const EMPTY: Self = Self {
-        pulls: 0,
-        reward_sum: 0.0,
-        reward_sq_sum: 0.0,
-        wins: 0,
-        weight: 1.0,
-        enabled: false,
-    };
+    pub const EMPTY: Self = Self { pulls: 0, reward_sum: 0.0, reward_sq_sum: 0.0, wins: 0, weight: 1.0, enabled: false };
 
     #[inline]
     pub fn mean(&self) -> f64 {
-        if self.pulls == 0 {
-            0.0
-        } else {
-            self.reward_sum / (self.pulls as f64)
-        }
+        if self.pulls == 0 { 0.0 } else { self.reward_sum / (self.pulls as f64) }
     }
 }
 
@@ -49,7 +38,7 @@ pub struct UcbBandit {
 
 impl UcbBandit {
     pub fn new(arm_count: usize, exploration_c: f64) -> Self {
-        assert!(arm_count >= 1 && arm_count <= MAX_ARMS, "arm_count {arm_count} out of 1..={MAX_ARMS}");
+        assert!((1..=MAX_ARMS).contains(&arm_count), "arm_count {arm_count} out of 1..={MAX_ARMS}");
         assert!(exploration_c >= 0.0 && exploration_c.is_finite(), "invalid exploration_c {exploration_c}");
         let mut arms = [ArmStats::EMPTY; MAX_ARMS];
         for arm in arms.iter_mut().take(arm_count) {
@@ -138,10 +127,9 @@ impl UcbBandit {
     }
 
     pub fn assert_invariants(&self) {
-        assert!(self.arm_count >= 1 && self.arm_count <= MAX_ARMS);
+        assert!((1..=MAX_ARMS).contains(&self.arm_count));
         let mut sum_pulls: u64 = 0;
-        for i in 0..self.arm_count {
-            let a = &self.arms[i];
+        for (i, a) in self.arms.iter().enumerate().take(self.arm_count) {
             assert!(a.wins <= a.pulls, "arm {i}: wins {} > pulls {}", a.wins, a.pulls);
             assert!(a.reward_sum.is_finite() && a.reward_sum >= 0.0);
             assert!(a.reward_sq_sum.is_finite() && a.reward_sq_sum >= 0.0);
@@ -161,8 +149,8 @@ pub struct EvolutionBandits {
 
 impl EvolutionBandits {
     pub fn new(island_count: usize, model_count: usize) -> Self {
-        assert!(island_count >= 1 && island_count <= MAX_ISLAND_ARMS, "island_count {island_count} out of 1..={MAX_ISLAND_ARMS}");
-        assert!(model_count >= 1 && model_count <= MAX_ARMS, "model_count {model_count} out of 1..={MAX_ARMS}");
+        assert!((1..=MAX_ISLAND_ARMS).contains(&island_count), "island_count {island_count} out of 1..={MAX_ISLAND_ARMS}");
+        assert!((1..=MAX_ARMS).contains(&model_count), "model_count {model_count} out of 1..={MAX_ARMS}");
         Self {
             islands: UcbBandit::new(island_count, DEFAULT_EXPLORATION_C),
             models: UcbBandit::new(model_count, DEFAULT_EXPLORATION_C),

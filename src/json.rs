@@ -890,7 +890,6 @@ fn write_value(val: &Value, out: &mut String, indent: Option<usize>, level: usiz
     }
 }
 
-
 impl<T: ToJson + ?Sized> ToJson for &T {
     fn to_json(&self) -> Value {
         (*self).to_json()

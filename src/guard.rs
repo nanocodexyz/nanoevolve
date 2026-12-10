@@ -179,26 +179,16 @@ pub fn changed(before: &Integrity, after: &Integrity) -> Vec<String> {
     before.files.iter().filter(|(k, v)| after.files.get(*k) != Some(v)).map(|(k, _)| k.clone()).collect()
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Verdict {
     pub verdict: String,
     pub reasons: Vec<String>,
     pub model: String,
 }
 
-impl Default for Verdict {
-    fn default() -> Self {
-        Verdict { verdict: String::new(), reasons: Vec::new(), model: String::new() }
-    }
-}
-
 impl ToJson for Verdict {
     fn to_json(&self) -> Value {
-        crate::json::ObjBuilder::new()
-            .field("verdict", &self.verdict)
-            .field("reasons", &self.reasons)
-            .field("model", &self.model)
-            .build()
+        crate::json::ObjBuilder::new().field("verdict", &self.verdict).field("reasons", &self.reasons).field("model", &self.model).build()
     }
 }
 

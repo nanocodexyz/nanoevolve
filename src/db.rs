@@ -1,6 +1,12 @@
 //! The program database: every evaluated candidate, appended to work_dir/programs.jsonl.
 
-use crate::{Result, config::Config, json::{FromJson, ObjBuilder, ObjReader, ToJson, Value}, prefs, util::lock_file};
+use crate::{
+    Result,
+    config::Config,
+    json::{FromJson, ObjBuilder, ObjReader, ToJson, Value},
+    prefs,
+    util::lock_file,
+};
 use std::{
     collections::BTreeMap,
     fs,
@@ -43,10 +49,13 @@ impl FromJson for Eval {
             ok: r.opt_or("ok", false)?,
             stage: r.opt_or("stage", String::new())?,
             score: r.opt_or("score", 0.0)?,
-            scenarios: r.opt_or_else("scenarios", || {
-                // alias: "speedups"
-                BTreeMap::new()
-            })?.into_iter().collect(),
+            scenarios: r
+                .opt_or_else("scenarios", || {
+                    // alias: "speedups"
+                    BTreeMap::new()
+                })?
+                .into_iter()
+                .collect(),
             feedback: r.opt_or("feedback", String::new())?,
             metrics: r.opt_or("metrics", BTreeMap::new())?,
             comparisons: r.opt_or("comparisons", Vec::new())?,
@@ -178,8 +187,7 @@ impl Db {
                 let mut v = Vec::new();
                 for line in s.lines() {
                     if !line.trim().is_empty() {
-                        v.push(crate::json::from_str::<Program>(line)
-                            .map_err(|e| format!("parsing program in {}: {e}", path.display()))?);
+                        v.push(crate::json::from_str::<Program>(line).map_err(|e| format!("parsing program in {}: {e}", path.display()))?);
                     }
                 }
                 v
@@ -293,10 +301,7 @@ impl Db {
 
     pub fn eval_spent(&self) -> f64 {
         match fs::read_to_string(self.work_dir().join("eval_costs.jsonl")) {
-            Ok(s) => s.lines()
-                .filter_map(|l| crate::json::parse(l).ok())
-                .filter_map(|v| v.get("usd").and_then(|x| x.as_f64()))
-                .sum(),
+            Ok(s) => s.lines().filter_map(|l| crate::json::parse(l).ok()).filter_map(|v| v.get("usd").and_then(|x| x.as_f64())).sum(),
             Err(_) => self.programs.iter().map(|p| p.eval.cost_usd).sum(),
         }
     }

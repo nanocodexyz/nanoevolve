@@ -2,6 +2,7 @@
 //! and the external protocol (plan, wave, rotate, ingest, audit) for orchestrators that run agents
 //! themselves.
 
+use crate::json::{FromJson, ObjBuilder, ObjReader, ToJson, Value};
 use crate::{
     Result,
     config::{Config, ModelChoice},
@@ -11,7 +12,6 @@ use crate::{
     util::{Rng, clip, now, short},
     worktree::{self, diff_vs_base},
 };
-use crate::json::{FromJson, ObjBuilder, ObjReader, ToJson, Value};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -674,14 +674,7 @@ fn rotation_decide(cfg: &Config, wave_slots: usize) -> Result<RotationDecision> 
 
 /// Writes one plan per slot for the chosen optimizer: the first slot of a fresh epoch starts from the
 /// best, the rest spread over the top three and the Pareto front.
-fn rotation_write(
-    cfg: &Config,
-    task: &str,
-    slots: &[usize],
-    opt: rotation::Optimizer,
-    fresh: bool,
-    reason: String,
-) -> Result<(Value, Vec<External>)> {
+fn rotation_write(cfg: &Config, task: &str, slots: &[usize], opt: rotation::Optimizer, fresh: bool, reason: String) -> Result<(Value, Vec<External>)> {
     let db = Db::open(cfg)?;
     let best = db.best().clone();
     let mut ranked: Vec<&Program> = db.ok().filter(|p| p.id != 0 && p.id != best.id).collect();
@@ -741,7 +734,8 @@ fn rotation_write(
         };
         out.push(external_write(cfg, &plan, Some(&opt))?);
     }
-    let head = crate::json!({"decision": "run", "optimizer": opt.name, "strategy": format!("{:?}", opt.strategy).to_lowercase(), "fresh": fresh, "reason": reason});
+    let head =
+        crate::json!({"decision": "run", "optimizer": opt.name, "strategy": format!("{:?}", opt.strategy).to_lowercase(), "fresh": fresh, "reason": reason});
     Ok((head, out))
 }
 

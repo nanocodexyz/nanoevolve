@@ -7,7 +7,7 @@
 //! CLI: `nanoevolve dst --seeds N --ticks M`
 
 use crate::{
-    bandit::{EvolutionBandits, DEFAULT_EXPLORATION_C, OPERATOR_ARMS},
+    bandit::{DEFAULT_EXPLORATION_C, EvolutionBandits, OPERATOR_ARMS},
     pool::{ArchiveEntry, ArchivePool, AttemptClass, AttemptStats},
     util::Rng,
 };
@@ -259,8 +259,14 @@ mod tests {
     #[test]
     fn fault_names_nonempty() {
         let faults = [
-            Fault::None, Fault::AgentTimeout, Fault::EvalCrash, Fault::GuardReject,
-            Fault::WorktreeConflict, Fault::DuplicateDiff, Fault::IslandMigration, Fault::BanditCollapse,
+            Fault::None,
+            Fault::AgentTimeout,
+            Fault::EvalCrash,
+            Fault::GuardReject,
+            Fault::WorktreeConflict,
+            Fault::DuplicateDiff,
+            Fault::IslandMigration,
+            Fault::BanditCollapse,
         ];
         for f in faults {
             assert!(!f.as_str().is_empty());
