@@ -882,9 +882,22 @@ fn sync_block_batch(
             }])));
         }
     }
-    let resps = rpc.batch(reqs);
-    let block_val = resps.first().and_then(|o| o.as_ref()).ok_or_else(|| format!("block {head} batch missing"))?;
-    let block: alloy_rpc_types_eth::Block = serde_json::from_value(block_val.clone())
+    let mut resps = Vec::new();
+    let mut block_val: Option<serde_json::Value> = None;
+    for attempt in 0..6u32 {
+        resps = rpc.batch(reqs.clone());
+        if let Some(Some(v)) = resps.first()
+            && !v.is_null()
+        {
+            block_val = Some(v.clone());
+            break;
+        }
+        if attempt < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    }
+    let block_val = block_val.ok_or_else(|| format!("block {head} batch missing or null"))?;
+    let block: alloy_rpc_types_eth::Block = serde_json::from_value(block_val)
         .map_err(|e| format!("block {head} decode: {e}"))?;
     let env = ForkEnv::from_header(1, &block.header);
     let h = &block.header;
