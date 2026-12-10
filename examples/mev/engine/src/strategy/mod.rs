@@ -453,6 +453,10 @@ pub struct SearchArena {
     pub bk_dist: [f64; MAX_TOKENS],
     pub bk_edge: [u16; MAX_TOKENS],
     pub bk_hops: [u8; MAX_TOKENS],
+    // --- forward (from-WETH) potentials, used for multi-hop touched-pool entries ---
+    pub fwd_dist: [f64; MAX_TOKENS],
+    pub fwd_edge: [u16; MAX_TOKENS],
+    pub fwd_hops: [u8; MAX_TOKENS],
     // --- WETH adjacency helpers for the direct 2/3-hop scans ---
     pub fwd1: [u16; MAX_TOKENS],
     pub fwd_top: [[u16; 8]; MAX_TOKENS],
@@ -528,6 +532,9 @@ impl SearchArena {
             bk_dist: [f64::INFINITY; MAX_TOKENS],
             bk_edge: [NO_EDGE; MAX_TOKENS],
             bk_hops: [0; MAX_TOKENS],
+            fwd_dist: [f64::INFINITY; MAX_TOKENS],
+            fwd_edge: [NO_EDGE; MAX_TOKENS],
+            fwd_hops: [0; MAX_TOKENS],
             fwd1: [NO_EDGE; MAX_TOKENS],
             fwd_top: [[NO_EDGE; 8]; MAX_TOKENS],
             back1: [NO_EDGE; MAX_TOKENS],
