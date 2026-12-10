@@ -437,12 +437,33 @@ pub struct BundleRequest {
     pub block_number: u64,
     txs: Vec<String>,
     hashes: [B256; MAX_CALLS_PER_PLAN],
+    /// Optional Flashbots/Titan/Beaverbuild replacement UUID for atomic in-slot bid escalation.
+    pub replacement_uuid: Option<String>,
 }
 
 impl BundleRequest {
     pub fn new(block_number: u64) -> Self {
         assert!(block_number > 0, "target block must be set");
-        Self { block_number, txs: Vec::with_capacity(MAX_CALLS_PER_PLAN), hashes: [B256::ZERO; MAX_CALLS_PER_PLAN] }
+        Self {
+            block_number,
+            txs: Vec::with_capacity(MAX_CALLS_PER_PLAN),
+            hashes: [B256::ZERO; MAX_CALLS_PER_PLAN],
+            replacement_uuid: None,
+        }
+    }
+
+    /// Attach a replacement UUID so subsequent higher-bid bundles for the same slot atomically replace earlier ones.
+    pub fn with_replacement_uuid(mut self, uuid: String) -> Self {
+        assert!(!uuid.is_empty(), "replacement_uuid must not be empty");
+        self.replacement_uuid = Some(uuid);
+        self
+    }
+
+    pub fn set_replacement_uuid(&mut self, uuid: Option<String>) {
+        if let Some(ref u) = uuid {
+            assert!(!u.is_empty(), "replacement_uuid must not be empty");
+        }
+        self.replacement_uuid = uuid;
     }
 
     pub fn push(&mut self, tx: &SignedTx) -> Result<(), LandingError> {
@@ -495,6 +516,8 @@ struct RpcRequest<'a, P: Serialize> {
 struct SendBundleParams<'a> {
     txs: &'a [String],
     block_number: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replacement_uuid: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -652,7 +675,11 @@ impl LandingClient {
         }
         encode_body(
             METHOD_SEND_BUNDLE,
-            &SendBundleParams { txs: &bundle.txs, block_number: format!("0x{:x}", bundle.block_number) },
+            &SendBundleParams {
+                txs: &bundle.txs,
+                block_number: format!("0x{:x}", bundle.block_number),
+                replacement_uuid: bundle.replacement_uuid.as_deref(),
+            },
         )
     }
 
@@ -751,6 +778,74 @@ impl LandingClient {
             return Ok(report);
         }
         let answers = self.fanout(&body).await?;
+        assert!(answers.len() <= MAX_BUILDERS);
+        for (i, (kind, a)) in answers.into_iter().enumerate() {
+            report.results[i] = match a.result {
+                Ok(v) => BuilderResult {
+                    kind,
+                    status: BuilderStatus::Accepted,
+                    latency_ms: a.latency_ms,
+                    bundle_hash: v.get("bundleHash").and_then(|h| h.as_str()).map(str::to_string),
+                    detail: None,
+                },
+                Err((status, detail)) => {
+                    BuilderResult { kind, status, latency_ms: a.latency_ms, bundle_hash: None, detail: Some(detail) }
+                }
+            };
+            report.count = i + 1;
+        }
+        Ok(report)
+    }
+
+    /// Submit builder-tailored bundles in parallel for differential adversarial bidding.
+    ///
+    /// Each configured builder receives the matching `BundleRequest` from `per_builder` (falling back
+    /// to `fallback` when a builder has no dedicated override). Every request gets its own signed
+    /// Flashbots header and is fanned out concurrently under the same kill-switch and [SendPermit].
+    pub async fn send_differential_bundles(
+        &self,
+        guard: &SafetyGuard,
+        permit: &SendPermit,
+        per_builder: &[(BuilderKind, BundleRequest)],
+        fallback: &BundleRequest,
+    ) -> Result<SendReport, LandingError> {
+        guard.check_kill()?;
+        if permit.target_block() != fallback.block_number {
+            return Err(GuardDenial::PermitMismatch.into());
+        }
+        let fallback_body = Self::send_body(fallback)?;
+        let mut per_body: Vec<(BuilderKind, Vec<u8>)> = Vec::with_capacity(per_builder.len());
+        for (kind, req) in per_builder {
+            if permit.target_block() != req.block_number {
+                return Err(GuardDenial::PermitMismatch.into());
+            }
+            per_body.push((*kind, Self::send_body(req)?));
+        }
+        let mut report = SendReport::new();
+        if !permit.is_live() {
+            report.dry_run = true;
+            return Ok(report);
+        }
+        assert!(self.builders.len() <= MAX_BUILDERS);
+        let mut jobs: Vec<(BuilderKind, String, Vec<u8>, String)> = Vec::with_capacity(self.builders.len());
+        for e in self.builders.iter() {
+            let body = per_body
+                .iter()
+                .find(|(k, _)| *k == e.kind)
+                .map(|(_, b)| b.as_slice())
+                .unwrap_or(fallback_body.as_slice());
+            let sig = self.auth.header_value(body)?;
+            jobs.push((e.kind, e.url.clone(), body.to_vec(), sig));
+        }
+        let futs: Vec<_> = jobs
+            .iter()
+            .map(|(kind, url, body, sig)| {
+                let kind = *kind;
+                async move { (kind, self.post(url, body, sig).await) }
+            })
+            .collect();
+        assert!(futs.len() <= MAX_BUILDERS);
+        let answers = futures_util::future::join_all(futs).await;
         assert!(answers.len() <= MAX_BUILDERS);
         for (i, (kind, a)) in answers.into_iter().enumerate() {
             report.results[i] = match a.result {

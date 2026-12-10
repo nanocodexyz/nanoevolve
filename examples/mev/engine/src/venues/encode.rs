@@ -49,6 +49,55 @@ sol! {
     #[derive(Debug, PartialEq, Eq)]
     function rescue(address token, address to, uint256 amount) external;
 
+    #[derive(Debug, PartialEq, Eq)]
+    struct MarketParams {
+        address loanToken;
+        address collateralToken;
+        address oracle;
+        address irm;
+        uint256 lltv;
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    function executeMorphoLiquidation(
+        MarketParams market,
+        address borrower,
+        uint256 seizedAssets,
+        uint256 repaidShares,
+        uint256 minProfit,
+        uint256 bidBps,
+        Step[] swapSteps,
+        Step[] profitSteps
+    ) external;
+
+    #[derive(Debug, PartialEq, Eq)]
+    function executeAaveV3Liquidation(
+        uint8 flashSource,
+        address collateralAsset,
+        address debtAsset,
+        address borrower,
+        uint256 debtToCover,
+        uint256 minProfit,
+        uint256 bidBps,
+        Step[] swapSteps,
+        Step[] profitSteps
+    ) external;
+
+    #[derive(Debug, PartialEq, Eq)]
+    function executeCometLiquidation(
+        uint8 flashSource,
+        address comet,
+        address collateralAsset,
+        address baseAsset,
+        address[] absorbAccounts,
+        uint256 baseAmount,
+        uint256 minCollateralAmount,
+        uint256 minProfit,
+        uint256 bidBps,
+        Step[] swapSteps,
+        Step[] profitSteps
+    ) external;
+
     error NotOwner();
     error BadBid();
     error BadCaller();

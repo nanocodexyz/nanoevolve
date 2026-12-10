@@ -4,10 +4,11 @@
 //! releases SafetyGuard permits, reconciles receipts on-chain (real balance deltas, NEVER model
 //! estimates), and handles reorgs cleanly.
 
+use crate::landing::competitor::OpportunityKind;
 use crate::landing::ledger::{Ledger, LedgerRecord, MissReason, balance_delta_wei};
 use crate::landing::safety::{SafetyGuard, SendPermit};
 use crate::limits::MAX_PENDING_BUNDLES;
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256};
 
 /// One in-flight bundle waiting for on-chain confirmation or expiry.
 #[derive(Clone, Debug)]
@@ -21,6 +22,12 @@ pub struct PendingBundle {
     pub pre_eth_balance: u128,
     pub pre_weth_balance: u128,
     pub is_mev_share: bool,
+    pub primary_pool: Address,
+    pub opp_kind: OpportunityKind,
+    pub bid_bps: u16,
+    /// Alternate signed searcher tx hashes sent to shaded builders (differential bidding, same nonce).
+    pub alt_our_hashes: [B256; 3],
+    pub alt_our_count: u8,
 }
 
 /// Fixed-capacity table of pending bundles. ZERO hot-path allocations: the table is a stack array.
@@ -118,18 +125,35 @@ impl PendingBundleTracker {
             let entry_target_block = entry.target_block;
             let entry_bid_wei = entry.bid_wei;
             let entry_is_mev_share = entry.is_mev_share;
+            let entry_primary_pool = entry.primary_pool;
+            let entry_opp_kind = entry.opp_kind;
+            let entry_bid_bps = entry.bid_bps;
             let entry_gross_est = (entry.expected_net_profit_wei.max(0) as u128).saturating_add(entry.bid_wei);
 
             let mut found = false;
             let mut confirmed_hash = B256::ZERO;
             let mut confirmed_block = entry_target_block;
             let mut observed_bid_wei = entry_bid_wei;
-            // Reconcile strictly on our own searcher tx (the final tx in a 1-tx TOB or 2-tx [victim, arb] bundle)
-            // so a victim landing without our arb never records a false receipt_confirmed.
+            // Reconcile strictly on our own searcher tx (the final tx in a 1-tx TOB or 2-tx [victim, arb] bundle,
+            // plus any alternate differential-bid tier hashes sharing the same nonce) so a victim landing
+            // without our arb never records a false receipt_confirmed.
             if entry.tx_count > 0 {
                 let our_idx = (entry.tx_count - 1).min(3);
-                let our_hash = entry.tx_hashes[our_idx];
-                if let Some(info) = check_receipt(&our_hash) {
+                let mut matched_our: Option<(B256, ReceiptInfo)> = check_receipt(&entry.tx_hashes[our_idx])
+                    .map(|info| (entry.tx_hashes[our_idx], info));
+                if matched_our.is_none() {
+                    let alt_n = (entry.alt_our_count as usize).min(3);
+                    for ai in 0..alt_n {
+                        let ah = entry.alt_our_hashes[ai];
+                        if ah != B256::ZERO {
+                            if let Some(info) = check_receipt(&ah) {
+                                matched_our = Some((ah, info));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some((our_hash, info)) = matched_our {
                     let real_pnl = balance_delta_wei(
                         entry.pre_eth_balance,
                         entry.pre_weth_balance,
@@ -182,6 +206,9 @@ impl PendingBundleTracker {
                 gross_profit_wei: entry_gross_est,
                 landed: found,
                 is_mev_share: entry_is_mev_share,
+                primary_pool: entry_primary_pool,
+                opp_kind: entry_opp_kind,
+                bid_bps: entry_bid_bps,
             });
 
             // Release the permit
@@ -274,7 +301,7 @@ pub struct ReceiptInfo {
 }
 
 /// Resolved bundle outcome produced by [PendingBundleTracker::reconcile_with_outcomes] for online
-/// [AuctionModel::observe] updates.
+/// [AuctionModel::observe] and [CompetitorTracker::observe] updates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReconciledBundle {
     pub bundle_id: u64,
@@ -283,6 +310,9 @@ pub struct ReconciledBundle {
     pub gross_profit_wei: u128,
     pub landed: bool,
     pub is_mev_share: bool,
+    pub primary_pool: Address,
+    pub opp_kind: OpportunityKind,
+    pub bid_bps: u16,
 }
 
 fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
@@ -292,6 +322,65 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Identifies the winning [BuilderKind] from a canonical Ethereum block header (`miner` + `extra_data`).
+pub fn identify_block_builder(
+    miner: alloy_primitives::Address,
+    extra_data: &[u8],
+) -> Option<super::titan::BuilderKind> {
+    use super::titan::BuilderKind;
+    use alloy_primitives::address;
+
+    const TITAN_MINER: alloy_primitives::Address = address!("4838B106FCe9647Bdf1E7877BF73cE8B0BAD5f97");
+    const QUASAR_MINER: alloy_primitives::Address = address!("396343362be2A4dA1cE0C1C210945346fb82Aa49");
+    const BEAVER_MINER: alloy_primitives::Address = address!("95222290DD7278Aa3Ddd389Cc1E1d165CC4BAfe5");
+    const RSYNC_MINER: alloy_primitives::Address = address!("1f9090aaE28b8a3dCeaDf281B0F12828e676c326");
+    const FLASHBOTS_MINER: alloy_primitives::Address = address!("4675C7e5BaAFBFFbca748158bEcBA61ef3b0a263");
+    const BTCS_MINER: alloy_primitives::Address = address!("7122182f93C5a15f8a578874fc326ffaf26a7dde");
+
+    if miner == TITAN_MINER || contains_ascii_case_insensitive(extra_data, b"titan") {
+        return Some(BuilderKind::Titan);
+    }
+    if miner == BEAVER_MINER || contains_ascii_case_insensitive(extra_data, b"beaver") {
+        return Some(BuilderKind::Beaverbuild);
+    }
+    if miner == QUASAR_MINER || contains_ascii_case_insensitive(extra_data, b"quasar") {
+        return Some(BuilderKind::Quasar);
+    }
+    if miner == FLASHBOTS_MINER
+        || contains_ascii_case_insensitive(extra_data, b"flashbots")
+        || contains_ascii_case_insensitive(extra_data, b"illuminate")
+    {
+        return Some(BuilderKind::Flashbots);
+    }
+    if miner == RSYNC_MINER
+        || contains_ascii_case_insensitive(extra_data, b"buildernet")
+        || contains_ascii_case_insensitive(extra_data, b"rsync")
+    {
+        return Some(BuilderKind::BuilderNet);
+    }
+    if miner == BTCS_MINER
+        || contains_ascii_case_insensitive(extra_data, b"btcs")
+        || contains_ascii_case_insensitive(extra_data, b"builder+")
+    {
+        return Some(BuilderKind::Btcs);
+    }
+    if contains_ascii_case_insensitive(extra_data, b"eureka") {
+        return Some(BuilderKind::Eureka);
+    }
+    if contains_ascii_case_insensitive(extra_data, b"bombora") {
+        return Some(BuilderKind::Bombora);
+    }
+    if contains_ascii_case_insensitive(extra_data, b"bobthebuilder")
+        || contains_ascii_case_insensitive(extra_data, b"bob the builder")
+    {
+        return Some(BuilderKind::BobTheBuilder);
+    }
+    if contains_ascii_case_insensitive(extra_data, b"boba") {
+        return Some(BuilderKind::BobaBuilder);
+    }
+    None
 }
 
 /// Identifies whether a canonical Ethereum block header (`miner` fee recipient + `extra_data`)
@@ -715,6 +804,11 @@ mod tests {
             pre_eth_balance: ETH,
             pre_weth_balance: ETH,
             is_mev_share: false,
+            primary_pool: Address::ZERO,
+            opp_kind: OpportunityKind::TopOfBlock,
+            bid_bps: 5_000,
+            alt_our_hashes: [B256::ZERO; 3],
+            alt_our_count: 0,
         }
     }
 
@@ -1024,12 +1118,16 @@ mod tests {
             tx_hashes: [victim, our_tx, B256::ZERO, B256::ZERO], tx_count: 2,
             expected_net_profit_wei: 1_000, bid_wei: 500, pre_eth_balance: 10_000, pre_weth_balance: 0,
             is_mev_share: false,
+            primary_pool: Address::ZERO, opp_kind: OpportunityKind::MempoolBackrun, bid_bps: 0,
+            alt_our_hashes: [B256::ZERO; 3], alt_our_count: 0,
         }));
         assert!(tracker.track(p2, PendingBundle {
             bundle_id: 2, target_block: 102,
             tx_hashes: [victim, our_tx, B256::ZERO, B256::ZERO], tx_count: 2,
             expected_net_profit_wei: 1_000, bid_wei: 500, pre_eth_balance: 10_000, pre_weth_balance: 0,
             is_mev_share: false,
+            primary_pool: Address::ZERO, opp_kind: OpportunityKind::MempoolBackrun, bid_bps: 0,
+            alt_our_hashes: [B256::ZERO; 3], alt_our_count: 0,
         }));
         assert_eq!(tracker.count(), 2);
         assert_eq!(guard.pending(), 2);

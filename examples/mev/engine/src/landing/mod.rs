@@ -7,6 +7,7 @@
 //! (ReceiptConfirmed / BundleMissed) -> [auction::AuctionModel::observe].
 
 pub mod auction;
+pub mod competitor;
 pub mod ledger;
 pub mod live_loop;
 pub mod mev_share;
@@ -15,8 +16,15 @@ pub mod titan;
 pub mod ws;
 
 pub use auction::{AuctionModel, BidOutcome};
+pub use competitor::{
+    AdversarialBidder, BidContext, BuilderBid, BuilderBidSchedule, CompetitorObservation,
+    CompetitorTracker, OpportunityKind, RivalPrediction,
+};
 pub use ledger::{Ledger, LedgerRecord, LedgerStats, MissReason};
-pub use live_loop::{LiveSlotDriver, LiveSlotIo, PendingBundle, PendingBundleTracker, ReceiptInfo};
+pub use live_loop::{
+    LiveSlotDriver, LiveSlotIo, PendingBundle, PendingBundleTracker, ReceiptInfo,
+    identify_block_builder,
+};
 pub mod mempool;
 pub use safety::{BundleIntent, GuardDenial, SafetyConfig, SafetyGuard, SendMode, SendPermit, SimVerification};
 pub use titan::{BuilderKind, BuilderSet, FlashbotsAuth, LandingClient, SearcherSigner};
@@ -284,6 +292,7 @@ mod tests {
         for (name, src) in [
             ("titan.rs", include_str!("titan.rs")),
             ("auction.rs", include_str!("auction.rs")),
+            ("competitor.rs", include_str!("competitor.rs")),
             ("safety.rs", include_str!("safety.rs")),
             ("ledger.rs", include_str!("ledger.rs")),
         ] {

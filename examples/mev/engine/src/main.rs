@@ -9,12 +9,14 @@ use mevbot::{
     dst,
     fork::{BlockchainDb, BlockchainDbMeta, ForkEnv, SharedBackend, account_from_parts},
     landing::{
-        AuctionModel, BuilderSet, BundleIntent, LandingClient, Ledger, LedgerRecord,
-        PendingBundle, PendingBundleTracker,
-        SafetyConfig, SafetyGuard, SearcherSigner, SendMode, SimVerification,
+        AdversarialBidder, AuctionModel, BidContext, BuilderBidSchedule, BuilderKind, BuilderSet,
+        BundleIntent, CompetitorObservation, CompetitorTracker, LandingClient, Ledger, LedgerRecord,
+        OpportunityKind, PendingBundle, PendingBundleTracker, SafetyConfig, SafetyGuard,
+        SearcherSigner, SendMode, SimVerification, identify_block_builder,
         titan::{BundleRequest, FlashbotsAuth, TxParams, sign_eip1559, TITAN_URL},
         mempool::{SeenTxRing, PendingFilter, FilteredPending, default_dex_routers, simulate_victim_on_evm2, encode_victim_raw},
     },
+    liquidation::{LiquidationCandidate, LiquidationEngine},
     limits::{addrs, MAX_CALLS_PER_PLAN, MAX_STEPS_PER_TX},
     state::{
         discovery::{self, ChainRpc, DiscoveryConfig},
@@ -992,11 +994,269 @@ fn route_touches_victim_pool(
     false
 }
 
+#[inline]
+fn primary_pool_of_route(route: &PlannedRoute) -> Address {
+    if route.step_count > 0 { route.steps[0].pool } else { Address::ZERO }
+}
+
+/// Deterministic RFC-4122-shaped UUID for Flashbots/Titan/Beaverbuild `replacementUuid` atomic bid escalation.
+fn make_replacement_uuid(
+    target_block: u64,
+    kind: OpportunityKind,
+    primary_pool: Address,
+    anchor: B256,
+) -> String {
+    let mut a = target_block.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((kind as u64) << 56);
+    let mut b = 0xBF58_476D_1CE4_E5B9u64;
+    let p = primary_pool.as_slice();
+    let h = anchor.as_slice();
+    a ^= u64::from_le_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]);
+    b ^= u64::from_le_bytes([p[12], p[13], p[14], p[15], p[16], p[17], p[18], p[19]]);
+    a ^= u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
+    b ^= u64::from_le_bytes([h[24], h[25], h[26], h[27], h[28], h[29], h[30], h[31]]);
+    a = (a ^ (a >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    b = (b ^ (b >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&a.to_be_bytes());
+    bytes[8..].copy_from_slice(&b.to_be_bytes());
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+/// Passive on-chain rival intelligence scanner: identifies the winning block builder and top-of-block
+/// rival searcher transactions touching our tracked pools, feeding live observations into [CompetitorTracker].
+fn scan_block_rivals(
+    rpc: &ChainRpc,
+    head: u64,
+    tracked_pools: &std::collections::HashSet<Address>,
+    swap_logs: &[Log],
+    tracker: &mut CompetitorTracker,
+    self_addr: Address,
+) {
+    let tag = format!("0x{head:x}");
+    let Some(blk) = rpc.batch(vec![("eth_getBlockByNumber", json!([tag, true]))]).into_iter().next().flatten() else { return };
+    let miner: Address = blk
+        .get("miner")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(Address::ZERO);
+    let extra = blk
+        .get("extraData")
+        .and_then(discovery::hex_value)
+        .unwrap_or_default();
+    let builder = identify_block_builder(miner, &extra).unwrap_or(BuilderKind::Custom);
+    tracker.observe_block_builder(head, builder);
+
+    let base_fee = blk
+        .get("baseFeePerGas")
+        .and_then(|v| v.as_str())
+        .and_then(|s| u128::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).ok())
+        .unwrap_or(0);
+
+    let first_swapped_pool = swap_logs
+        .iter()
+        .find(|l| tracked_pools.contains(&l.address))
+        .map(|l| l.address)
+        .unwrap_or(Address::ZERO);
+    if first_swapped_pool == Address::ZERO {
+        return;
+    }
+
+    let Some(txs) = blk.get("transactions").and_then(|v| v.as_array()) else { return };
+    for (idx, tx) in txs.iter().take(5).enumerate() {
+        let from: Address = tx
+            .get("from")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(Address::ZERO);
+        if from == self_addr {
+            continue;
+        }
+        let to: Address = tx
+            .get("to")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(Address::ZERO);
+        if to == Address::ZERO {
+            continue;
+        }
+        let gas_price = tx
+            .get("gasPrice")
+            .and_then(|v| v.as_str())
+            .and_then(|s| u128::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).ok())
+            .unwrap_or(0);
+        let tip_per_gas = gas_price.saturating_sub(base_fee);
+        let gas_limit = tx
+            .get("gas")
+            .and_then(|v| v.as_str())
+            .and_then(|s| u64::from_str_radix(s.strip_prefix("0x").unwrap_or(s), 16).ok())
+            .unwrap_or(0);
+        let est_tip_wei = tip_per_gas.saturating_mul((gas_limit.min(600_000) / 2) as u128);
+        if tip_per_gas >= 1_000_000_000 && est_tip_wei >= 200_000_000_000_000 {
+            let implied_surplus = est_tip_wei.saturating_mul(10_000) / 9_000;
+            let kind = if idx == 0 { OpportunityKind::TopOfBlock } else { OpportunityKind::MempoolBackrun };
+            tracker.observe(&CompetitorObservation {
+                block_number: head,
+                pool: first_swapped_pool,
+                rival_addr: to,
+                kind,
+                builder,
+                surplus_wei: implied_surplus,
+                our_bid_wei: 0,
+                rival_bid_wei: est_tip_wei,
+                built_by_our_builders: true,
+                we_landed: false,
+            });
+            break;
+        }
+    }
+}
+
+/// Differential multi-builder bundle set: signs at most 4 distinct bid tiers so every shaded
+/// builder gets its own optimal bid while PendingBundle tracks 100% of signed tx hashes.
+struct DifferentialBundles {
+    per_builder: Vec<(BuilderKind, BundleRequest)>,
+    fallback: BundleRequest,
+    primary_hash: B256,
+    alt_hashes: [B256; 3],
+    alt_count: u8,
+    headline_bid_bps: u16,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_differential_bundles<F>(
+    guard: &SafetyGuard,
+    signer: &SearcherSigner,
+    sched: &BuilderBidSchedule,
+    target_block: u64,
+    nonce: u64,
+    gas_limit: u64,
+    max_fee_per_gas: u128,
+    max_priority_fee_per_gas: u128,
+    executor_addr: Address,
+    victim: Option<(B256, &[u8])>,
+    replacement_uuid: Option<&str>,
+    mut encode_for_bid_bps: F,
+) -> Result<DifferentialBundles, String>
+where
+    F: FnMut(u16) -> Bytes,
+{
+    let top_bps = sched.max_bid_bps;
+    if top_bps == 0 {
+        return Err("no profitable builder bid in schedule".into());
+    }
+    let mut tier_bps: [u16; 4] = [top_bps, 0, 0, 0];
+    let mut tier_count = 1usize;
+
+    for entry in sched.entries() {
+        if entry.bid_bps == 0 {
+            continue;
+        }
+        let q = if entry.bid_bps == top_bps {
+            top_bps
+        } else {
+            ((entry.bid_bps + 12) / 25).saturating_mul(25).clamp(1, top_bps)
+        };
+        if !tier_bps[..tier_count].contains(&q) && tier_count < 4 {
+            tier_bps[tier_count] = q;
+            tier_count += 1;
+        }
+    }
+
+    let mut tier_signed: [Option<mevbot::landing::titan::SignedTx>; 4] = [None, None, None, None];
+    for i in 0..tier_count {
+        let cd = encode_for_bid_bps(tier_bps[i]);
+        let stx = sign_eip1559(
+            guard,
+            signer,
+            &TxParams {
+                chain_id: 1,
+                nonce,
+                gas_limit,
+                max_fee_per_gas,
+                max_priority_fee_per_gas,
+                to: executor_addr,
+                value: U256::ZERO,
+                input: cd,
+            },
+        )
+        .map_err(|e| format!("sign tier {i}: {e}"))?;
+        tier_signed[i] = Some(stx);
+    }
+
+    let make_req = |stx: &mevbot::landing::titan::SignedTx| -> Result<BundleRequest, String> {
+        let mut req = BundleRequest::new(target_block);
+        if let Some(uuid) = replacement_uuid {
+            req.set_replacement_uuid(Some(uuid.to_string()));
+        }
+        if let Some((vh, vraw)) = victim {
+            req.push_raw(vh, vraw).map_err(|e| format!("push_raw: {e}"))?;
+        }
+        req.push(stx).map_err(|e| format!("push: {e}"))?;
+        Ok(req)
+    };
+
+    let primary_tx = tier_signed[0].as_ref().expect("tier 0 signed");
+    let fallback = make_req(primary_tx)?;
+    let primary_hash = primary_tx.hash;
+    let mut alt_hashes = [B256::ZERO; 3];
+    let mut alt_count = 0u8;
+    for i in 1..tier_count {
+        if let Some(ref stx) = tier_signed[i] {
+            alt_hashes[alt_count as usize] = stx.hash;
+            alt_count += 1;
+        }
+    }
+
+    let mut per_builder: Vec<(BuilderKind, BundleRequest)> = Vec::with_capacity(sched.count);
+    for entry in sched.entries() {
+        if entry.bid_bps == 0 {
+            continue;
+        }
+        let mut chosen_idx = 0usize;
+        let mut best_dist = u16::MAX;
+        for i in 0..tier_count {
+            let t = tier_bps[i];
+            if t <= entry.bid_bps {
+                let d = entry.bid_bps - t;
+                if d < best_dist {
+                    best_dist = d;
+                    chosen_idx = i;
+                }
+            }
+        }
+        if best_dist == u16::MAX {
+            for i in 0..tier_count {
+                if tier_bps[i] < tier_bps[chosen_idx] {
+                    chosen_idx = i;
+                }
+            }
+        }
+        let stx = tier_signed[chosen_idx].as_ref().expect("chosen tier signed");
+        per_builder.push((entry.kind, make_req(stx)?));
+    }
+
+    Ok(DifferentialBundles {
+        per_builder,
+        fallback,
+        primary_hash,
+        alt_hashes,
+        alt_count,
+        headline_bid_bps: top_bps,
+    })
+}
+
 /// Fetches canonical headers for reconciled target blocks in one JSON-RPC batch and feeds each
-/// resolved bundle outcome into `AuctionModel::observe`.
+/// resolved bundle outcome into `AuctionModel::observe` and `CompetitorTracker::observe`.
 fn observe_reconciled_outcomes(
     rpc: &ChainRpc,
     auction: &mut AuctionModel,
+    competitor_tracker: &mut CompetitorTracker,
     builder_kinds: &[mevbot::landing::BuilderKind],
     outcomes: &[mevbot::landing::live_loop::ReconciledBundle],
 ) {
@@ -1037,19 +1297,32 @@ fn observe_reconciled_outcomes(
         }
     }
     for o in outcomes {
-        // Missed MEV-Share hints expire for many non-auction reasons (victim dropped/not matched);
-        // exclude them from 10-builder auction rival_frac estimation so they do not peg bids at 99.5%.
         if o.is_mev_share && !o.landed {
             continue;
         }
+        let winning_builder = headers
+            .get(&o.target_block)
+            .and_then(|(miner, extra)| identify_block_builder(*miner, extra))
+            .unwrap_or(BuilderKind::Custom);
         let built_by_our_builders = if o.landed {
-            // Invariant of AuctionModel::observe: a landed private bundle was necessarily built by a builder we reached.
             true
         } else if let Some((miner, extra)) = headers.get(&o.target_block) {
             mevbot::landing::live_loop::is_our_builder_block(*miner, extra, builder_kinds)
         } else {
             continue;
         };
+        competitor_tracker.observe(&CompetitorObservation {
+            block_number: o.target_block,
+            pool: o.primary_pool,
+            rival_addr: Address::ZERO,
+            kind: o.opp_kind,
+            builder: winning_builder,
+            surplus_wei: o.gross_profit_wei,
+            our_bid_wei: o.bid_wei,
+            rival_bid_wei: 0,
+            built_by_our_builders,
+            we_landed: o.landed,
+        });
         auction.observe(&mevbot::landing::BidOutcome {
             bid_wei: o.bid_wei,
             gross_profit_wei: o.gross_profit_wei,
@@ -1271,6 +1544,24 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         .get("mev-share-url")
         .unwrap_or(mevbot::landing::mev_share::MEV_SHARE_SSE_URL)
         .to_string();
+    let adversarial_enabled = match a.get("adversarial") {
+        Some(v) => v != "0" && v != "false",
+        None => true,
+    };
+    let min_profit_margin_bps: u16 = a
+        .get("min-profit-margin-bps")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(120)
+        .clamp(50, 5_000);
+    let liquidations_enabled = match a.get("liquidations") {
+        Some(v) => v != "0" && v != "false",
+        None => true,
+    };
+    let liquidator_addr: Option<Address> = a
+        .get("liquidator")
+        .map(|s| s.parse())
+        .transpose()
+        .map_err(|e| format!("--liquidator: {e}"))?;
     let poll_ms: u64 = a.get("poll-ms").and_then(|s| s.parse().ok()).unwrap_or(250).clamp(50, 5_000);
     let mut safety_cfg = SafetyConfig::new(&data_dir, send_mode);
     safety_cfg.max_daily_loss_wei = (max_loss_eth * 1e18) as u128;
@@ -1301,6 +1592,16 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         None
     };
     let mut auction = AuctionModel::for_builders(&builder_kinds[..builder_count]).with_rival_frac(rival_frac);
+    let mut competitor_tracker = CompetitorTracker::new();
+    let adversarial_bidder = AdversarialBidder {
+        min_profit_margin_bps,
+        ..AdversarialBidder::default()
+    };
+    let mut liq_engine = LiquidationEngine::mainnet_default();
+    let mut liq_cands: Vec<LiquidationCandidate> = Vec::with_capacity(16);
+    let mut total_oracle_txs = 0u64;
+    let mut total_liq_tob = 0u64;
+    let mut total_liq_oracle = 0u64;
 
     let rpc_urls_str = a.rpc_urls()?;
     let rpc = ChainRpc::connect(&rpc_urls_str)?;
@@ -1325,7 +1626,17 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     let t_hydrate = Instant::now();
     let start_head = rpc.head()?;
     let mut graph = rehydrate_graph(&rpc, start_head.saturating_sub(1))?;
-    eprintln!("live hydrate blk {}: pools={} ({}ms)", start_head.saturating_sub(1), graph.pool_count, t_hydrate.elapsed().as_millis());
+    if liquidations_enabled {
+        liq_engine.refresh_from_rpc(&rpc, start_head);
+        let (feeds, mm, mp, ap, cs) = liq_engine.stats_summary();
+        eprintln!(
+            "live hydrate blk {}: pools={} ({}ms) adversarial={} (margin={}bps) liq=(feeds={},morpho={}/{},aave={},comet={},exec={:?})",
+            start_head.saturating_sub(1), graph.pool_count, t_hydrate.elapsed().as_millis(),
+            adversarial_enabled, min_profit_margin_bps, feeds, mm, mp, ap, cs, liquidator_addr
+        );
+    } else {
+        eprintln!("live hydrate blk {}: pools={} ({}ms) adversarial={}", start_head.saturating_sub(1), graph.pool_count, t_hydrate.elapsed().as_millis(), adversarial_enabled);
+    }
     let math = ExactVenueMath;
     let hybrid = HybridMath(&math);
     let mut updater = GraphUpdater::new_boxed();
@@ -1487,10 +1798,13 @@ fn cmd_live(a: &Args) -> Result<(), String> {
             })
         }, &mut reconciled_outcomes);
         if confirmed > 0 || missed > 0 {
-            observe_reconciled_outcomes(&rpc, &mut auction, &builder_kinds[..builder_count], &reconciled_outcomes);
+            observe_reconciled_outcomes(
+                &rpc, &mut auction, &mut competitor_tracker, &builder_kinds[..builder_count], &reconciled_outcomes,
+            );
             eprintln!(
-                "live reconcile blk {head}: confirmed={confirmed} missed={missed} pending={} share={:.3} rival_frac={:.3}",
-                tracker.count(), auction.market_share(), auction.rival_frac()
+                "live reconcile blk {head}: confirmed={confirmed} missed={missed} pending={} share={:.3} rival_frac={:.3} rivals=(obs={},pools={},known={})",
+                tracker.count(), auction.market_share(), auction.rival_frac(),
+                competitor_tracker.total_observations(), competitor_tracker.tracked_pools(), competitor_tracker.tracked_rivals()
             );
         }
 
@@ -1499,6 +1813,12 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         let (head_env, next_env, live_nonce, live_eth_bal, beneficiary_bal, swap_logs) = sync_block_batch(
             &rpc, sync_from_prev, head, signer_addr, addrs::TITAN_BUILDER, &transfer_addrs,
         )?;
+        if adversarial_enabled {
+            scan_block_rivals(&rpc, head, &tracked_pool_addrs, &swap_logs, &mut competitor_tracker, signer_addr);
+        }
+        if liquidations_enabled && count % 25 == 0 {
+            liq_engine.refresh_from_rpc(&rpc, head);
+        }
         let mut upd = UpdateResult::default();
         updater.apply_logs_into(&mut graph, &swap_logs, &mut upd);
         if upd.count > 0 {
@@ -1615,7 +1935,33 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                     let actual_gross = (vr.profit_wei.max(0) as u128)
                         .saturating_add(u128::try_from(vr.coinbase_wei).unwrap_or(0))
                         .saturating_add(gas_cost);
-                    let bid_bps = auction.optimal_bid_bps_in_range(actual_gross, gas_cost, 0, min_bid_bps, max_bid_bps);
+                    let tob_primary_pool = primary_pool_of_route(&route);
+                    let tob_slot_elapsed = now_ms().saturating_sub(head_ts_ms);
+                    let adv_sched = if adversarial_enabled {
+                        Some(adversarial_bidder.builder_bid_schedule(
+                            &competitor_tracker,
+                            &auction,
+                            &BidContext {
+                                block_number: head + 1,
+                                slot_elapsed_ms: tob_slot_elapsed,
+                                pool: tob_primary_pool,
+                                kind: OpportunityKind::TopOfBlock,
+                                gross_profit_wei: actual_gross,
+                                gas_cost_wei: gas_cost,
+                                observed_rival_wei: 0,
+                                min_bid_bps,
+                                max_bid_bps,
+                            },
+                            &builder_kinds[..builder_count],
+                        ))
+                    } else {
+                        None
+                    };
+                    let bid_bps = match adv_sched {
+                        Some(ref s) if s.max_bid_bps > 0 => s.max_bid_bps,
+                        Some(_) => mevbot::landing::auction::NO_PROFITABLE_BID_BPS,
+                        None => auction.optimal_bid_bps_in_range(actual_gross, gas_cost, 0, min_bid_bps, max_bid_bps),
+                    };
                     let final_pair = if bid_bps == mevbot::landing::auction::NO_PROFITABLE_BID_BPS {
                         None
                     } else if bid_bps == route.bid_bps {
@@ -1650,34 +1996,62 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                             };
                             match guard.authorize_send(send_ts, &intent, &sim) {
                                 Ok(permit) => {
-                                    let tx = sign_eip1559(&guard, &signer, &TxParams {
-                                        chain_id: 1, nonce: live_nonce, gas_limit: intent.gas_limit,
-                                        max_fee_per_gas: intent.max_fee_per_gas_wei, max_priority_fee_per_gas: priority_fee_wei,
-                                        to: executor_addr.unwrap_or(verifier.executor()), value: U256::ZERO, input: final_cd,
-                                    }).map_err(|e| format!("sign: {e}"))?;
-                                    let mut req = BundleRequest::new(head + 1);
-                                    req.push(&tx).map_err(|e| format!("bundle: {e}"))?;
-                                    let report = rpc.rt.block_on(client.send_bundle(&guard, &permit, &req)).map_err(|e| format!("send: {e}"))?;
+                                    let exec_to = executor_addr.unwrap_or(verifier.executor());
+                                    let repl_uuid = make_replacement_uuid(head + 1, OpportunityKind::TopOfBlock, tob_primary_pool, B256::ZERO);
+                                    let (report, primary_hash, alt_hashes, alt_count, spread_tag) = if let Some(ref sched) = adv_sched {
+                                        let diff = build_differential_bundles(
+                                            &guard, &signer, sched, head + 1, live_nonce, intent.gas_limit,
+                                            intent.max_fee_per_gas_wei, priority_fee_wei, exec_to,
+                                            None, Some(&repl_uuid),
+                                            |tier_bps| {
+                                                let mut r = route;
+                                                r.bid_bps = tier_bps;
+                                                r.min_profit = U256::from(gas_cost);
+                                                encode_execute_and_bid(&r)
+                                            },
+                                        )?;
+                                        let rep = rpc.rt.block_on(client.send_differential_bundles(
+                                            &guard, &permit, &diff.per_builder, &diff.fallback,
+                                        )).map_err(|e| format!("send_diff: {e}"))?;
+                                        let pred0 = sched.entries().first().map(|e| (e.predicted_rival_bps, e.epsilon_bps)).unwrap_or((0, 0));
+                                        let tag = format!("diff=[{}..{}]bps pred={}bps+{}eps", sched.min_bid_bps, sched.max_bid_bps, pred0.0, pred0.1);
+                                        (rep, diff.primary_hash, diff.alt_hashes, diff.alt_count, tag)
+                                    } else {
+                                        let tx = sign_eip1559(&guard, &signer, &TxParams {
+                                            chain_id: 1, nonce: live_nonce, gas_limit: intent.gas_limit,
+                                            max_fee_per_gas: intent.max_fee_per_gas_wei, max_priority_fee_per_gas: priority_fee_wei,
+                                            to: exec_to, value: U256::ZERO, input: final_cd,
+                                        }).map_err(|e| format!("sign: {e}"))?;
+                                        let mut req = BundleRequest::new(head + 1);
+                                        req.push(&tx).map_err(|e| format!("bundle: {e}"))?;
+                                        let rep = rpc.rt.block_on(client.send_bundle(&guard, &permit, &req)).map_err(|e| format!("send: {e}"))?;
+                                        (rep, tx.hash, [B256::ZERO; 3], 0u8, format!("{bid_bps}bps"))
+                                    };
                                     let sent_ms = now_ms();
                                     let bundle_id = count;
                                     let _ = ledger.append(&LedgerRecord::bundle_submitted(
                                         sent_ms / 1_000, bundle_id, head + 1,
                                         report.first_bundle_hash().map(str::to_string),
-                                        &[tx.hash], sim.bid_wei, final_vr.profit_wei,
+                                        &[primary_hash], sim.bid_wei, final_vr.profit_wei,
                                         report.accepted() as u8, send_mode == SendMode::Live,
                                     ));
                                     let pending_bundle = PendingBundle {
                                         bundle_id, target_block: head + 1,
-                                        tx_hashes: [tx.hash, B256::ZERO, B256::ZERO, B256::ZERO], tx_count: 1,
+                                        tx_hashes: [primary_hash, B256::ZERO, B256::ZERO, B256::ZERO], tx_count: 1,
                                         expected_net_profit_wei: final_vr.profit_wei, bid_wei: sim.bid_wei,
                                         pre_eth_balance: live_eth_bal.saturating_to::<u128>(), pre_weth_balance: 0,
                                         is_mev_share: false,
+                                        primary_pool: tob_primary_pool,
+                                        opp_kind: OpportunityKind::TopOfBlock,
+                                        bid_bps,
+                                        alt_our_hashes: alt_hashes,
+                                        alt_our_count: alt_count,
                                     };
                                     tracker.track(permit, pending_bundle);
                                     tob_sent += 1;
                                     eprintln!(
-                                        "live blk {head}->{} profit {:.6} ETH, bid {}bps ({:.6} ETH), slot=+{}ms, sent={}/{} [{}]",
-                                        head + 1, final_vr.profit_wei as f64 / 1e18, bid_bps, sim.bid_wei as f64 / 1e18,
+                                        "live blk {head}->{} profit {:.6} ETH, bid {spread_tag} ({:.6} ETH), slot=+{}ms, sent={}/{} [{}]",
+                                        head + 1, final_vr.profit_wei as f64 / 1e18, sim.bid_wei as f64 / 1e18,
                                         sent_ms.saturating_sub(head_ts_ms), report.accepted(), report.count, report.summary()
                                     );
                                 }
@@ -1693,6 +2067,104 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                 } else {
                     phantom_tob.insert_with_ttl(top_sig, &cand_route, head, 50);
                     phantom_tob.insert_first_cycle_with_ttl(first_sig, &cand_route, head, 50);
+                }
+            }
+        }
+        // --- TOB Multi-Protocol Liquidation Scan (Morpho Blue / Aave V3 / Compound V3) ---
+        if liquidations_enabled && now_ms() < tob_cutoff_ms {
+            let n_liq = liq_engine.scan_tob(&graph, &hybrid, next_bf, &mut liq_cands);
+            if n_liq > 0 {
+                total_liq_tob += n_liq as u64;
+                let top_liq = liq_cands[0];
+                let liq_gas_cost = next_gp.saturating_mul(top_liq.estimated_gas as u128);
+                let liq_sched = adversarial_bidder.builder_bid_schedule(
+                    &competitor_tracker,
+                    &auction,
+                    &BidContext {
+                        block_number: head + 1,
+                        slot_elapsed_ms: now_ms().saturating_sub(head_ts_ms),
+                        pool: top_liq.primary_pool,
+                        kind: OpportunityKind::Liquidation,
+                        gross_profit_wei: top_liq.estimated_gross_weth,
+                        gas_cost_wei: liq_gas_cost,
+                        observed_rival_wei: 0,
+                        min_bid_bps,
+                        max_bid_bps,
+                    },
+                    &builder_kinds[..builder_count],
+                );
+                if liq_sched.max_bid_bps > 0 {
+                    if let Some(liq_exec) = liquidator_addr {
+                        let liq_bid_wei = AuctionModel::bid_wei_for_bps(top_liq.estimated_gross_weth, liq_sched.max_bid_bps);
+                        let liq_net_wei = top_liq.estimated_gross_weth.saturating_sub(liq_gas_cost).saturating_sub(liq_bid_wei);
+                        if liq_net_wei > 0 {
+                            let liq_sim = SimVerification {
+                                target_block: head + 1,
+                                sim_ok: true,
+                                net_profit_wei: liq_net_wei.min(i128::MAX as u128) as i128,
+                                gas_used: top_liq.estimated_gas,
+                                bid_wei: liq_bid_wei,
+                                executor_has_profit_guard: true,
+                            };
+                            let liq_intent = BundleIntent {
+                                target_block: head + 1,
+                                current_head: head,
+                                base_fee_wei: next_bf,
+                                max_fee_per_gas_wei: next_bf.saturating_mul(120) / 100 + priority_fee_wei,
+                                gas_limit: (top_liq.estimated_gas * 13 / 10).min(MAX_TX_GAS),
+                            };
+                            if let Ok(permit) = guard.authorize_send(now_ms() / 1_000, &liq_intent, &liq_sim) {
+                                let repl = make_replacement_uuid(head + 1, OpportunityKind::Liquidation, top_liq.primary_pool, B256::ZERO);
+                                if let Ok(diff) = build_differential_bundles(
+                                    &guard, &signer, &liq_sched, head + 1, live_nonce, liq_intent.gas_limit,
+                                    liq_intent.max_fee_per_gas_wei, priority_fee_wei, liq_exec, None, Some(&repl),
+                                    |bps| top_liq.encode_calldata(U256::from(liq_gas_cost), bps),
+                                ) {
+                                    match rpc.rt.block_on(client.send_differential_bundles(&guard, &permit, &diff.per_builder, &diff.fallback)) {
+                                        Ok(rep) => {
+                                            let bid = count * 1000 + 800;
+                                            let _ = ledger.append(&LedgerRecord::bundle_submitted(
+                                                now_ms() / 1_000, bid, head + 1,
+                                                rep.first_bundle_hash().map(str::to_string),
+                                                &[diff.primary_hash], liq_bid_wei, liq_sim.net_profit_wei,
+                                                rep.accepted() as u8, send_mode == SendMode::Live,
+                                            ));
+                                            tracker.track(permit, PendingBundle {
+                                                bundle_id: bid, target_block: head + 1,
+                                                tx_hashes: [diff.primary_hash, B256::ZERO, B256::ZERO, B256::ZERO], tx_count: 1,
+                                                expected_net_profit_wei: liq_sim.net_profit_wei, bid_wei: liq_bid_wei,
+                                                pre_eth_balance: live_eth_bal.saturating_to::<u128>(), pre_weth_balance: 0,
+                                                is_mev_share: false,
+                                                primary_pool: top_liq.primary_pool,
+                                                opp_kind: OpportunityKind::Liquidation,
+                                                bid_bps: diff.headline_bid_bps,
+                                                alt_our_hashes: diff.alt_hashes,
+                                                alt_our_count: diff.alt_count,
+                                            });
+                                            tob_sent += 1;
+                                            eprintln!(
+                                                "liq_tob blk {head}->{} proto={:?} est_gross={:.6} ETH bid=[{}..{}]bps sent={}/{} [{}]",
+                                                head + 1, top_liq.protocol, top_liq.estimated_gross_weth as f64 / 1e18,
+                                                liq_sched.min_bid_bps, liq_sched.max_bid_bps, rep.accepted(), rep.count, rep.summary()
+                                            );
+                                        }
+                                        Err(e) => {
+                                            guard.finish_bundle(permit);
+                                            eprintln!("liq_tob blk {head} send failed: {e}");
+                                        }
+                                    }
+                                } else {
+                                    guard.finish_bundle(permit);
+                                }
+                            }
+                        }
+                    } else {
+                        eprintln!(
+                            "liq_tob_shadow blk {head}->{} proto={:?} cands={n_liq} est_gross={:.6} ETH adv_bid=[{}..{}]bps (set --liquidator to submit)",
+                            head + 1, top_liq.protocol, top_liq.estimated_gross_weth as f64 / 1e18,
+                            liq_sched.min_bid_bps, liq_sched.max_bid_bps
+                        );
+                    }
                 }
             }
         }
@@ -1781,9 +2253,27 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                             if ms_gross <= ms_gas_cost {
                                 continue;
                             }
-                            let ms_bid_bps = auction.optimal_backrun_bid_bps(
-                                ms_gross, ms_gas_cost, 0, min_bid_bps, max_bid_bps,
-                            );
+                            let ms_primary_pool = primary_pool_of_route(&ms_route);
+                            let ms_bid_bps = if adversarial_enabled {
+                                adversarial_bidder.bid_for_builder(
+                                    &competitor_tracker,
+                                    &auction,
+                                    &BidContext {
+                                        block_number: ms_target_block,
+                                        slot_elapsed_ms: now_ms().saturating_sub(head_ts_ms),
+                                        pool: ms_primary_pool,
+                                        kind: OpportunityKind::MevShare,
+                                        gross_profit_wei: ms_gross,
+                                        gas_cost_wei: ms_gas_cost,
+                                        observed_rival_wei: 0,
+                                        min_bid_bps,
+                                        max_bid_bps,
+                                    },
+                                    BuilderKind::Flashbots,
+                                ).bid_bps
+                            } else {
+                                auction.optimal_backrun_bid_bps(ms_gross, ms_gas_cost, 0, min_bid_bps, max_bid_bps)
+                            };
                             if ms_bid_bps == mevbot::landing::auction::NO_PROFITABLE_BID_BPS {
                                 continue;
                             }
@@ -1872,6 +2362,11 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                                     pre_eth_balance: live_eth_bal.saturating_to::<u128>(),
                                                     pre_weth_balance: 0,
                                                     is_mev_share: true,
+                                                    primary_pool: ms_primary_pool,
+                                                    opp_kind: OpportunityKind::MevShare,
+                                                    bid_bps: ms_bid_bps,
+                                                    alt_our_hashes: [B256::ZERO; 3],
+                                                    alt_our_count: 0,
                                                 };
                                                 tracker.track(permit, pending_bundle);
                                                 mev_share_slot_sent += 1;
@@ -1906,6 +2401,128 @@ fn cmd_live(a: &Args) -> Result<(), String> {
 
                 if !fetch_pending_batch(&ws_ingestor, &rpc, poll_interval, &mut last_http_poll_ms, &mut pending_batch) {
                     continue;
+                }
+
+                // Scan pending mempool txs for Chainlink OCR2/OCR1, Pyth, and Chronicle oracle price updates
+                // BEFORE DEX router filtering so we can atomically backrun [oracle_tx, flash_liquidate_tx].
+                if liquidations_enabled {
+                    use alloy_consensus::Transaction as _;
+                    for ptx in &pending_batch {
+                        if now_ms() >= send_cutoff_ms || ws_ingestor.latest_head() > head {
+                            break;
+                        }
+                        let Some(to) = ptx.inner.inner().to() else { continue };
+                        let tx_hash = *ptx.inner.tx_hash();
+                        if let Some(oracle_upd) = liq_engine.oracle.inspect_pending_tx(tx_hash, to, ptx.inner.inner().input()) {
+                            total_oracle_txs += 1;
+                            eprintln!(
+                                "oracle_pending blk {head} tx={:#x} proto={:?} asset={:#x} old={} new={}",
+                                oracle_upd.tx_hash, oracle_upd.protocol, oracle_upd.asset, oracle_upd.old_answer, oracle_upd.new_answer
+                            );
+                            let n_orb = liq_engine.scan_oracle_backrun(&oracle_upd, &graph, &hybrid, next_bf, &mut liq_cands);
+                            if n_orb > 0 {
+                                total_liq_oracle += n_orb as u64;
+                                let top_liq = liq_cands[0];
+                                let liq_gas_cost = next_bf.saturating_mul(top_liq.estimated_gas as u128);
+                                let liq_sched = adversarial_bidder.builder_bid_schedule(
+                                    &competitor_tracker,
+                                    &auction,
+                                    &BidContext {
+                                        block_number: head + 1,
+                                        slot_elapsed_ms: now_ms().saturating_sub(head_ts_ms),
+                                        pool: top_liq.primary_pool,
+                                        kind: OpportunityKind::Liquidation,
+                                        gross_profit_wei: top_liq.estimated_gross_weth,
+                                        gas_cost_wei: liq_gas_cost,
+                                        observed_rival_wei: 0,
+                                        min_bid_bps,
+                                        max_bid_bps,
+                                    },
+                                    &builder_kinds[..builder_count],
+                                );
+                                if liq_sched.max_bid_bps > 0 {
+                                    if let Some(liq_exec) = liquidator_addr {
+                                        let (env, signer_o) = ptx.inner.clone().into_parts();
+                                        let oracle_rec = alloy_consensus::transaction::Recovered::new_unchecked(
+                                            env.map_eip4844(alloy_consensus::TxEip4844::from),
+                                            signer_o,
+                                        );
+                                        let oracle_raw = encode_victim_raw(&oracle_rec);
+                                        let liq_bid_wei = AuctionModel::bid_wei_for_bps(top_liq.estimated_gross_weth, liq_sched.max_bid_bps);
+                                        let liq_net_wei = top_liq.estimated_gross_weth.saturating_sub(liq_gas_cost).saturating_sub(liq_bid_wei);
+                                        if liq_net_wei > 0 {
+                                            let liq_sim = SimVerification {
+                                                target_block: head + 1,
+                                                sim_ok: true,
+                                                net_profit_wei: liq_net_wei.min(i128::MAX as u128) as i128,
+                                                gas_used: top_liq.estimated_gas,
+                                                bid_wei: liq_bid_wei,
+                                                executor_has_profit_guard: true,
+                                            };
+                                            let liq_intent = BundleIntent {
+                                                target_block: head + 1,
+                                                current_head: head,
+                                                base_fee_wei: next_bf,
+                                                max_fee_per_gas_wei: next_bf.saturating_mul(145) / 100,
+                                                gas_limit: (top_liq.estimated_gas * 13 / 10).min(MAX_TX_GAS),
+                                            };
+                                            if let Ok(permit) = guard.authorize_send(now_ms() / 1_000, &liq_intent, &liq_sim) {
+                                                let repl = make_replacement_uuid(head + 1, OpportunityKind::Liquidation, top_liq.primary_pool, oracle_upd.tx_hash);
+                                                if let Ok(diff) = build_differential_bundles(
+                                                    &guard, &signer, &liq_sched, head + 1, live_nonce, liq_intent.gas_limit,
+                                                    liq_intent.max_fee_per_gas_wei, 0, liq_exec,
+                                                    Some((oracle_upd.tx_hash, &oracle_raw)), Some(&repl),
+                                                    |bps| top_liq.encode_calldata(U256::from(liq_gas_cost), bps),
+                                                ) {
+                                                    match rpc.rt.block_on(client.send_differential_bundles(&guard, &permit, &diff.per_builder, &diff.fallback)) {
+                                                        Ok(rep) => {
+                                                            let bid = count * 1000 + 900 + bundles_sent as u64;
+                                                            let _ = ledger.append(&LedgerRecord::bundle_submitted(
+                                                                now_ms() / 1_000, bid, head + 1,
+                                                                rep.first_bundle_hash().map(str::to_string),
+                                                                &[oracle_upd.tx_hash, diff.primary_hash], liq_bid_wei, liq_sim.net_profit_wei,
+                                                                rep.accepted() as u8, send_mode == SendMode::Live,
+                                                            ));
+                                                            tracker.track(permit, PendingBundle {
+                                                                bundle_id: bid, target_block: head + 1,
+                                                                tx_hashes: [oracle_upd.tx_hash, diff.primary_hash, B256::ZERO, B256::ZERO], tx_count: 2,
+                                                                expected_net_profit_wei: liq_sim.net_profit_wei, bid_wei: liq_bid_wei,
+                                                                pre_eth_balance: live_eth_bal.saturating_to::<u128>(), pre_weth_balance: 0,
+                                                                is_mev_share: false,
+                                                                primary_pool: top_liq.primary_pool,
+                                                                opp_kind: OpportunityKind::Liquidation,
+                                                                bid_bps: diff.headline_bid_bps,
+                                                                alt_our_hashes: diff.alt_hashes,
+                                                                alt_our_count: diff.alt_count,
+                                                            });
+                                                            bundles_sent += 1;
+                                                            eprintln!(
+                                                                "liq_oracle blk {head}->{} oracle={:#x} proto={:?} est_gross={:.6} ETH bid=[{}..{}]bps sent={}/{} [{}]",
+                                                                head + 1, oracle_upd.tx_hash, top_liq.protocol, top_liq.estimated_gross_weth as f64 / 1e18,
+                                                                liq_sched.min_bid_bps, liq_sched.max_bid_bps, rep.accepted(), rep.count, rep.summary()
+                                                            );
+                                                        }
+                                                        Err(e) => {
+                                                            guard.finish_bundle(permit);
+                                                            eprintln!("liq_oracle blk {head} send failed: {e}");
+                                                        }
+                                                    }
+                                                } else {
+                                                    guard.finish_bundle(permit);
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        eprintln!(
+                                            "liq_oracle_shadow blk {head}->{} oracle={:#x} proto={:?} cands={n_orb} est_gross={:.6} ETH adv_bid=[{}..{}]bps (set --liquidator to submit)",
+                                            head + 1, oracle_upd.tx_hash, top_liq.protocol, top_liq.estimated_gross_weth as f64 / 1e18,
+                                            liq_sched.min_bid_bps, liq_sched.max_bid_bps
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 let mut filtered = FilteredPending::default();
@@ -2086,12 +2703,37 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                         continue;
                     };
 
-                    // Size bid from EVM-verified actual gross profit using low-basefee-aware backrun bidding.
+                    // Size bid from EVM-verified actual gross profit using adversarial competitor prediction.
                     let v_gas_cost = next_bf.saturating_mul(v_vr.gas_used as u128);
                     let v_actual_gross = (v_vr.profit_wei.max(0) as u128)
                         .saturating_add(u128::try_from(v_vr.coinbase_wei).unwrap_or(0))
                         .saturating_add(v_gas_cost);
-                    let v_bid_bps = auction.optimal_backrun_bid_bps(v_actual_gross, v_gas_cost, 0, min_bid_bps, max_bid_bps);
+                    let v_primary_pool = primary_pool_of_route(&v_route);
+                    let v_adv_sched = if adversarial_enabled {
+                        Some(adversarial_bidder.builder_bid_schedule(
+                            &competitor_tracker,
+                            &auction,
+                            &BidContext {
+                                block_number: head + 1,
+                                slot_elapsed_ms: now_ms().saturating_sub(head_ts_ms),
+                                pool: v_primary_pool,
+                                kind: OpportunityKind::MempoolBackrun,
+                                gross_profit_wei: v_actual_gross,
+                                gas_cost_wei: v_gas_cost,
+                                observed_rival_wei: 0,
+                                min_bid_bps,
+                                max_bid_bps,
+                            },
+                            &builder_kinds[..builder_count],
+                        ))
+                    } else {
+                        None
+                    };
+                    let v_bid_bps = match v_adv_sched {
+                        Some(ref s) if s.max_bid_bps > 0 => s.max_bid_bps,
+                        Some(_) => mevbot::landing::auction::NO_PROFITABLE_BID_BPS,
+                        None => auction.optimal_backrun_bid_bps(v_actual_gross, v_gas_cost, 0, min_bid_bps, max_bid_bps),
+                    };
                     if v_bid_bps == mevbot::landing::auction::NO_PROFITABLE_BID_BPS {
                         continue;
                     }
@@ -2138,7 +2780,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                     let v_gas_limit = v_re.gas_used * 12 / 10;
                     let v_bid_wei = u128::try_from(v_re.coinbase_wei).unwrap_or(u128::MAX);
                     let target_raw = encode_victim_raw(&victim_recovered);
-                    let mut signed_opt = None;
+                    let v_exec_to = executor_addr.unwrap_or(victim_verifier.executor());
                     let mut prepared = Vec::with_capacity(targets.len());
 
                     for &tgt_blk in &targets {
@@ -2154,22 +2796,35 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                         };
                         match guard.authorize_send(v_ts, &v_intent, &v_sim) {
                             Ok(permit) => {
-                                if signed_opt.is_none() {
-                                    signed_opt = Some(sign_eip1559(&guard, &signer, &TxParams {
+                                let repl_uuid = make_replacement_uuid(tgt_blk, OpportunityKind::MempoolBackrun, v_primary_pool, victim_hash);
+                                if let Some(ref sched) = v_adv_sched {
+                                    let diff = build_differential_bundles(
+                                        &guard, &signer, sched, tgt_blk, live_nonce, v_gas_limit,
+                                        v_max_fee, 0, v_exec_to,
+                                        Some((victim_hash, &target_raw)), Some(&repl_uuid),
+                                        |tier_bps| {
+                                            let mut r = v_route;
+                                            r.bid_bps = tier_bps;
+                                            r.min_profit = U256::from(v_gas_cost);
+                                            encode_execute_and_bid(&r)
+                                        },
+                                    )?;
+                                    prepared.push((tgt_blk, permit, diff.per_builder, diff.fallback, v_sim, diff.primary_hash, diff.alt_hashes, diff.alt_count));
+                                } else {
+                                    let our_tx = sign_eip1559(&guard, &signer, &TxParams {
                                         chain_id: 1, nonce: live_nonce, gas_limit: v_gas_limit,
                                         max_fee_per_gas: v_max_fee,
                                         max_priority_fee_per_gas: 0,
-                                        to: executor_addr.unwrap_or(victim_verifier.executor()),
+                                        to: v_exec_to,
                                         value: U256::ZERO, input: v_calldata.clone(),
-                                    }).map_err(|e| format!("sign: {e}"))?);
+                                    }).map_err(|e| format!("sign: {e}"))?;
+                                    let mut req = BundleRequest::new(tgt_blk);
+                                    req.push_raw(victim_hash, &target_raw).map_err(|e| format!("push_raw: {e}"))?;
+                                    req.push(&our_tx).map_err(|e| format!("push arb: {e}"))?;
+                                    assert_eq!(req.len(), 2, "backrun bundle must be exactly 2 txs");
+                                    assert_ne!(req.txs().first(), req.txs().last(), "txs must differ");
+                                    prepared.push((tgt_blk, permit, Vec::new(), req, v_sim, our_tx.hash, [B256::ZERO; 3], 0u8));
                                 }
-                                let our_tx = signed_opt.as_ref().expect("signed tx");
-                                let mut req = BundleRequest::new(tgt_blk);
-                                req.push_raw(victim_hash, &target_raw).map_err(|e| format!("push_raw: {e}"))?;
-                                req.push(our_tx).map_err(|e| format!("push arb: {e}"))?;
-                                assert_eq!(req.len(), 2, "backrun bundle must be exactly 2 txs");
-                                assert_ne!(req.txs().first(), req.txs().last(), "txs must differ");
-                                prepared.push((tgt_blk, permit, req, v_sim, our_tx.hash));
                             }
                             Err(denial) => {
                                 eprintln!("mempool blk {head}->{tgt_blk} denied: {}", denial.code());
@@ -2178,12 +2833,20 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                     }
 
                     if !prepared.is_empty() {
+                        let v_spread_tag = if let Some(ref s) = v_adv_sched {
+                            let pred0 = s.entries().first().map(|e| (e.predicted_rival_bps, e.epsilon_bps)).unwrap_or((0, 0));
+                            format!("diff=[{}..{}]bps pred={}bps+{}eps", s.min_bid_bps, s.max_bid_bps, pred0.0, pred0.1)
+                        } else {
+                            format!("{v_bid_bps}bps")
+                        };
                         // Send all target blocks concurrently in one parallel async fanout.
                         let send_results = rpc.rt.block_on(futures_util::future::join_all(
-                            prepared.iter().map(|(_, permit, req, _, _)| client.send_bundle(&guard, permit, req)),
+                            prepared.iter().map(|(_, permit, per_b, fallback, _, _, _, _)| {
+                                client.send_differential_bundles(&guard, permit, per_b, fallback)
+                            }),
                         ));
                         let sent_ms = now_ms();
-                        for ((tgt_blk, permit, _req, v_sim, our_hash), res) in
+                        for ((tgt_blk, permit, _pb, _fb, v_sim, our_hash, alt_hashes, alt_count), res) in
                             prepared.into_iter().zip(send_results)
                         {
                             match res {
@@ -2201,12 +2864,17 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                         expected_net_profit_wei: v_re.profit_wei, bid_wei: v_sim.bid_wei,
                                         pre_eth_balance: live_eth_bal.saturating_to::<u128>(), pre_weth_balance: 0,
                                         is_mev_share: false,
+                                        primary_pool: v_primary_pool,
+                                        opp_kind: OpportunityKind::MempoolBackrun,
+                                        bid_bps: v_bid_bps,
+                                        alt_our_hashes: alt_hashes,
+                                        alt_our_count: alt_count,
                                     };
                                     tracker.track(permit, pending_bundle);
                                     bundles_sent += 1;
                                     eprintln!(
-                                        "backrun blk {head}->{tgt_blk} target={:#x} profit {:.6} ETH, bid {}bps ({:.6} ETH), slot=+{}ms, sent={}/{} [{}]",
-                                        victim_hash, v_re.profit_wei as f64 / 1e18, v_bid_bps, v_sim.bid_wei as f64 / 1e18,
+                                        "backrun blk {head}->{tgt_blk} target={:#x} profit {:.6} ETH, bid {v_spread_tag} ({:.6} ETH), slot=+{}ms, sent={}/{} [{}]",
+                                        victim_hash, v_re.profit_wei as f64 / 1e18, v_sim.bid_wei as f64 / 1e18,
                                         sent_ms.saturating_sub(head_ts_ms), report.accepted(), report.count, report.summary()
                                     );
                                 }
@@ -2233,8 +2901,11 @@ fn cmd_live(a: &Args) -> Result<(), String> {
             String::new()
         };
         eprintln!(
-            "live blk {head}: sync={sync_ms}ms, tob_ms={tob_ms}ms, tob_routes={tob_routes}, pending_scanned={pending_scanned}, target_hits={victim_hits}, bundles_sent={}, ws={}/{}(heads={},tx={},dedup={}){ms_telemetry}, slot=+{}ms",
-            tob_sent + bundles_sent + mev_share_slot_sent, ws_st.connected_nodes, ws_st.endpoints, ws_st.heads_received, ws_st.pending_received, ws_st.pending_deduped, now_ms().saturating_sub(head_ts_ms)
+            "live blk {head}: sync={sync_ms}ms, tob_ms={tob_ms}ms, tob_routes={tob_routes}, pending_scanned={pending_scanned}, target_hits={victim_hits}, bundles_sent={}, rivals=(obs={},pools={},r={}), liq=(or={},tob={},orb={}), ws={}/{}(heads={},tx={},dedup={}){ms_telemetry}, slot=+{}ms",
+            tob_sent + bundles_sent + mev_share_slot_sent,
+            competitor_tracker.total_observations(), competitor_tracker.tracked_pools(), competitor_tracker.tracked_rivals(),
+            total_oracle_txs, total_liq_tob, total_liq_oracle,
+            ws_st.connected_nodes, ws_st.endpoints, ws_st.heads_received, ws_st.pending_received, ws_st.pending_deduped, now_ms().saturating_sub(head_ts_ms)
         );
 
         // Non-blocking background re-hydration: spawns at most one thread and swaps atomically
