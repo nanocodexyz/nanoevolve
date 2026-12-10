@@ -25,7 +25,7 @@ pub use search::plan;
 /// Maximum beam width the arena is provisioned for.
 pub const MAX_BEAM_WIDTH: usize = 128;
 /// Top-K walks kept per (layer, token) in deep layered Bellman-Ford.
-pub const LAYER_TOP_K: usize = 3;
+pub const LAYER_TOP_K: usize = 4;
 /// Sentinel for "no edge" in u16 edge-index arrays.
 pub const NO_EDGE: u16 = u16::MAX;
 /// Edges with a cost at or above this are dead (zero liquidity / inactive) and never searched.
