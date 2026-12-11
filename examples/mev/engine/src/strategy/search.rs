@@ -1600,9 +1600,32 @@ fn stack_cycles<M: VenueMath>(
         let ci = arena.order[r] as usize;
         let len = arena.cands.items[ci].len as usize;
         let mut gas = 0u32;
-        for q in 0..len {
-            let e = &graph.edges[arena.cands.items[ci].edges[q] as usize];
-            gas += step_gas(graph.pool(e.pool_id).kind);
+        if mult <= 1.0 {
+            let mut seen_p = [PoolId(u16::MAX); MAX_HOPS];
+            let mut seen_n = 0usize;
+            for q in 0..len {
+                let e = &graph.edges[arena.cands.items[ci].edges[q] as usize];
+                let pid = e.pool_id;
+                let mut warm = arena.overlay[pid.0 as usize].is_some();
+                if !warm {
+                    for s in 0..seen_n {
+                        if seen_p[s] == pid {
+                            warm = true;
+                            break;
+                        }
+                    }
+                    if !warm && seen_n < MAX_HOPS {
+                        seen_p[seen_n] = pid;
+                        seen_n += 1;
+                    }
+                }
+                gas = gas.saturating_add(exact_step_gas(graph.pool(pid).kind, warm) as u32);
+            }
+        } else {
+            for q in 0..len {
+                let e = &graph.edges[arena.cands.items[ci].edges[q] as usize];
+                gas += step_gas(graph.pool(e.pool_id).kind);
+            }
         }
         let edges = arena.cands.items[ci].edges;
         let sized = size_cycle(graph, &arena.overlay, fast, &edges[..len], min_in, max_in, p);
@@ -1694,6 +1717,29 @@ fn stack_cycles<M: VenueMath>(
             resizes_left -= 1;
             evaluated += 1;
             let sized = size_cycle(graph, &arena.overlay, fast, &edges[..len], min_in, max_in, p);
+            if mult <= 1.0 {
+                let mut g = 0u32;
+                let mut seen_p = [PoolId(u16::MAX); MAX_HOPS];
+                let mut seen_n = 0usize;
+                for q in 0..len {
+                    let pid = graph.edges[edges[q] as usize].pool_id;
+                    let mut warm = arena.overlay[pid.0 as usize].is_some();
+                    if !warm {
+                        for s in 0..seen_n {
+                            if seen_p[s] == pid {
+                                warm = true;
+                                break;
+                            }
+                        }
+                        if !warm && seen_n < MAX_HOPS {
+                            seen_p[seen_n] = pid;
+                            seen_n += 1;
+                        }
+                    }
+                    g = g.saturating_add(exact_step_gas(graph.pool(pid).kind, warm) as u32);
+                }
+                arena.cands.items[bi].gas = g;
+            }
             let gas_cost = (arena.cands.items[bi].gas as u128).saturating_mul(gas_price) as f64 * mult;
             let c = &mut arena.cands.items[bi];
             c.sized_epoch = epoch;
@@ -4727,8 +4773,9 @@ fn post_polish_refine<M: VenueMath>(
             cur_steps += best_sel[i].len as usize;
         }
         let cycle_capped = best_m >= best_st.max_cycles && cur_steps + 4 < MAX_STEPS_PER_TX;
-        if (drop_pass >= 2 && !cycle_capped)
-            || (cur_steps < 56 && !cycle_capped)
+        if (drop_pass >= 1 && cur_steps < 56 && !cycle_capped)
+            || (drop_pass >= 2 && !cycle_capped)
+            || (cur_steps < 24 && !cycle_capped)
             || best_m < 4
             || best_st.resizes_left == 0
         {
@@ -5045,14 +5092,14 @@ fn post_polish_low_thr_refill<M: VenueMath>(
     best_net: &mut i128,
     best_full: &mut FullNetStats,
 ) -> u32 {
-    const LOW_THR_SCALES: [(u128, u128); 5] = [(100, 1), (25, 1), (5, 1), (1, 1), (1, 4)];
+    const LOW_THR_SCALES: [(u128, u128); 7] = [(300, 1), (100, 1), (25, 1), (5, 1), (2, 1), (1, 1), (1, 4)];
     let gas_price = ctx.base_fee_wei.saturating_add(ctx.priority_fee_wei);
     let mut p_low = *p;
-    p_low.min_neg_log_threshold = p.min_neg_log_threshold.min(0.00001);
+    p_low.min_neg_log_threshold = p.min_neg_log_threshold.min(0.000002);
     p_low.min_profit_gas_mult = p.min_profit_gas_mult.min(1.0);
     let mut evaluated = 0u32;
 
-    for round in 0..2usize {
+    for round in 0..4usize {
         if best_st.steps_used + 2 > MAX_STEPS_PER_TX
             || *best_m >= best_st.max_cycles
             || best_st.resizes_left == 0
