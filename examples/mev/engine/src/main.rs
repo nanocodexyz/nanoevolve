@@ -126,13 +126,13 @@ fn load_params(path: Option<&str>) -> Result<StrategyParams, String> {
 fn default_discovery_cfg(lookback: u64) -> DiscoveryConfig {
     DiscoveryConfig {
         lookback_blocks: lookback,
-        cap_v2: 220,
-        cap_v3: 220,
-        cap_v4: 96,
+        cap_v2: 240,
+        cap_v3: 420,
+        cap_v4: 220,
         cap_curve: 50,
         cap_balancer: 24,
         cap_vault: 24,
-        tick_words: 3,
+        tick_words: 4,
         ..DiscoveryConfig::default()
     }
 }
@@ -190,6 +190,7 @@ fn is_swap_log(log: &Log) -> bool {
     let Some(t0) = log.topics().first() else { return false };
     *t0 == topics::v2_sync()
         || *t0 == topics::v3_swap()
+        || *t0 == topics::pancake_v3_swap()
         || *t0 == topics::v4_swap()
         || *t0 == alloy_primitives::b256!("0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822")
         || *t0 == alloy_primitives::b256!("0x8b3e96f2b889fa771c53c981b40daf005f63f637f1869f707052d15a3dd97140")
@@ -812,6 +813,7 @@ fn updater_swap_topics() -> Vec<B256> {
     vec![
         topics::v2_sync(),
         topics::v3_swap(),
+        topics::pancake_v3_swap(),
         topics::v3_mint(),
         topics::v3_burn(),
         topics::v4_swap(),

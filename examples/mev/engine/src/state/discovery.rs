@@ -37,6 +37,10 @@ mod ev {
         use super::sol;
         sol! { event Swap(address indexed sender, address indexed recipient, int256 amount0, int256 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick); }
     }
+    pub mod pancake_v3 {
+        use super::sol;
+        sol! { event Swap(address indexed sender, address indexed recipient, int256 amount0, int256 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick, uint128 protocolFeesToken0, uint128 protocolFeesToken1); }
+    }
     pub mod v4 {
         use super::sol;
         sol! {
@@ -77,6 +81,8 @@ pub const SUSHI_V3_FACTORY: Address = address!("0xbACEB8eC6b9355Dfc0269C18bac9d6
 pub const AERODROME_SLIPSTREAM_FACTORY: Address = address!("0xf4fd2e6c5b60c5b365cd1b96dd6245e6d60414c2");
 /// CommunityV3 UniswapV3Factory (exact UniV3 ABI).
 pub const COMMUNITY_V3_FACTORY: Address = address!("0x00a38533c68327abe0cc265436e036066e2d6b38");
+/// PancakeSwap V2 factory on Ethereum mainnet (UniV2 pair ABI, 25 bps fee).
+pub const PANCAKE_V2_FACTORY: Address = address!("0x1097053Fd2ea711dad45caCcc45EfF7548fCB362");
 /// PancakeSwap V3 factory on Ethereum mainnet (UniV3 view/tick ABI).
 pub const PANCAKE_V3_FACTORY: Address = address!("0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865");
 /// Lista V3 factory on Ethereum mainnet (UniV3 Swap ABI + uniswapV3SwapCallback).
@@ -85,7 +91,7 @@ pub const LISTA_V3_FACTORY: Address = address!("0x956920f97690bdd76a6a10c7ba931d
 pub const UNI_V4_POSITION_MANAGER: Address = address!("0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e");
 /// Curve's pseudo address for native ETH.
 pub const CURVE_ETH: Address = address!("0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE");
-const SNAPSHOT_VERSION: u32 = 7;
+const SNAPSHOT_VERSION: u32 = 8;
 const BATCH_SIZE: usize = 100;
 const BATCH_CONCURRENCY: usize = 8;
 const LOG_CHUNK_BLOCKS: u64 = 4;
@@ -136,8 +142,8 @@ impl Default for DiscoveryConfig {
             lite_psm: true,
             fluid_dex: true,
             tick_words: 4,
-            v2_factories: vec![(addrs::UNI_V2_FACTORY, 3000), (addrs::SUSHI_V2_FACTORY, 3000)],
-            v3_factories: vec![addrs::UNI_V3_FACTORY, SUSHI_V3_FACTORY, AERODROME_SLIPSTREAM_FACTORY, COMMUNITY_V3_FACTORY],
+            v2_factories: vec![(addrs::UNI_V2_FACTORY, 3000), (addrs::SUSHI_V2_FACTORY, 3000), (PANCAKE_V2_FACTORY, 2500)],
+            v3_factories: vec![addrs::UNI_V3_FACTORY, SUSHI_V3_FACTORY, AERODROME_SLIPSTREAM_FACTORY, COMMUNITY_V3_FACTORY, PANCAKE_V3_FACTORY, LISTA_V3_FACTORY],
             allow_v4_hooks: false,
             min_events: 1,
         }
@@ -149,7 +155,7 @@ impl DiscoveryConfig {
     /// liquidity over a 256-block window while staying bounded under `MAX_POOLS` (2048).
     /// Separate from `Default` so offline backtest benchmarks remain apples-to-apples.
     pub fn live_expanded() -> Self {
-        let mut cfg = Self {
+        Self {
             lookback_blocks: 256,
             cap_v2: 500,
             cap_v3: 500,
@@ -160,10 +166,7 @@ impl DiscoveryConfig {
             cap_ring: 80,
             tick_words: 4,
             ..Self::default()
-        };
-        cfg.v3_factories.push(PANCAKE_V3_FACTORY);
-        cfg.v3_factories.push(LISTA_V3_FACTORY);
-        cfg
+        }
     }
 }
 
@@ -389,9 +392,9 @@ fn scan(rpc: &ChainRpc, head: u64, cfg: &DiscoveryConfig) -> Vec<Candidate> {
         (ev::tri::TokenExchange::SIGNATURE_HASH, Family::CurveTri),
         (ev::vault::Deposit::SIGNATURE_HASH, Family::Vault),
         (ev::vault::Withdraw::SIGNATURE_HASH, Family::Vault),
-        (B256::ZERO, Family::Vault),
+        (ev::pancake_v3::Swap::SIGNATURE_HASH, Family::V3),
     ];
-    let t0s: Vec<B256> = topics[..9].iter().map(|t| t.0).collect();
+    let t0s: Vec<B256> = topics.iter().map(|t| t.0).collect();
     let first = head.saturating_sub(cfg.lookback_blocks.saturating_sub(1));
     let mut reqs = Vec::new();
     let mut from = first;
@@ -407,7 +410,7 @@ fn scan(rpc: &ChainRpc, head: u64, cfg: &DiscoveryConfig) -> Vec<Candidate> {
             let Some(addr) = log["address"].as_str().and_then(|s| s.parse::<Address>().ok()) else { continue };
             let tps: Vec<B256> = log["topics"].as_array().map(|a| a.iter().filter_map(|t| t.as_str().and_then(|s| s.parse().ok())).collect()).unwrap_or_default();
             let Some(t0) = tps.first() else { continue };
-            let Some(&(_, family)) = topics[..9].iter().find(|(t, _)| t == t0) else { continue };
+            let Some(&(_, family)) = topics.iter().find(|(t, _)| t == t0) else { continue };
             let key = match family {
                 Family::V4 if addr == addrs::UNI_V4_POOL_MANAGER && tps.len() == 3 => (family, addr, tps[1]),
                 Family::V4 => continue,
@@ -1674,10 +1677,20 @@ mod tests {
             + usize::from(exp.lite_psm);
         assert!(cap_sum <= MAX_POOLS, "expanded caps {cap_sum} exceed MAX_POOLS {MAX_POOLS}");
         assert!(exp.cap_v3 > def.cap_v3 && exp.cap_v4 > def.cap_v4 && exp.cap_curve > def.cap_curve);
-        assert!(!def.v3_factories.contains(&super::PANCAKE_V3_FACTORY));
-        assert!(!def.v3_factories.contains(&super::LISTA_V3_FACTORY));
+        assert!(def.v2_factories.contains(&(super::PANCAKE_V2_FACTORY, 2500)));
+        assert!(def.v3_factories.contains(&super::PANCAKE_V3_FACTORY));
+        assert!(def.v3_factories.contains(&super::LISTA_V3_FACTORY));
         assert!(exp.v3_factories.contains(&super::PANCAKE_V3_FACTORY));
         assert!(exp.v3_factories.contains(&super::LISTA_V3_FACTORY));
+    }
+
+    #[test]
+    fn pancake_v3_swap_topic_matches_mainnet() {
+        use alloy_sol_types::SolEvent;
+        assert_eq!(
+            super::ev::pancake_v3::Swap::SIGNATURE_HASH,
+            alloy_primitives::b256!("0x19b47279256b2a23a1665c810c8d55a1758940ee09377d4f8d26497a3577dc83"),
+        );
     }
 
     #[test]

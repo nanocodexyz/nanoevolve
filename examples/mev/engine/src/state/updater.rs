@@ -24,6 +24,12 @@ mod v3_ev {
         event Burn(address indexed owner, int24 indexed tickLower, int24 indexed tickUpper, uint128 amount, uint256 amount0, uint256 amount1);
     }
 }
+mod pancake_v3_ev {
+    use super::sol;
+    sol! {
+        event Swap(address indexed sender, address indexed recipient, int256 amount0, int256 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick, uint128 protocolFeesToken0, uint128 protocolFeesToken1);
+    }
+}
 mod v4_ev {
     use super::sol;
     sol! {
@@ -82,6 +88,9 @@ pub mod topics {
     }
     pub fn v3_swap() -> B256 {
         super::v3_ev::Swap::SIGNATURE_HASH
+    }
+    pub fn pancake_v3_swap() -> B256 {
+        super::pancake_v3_ev::Swap::SIGNATURE_HASH
     }
     pub fn v3_mint() -> B256 {
         super::v3_ev::Mint::SIGNATURE_HASH
@@ -156,6 +165,7 @@ struct Slot {
 struct Topics {
     v2_sync: B256,
     v3_swap: B256,
+    pancake_v3_swap: B256,
     v3_mint: B256,
     v3_burn: B256,
     v4_swap: B256,
@@ -176,6 +186,7 @@ impl Topics {
         Self {
             v2_sync: v2_ev::Sync::SIGNATURE_HASH,
             v3_swap: v3_ev::Swap::SIGNATURE_HASH,
+            pancake_v3_swap: pancake_v3_ev::Swap::SIGNATURE_HASH,
             v3_mint: v3_ev::Mint::SIGNATURE_HASH,
             v3_burn: v3_ev::Burn::SIGNATURE_HASH,
             v4_swap: v4_ev::Swap::SIGNATURE_HASH,
@@ -409,7 +420,7 @@ impl GraphUpdater {
                 }
                 _ => return None,
             }
-        } else if t0 == t.v3_swap {
+        } else if t0 == t.v3_swap || t0 == t.pancake_v3_swap {
             if data.len() < 160 || topics.len() != 3 {
                 return None;
             }

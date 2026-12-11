@@ -159,6 +159,24 @@ fn updater_v2_sync() {
 }
 
 #[test]
+fn updater_pancake_v3_swap() {
+    big(|| {
+        let mut f = fixture();
+        let sqrt = (U256::from(1u8) << 96) + U256::from(987_654_321u64);
+        let lg = log(
+            V3_POOL,
+            vec![topics::pancake_v3_swap(), topic_addr(Address::ZERO), topic_addr(Address::ZERO)],
+            cat(&[wi(-5), wi(7), w(sqrt), w(U256::from(4_500_000u64)), wi(84), w(U256::from(1u64)), w(U256::from(2u64))]),
+        );
+        let res = f.upd.apply_logs(&mut f.graph, &[lg]);
+        assert_eq!(res.logs_applied, 1);
+        assert_eq!(res.touched_pools(), &[f.v3]);
+        let PoolData::UniV3(s) = &f.graph.pool(f.v3).data else { panic!("expected v3") };
+        assert_eq!((s.sqrt_price_x96, s.liquidity, s.tick), (sqrt, 4_500_000, 84));
+    });
+}
+
+#[test]
 fn updater_v3_swap_and_liquidity() {
     big(|| {
         let mut f = fixture();
