@@ -4974,7 +4974,13 @@ fn post_polish_refine<M: VenueMath>(
                     let rf_full = exact_selected_net_full(graph, gas_price, math, arena, weth);
                     let rf_net = exact_selected_net(graph, gas_price, arena);
                     if struct_accept(rf_net, best_net, rf_full, best_full, gas_price) {
-                        *st = trial_st;
+                        best_sel = arena.selected;
+                        best_m = arena.selected_count;
+                        let _ = rebuild_overlay_exact(graph, gas_price, math, arena, &mut trial_st);
+                        best_st = trial_st;
+                        *st = best_st;
+                        best_net = rf_net;
+                        best_full = rf_full;
                     } else {
                         arena.selected = best_sel;
                         arena.selected_count = best_m;
@@ -4993,6 +4999,163 @@ fn post_polish_refine<M: VenueMath>(
             arena.selected_count = best_m;
             *st = best_st;
             sync_overlay_exact(graph, math, arena);
+        }
+    }
+
+    // F. Strictly-monotonic low-threshold post-polish residual refill for tight-spread pools
+    // (0.1–2.0 bps residual spreads on deep venues that the primary 2 bps threshold filters out).
+    if best_st.steps_used + 2 <= MAX_STEPS_PER_TX
+        && best_m < best_st.max_cycles
+        && best_st.resizes_left > 0
+    {
+        evaluated += post_polish_low_thr_refill(
+            graph,
+            ctx,
+            p,
+            math,
+            hy,
+            arena,
+            st,
+            weth,
+            &mut best_sel,
+            &mut best_m,
+            &mut best_st,
+            &mut best_net,
+            &mut best_full,
+        );
+    }
+    evaluated
+}
+
+#[inline(never)]
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn post_polish_low_thr_refill<M: VenueMath>(
+    graph: &PoolGraph,
+    ctx: &PlanContext,
+    p: &StrategyParams,
+    math: &M,
+    hy: &HybridMath<'_, M>,
+    arena: &mut SearchArena,
+    st: &mut StackState,
+    weth: TokenId,
+    best_sel: &mut [SelectedCycle; MAX_CYCLES_PER_PLAN],
+    best_m: &mut usize,
+    best_st: &mut StackState,
+    best_net: &mut i128,
+    best_full: &mut FullNetStats,
+) -> u32 {
+    const LOW_THR_SCALES: [(u128, u128); 5] = [(100, 1), (25, 1), (5, 1), (1, 1), (1, 4)];
+    let gas_price = ctx.base_fee_wei.saturating_add(ctx.priority_fee_wei);
+    let mut p_low = *p;
+    p_low.min_neg_log_threshold = p.min_neg_log_threshold.min(0.00001);
+    p_low.min_profit_gas_mult = p.min_profit_gas_mult.min(1.0);
+    let mut evaluated = 0u32;
+
+    for round in 0..2usize {
+        if best_st.steps_used + 2 > MAX_STEPS_PER_TX
+            || *best_m >= best_st.max_cycles
+            || best_st.resizes_left == 0
+        {
+            break;
+        }
+        arena.selected = *best_sel;
+        arena.selected_count = *best_m;
+        let mut trial_st = *best_st;
+        let _ = rebuild_overlay_exact(graph, gas_price, math, arena, &mut trial_st);
+
+        let had_touched = ctx.touched_count > 0 || arena.dirty_count > 0;
+        arena.cands.reset_with_bucket_cap(p_low.max_candidates as usize, 0);
+        for i in 0..arena.dirty_count {
+            arena.touched_mark[arena.dirty_pools[i].0 as usize] = true;
+        }
+        let mut eff_s: (u128, u128) = (0, 0);
+        for &(sn, sd) in &LOW_THR_SCALES {
+            let only_overlay = eff_s == (sn, sd);
+            reprice_at_scale(graph, hy, arena, sn, sd, only_overlay);
+            eff_s = (sn, sd);
+            let probe_mode = if sn <= 2 * sd { 1u8 } else { 0u8 };
+            if !(p_low.spfa_gate && spfa_converged(graph, arena)) {
+                search_candidates(graph, hy, &p_low, arena, weth, had_touched, probe_mode);
+            }
+        }
+        for e in 0..graph.edge_count {
+            arena.eff[e] = graph.edges[e].neg_log_rate;
+        }
+        if arena.dirty_count > 0 {
+            reprice_dirty_edges(graph, hy, arena);
+        }
+        if !(p_low.spfa_gate && spfa_converged(graph, arena)) {
+            search_candidates(graph, hy, &p_low, arena, weth, had_touched, 2u8);
+        }
+        if arena.dirty_count > 0 {
+            for i in 0..arena.dirty_count {
+                arena.touched_mark[arena.dirty_pools[i].0 as usize] = false;
+            }
+            for i in 0..ctx.touched_count {
+                arena.touched_mark[ctx.touched_pools[i].0 as usize] = true;
+            }
+        }
+
+        if arena.cands.len == 0 {
+            arena.selected = *best_sel;
+            arena.selected_count = *best_m;
+            *st = *best_st;
+            sync_overlay_exact(graph, math, arena);
+            break;
+        }
+
+        let ep_before = trial_st.epoch;
+        let (se, _) = stack_cycles(
+            graph,
+            ctx,
+            &p_low,
+            math,
+            hy,
+            arena,
+            &mut trial_st,
+            MAX_PASSES + 14 + round,
+            MAX_STEPS_PER_TX,
+            0,
+            0,
+            0,
+            false,
+        );
+        evaluated += se;
+        if trial_st.epoch == ep_before {
+            arena.selected = *best_sel;
+            arena.selected_count = *best_m;
+            *st = *best_st;
+            sync_overlay_exact(graph, math, arena);
+            break;
+        }
+
+        if arena.selected_count >= 2 {
+            let _ = coalesce_duplicate_cycles(graph, ctx, math, arena, &mut trial_st);
+            let (oe, _) = reoptimize_selected(graph, ctx, &p_low, math, hy, arena, &mut trial_st, 0, 8, 8192);
+            evaluated += oe;
+        }
+        evaluated += polish_unshared_exact(graph, ctx, &p_low, math, arena);
+        if arena.selected_count >= 2 {
+            evaluated += polish_shared_exact::<M, true>(graph, ctx, &p_low, math, arena);
+        }
+
+        let cur_full = exact_selected_net_full(graph, gas_price, math, arena, weth);
+        let cur_net = exact_selected_net(graph, gas_price, arena);
+        if struct_accept(cur_net, *best_net, cur_full, *best_full, gas_price) {
+            *best_sel = arena.selected;
+            *best_m = arena.selected_count;
+            let _ = rebuild_overlay_exact(graph, gas_price, math, arena, &mut trial_st);
+            *best_st = trial_st;
+            *st = *best_st;
+            *best_net = cur_net;
+            *best_full = cur_full;
+        } else {
+            arena.selected = *best_sel;
+            arena.selected_count = *best_m;
+            *st = *best_st;
+            sync_overlay_exact(graph, math, arena);
+            break;
         }
     }
     evaluated
