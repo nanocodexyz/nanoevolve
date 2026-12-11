@@ -3932,7 +3932,8 @@ fn polish_unshared_exact<M: VenueMath>(
 ) -> u32 {
     const COARSE_PM_WIDE: [u64; 10] = [920, 960, 980, 990, 995, 1005, 1010, 1020, 1040, 1080];
     const COARSE_PM_FAST: [u64; 6] = [970, 985, 995, 1005, 1015, 1030];
-    const FINE_PM: [u64; 6] = [992, 996, 998, 1002, 1004, 1008];
+    const FINE_PM: [u64; 8] = [992, 996, 998, 999, 1001, 1002, 1004, 1008];
+    const MICRO_PPM: [u64; 8] = [9992, 9995, 9998, 9999, 10001, 10002, 10005, 10008];
     let m = arena.selected_count;
     if m == 0 {
         return 0;
@@ -4019,12 +4020,9 @@ fn polish_unshared_exact<M: VenueMath>(
         let (init_out, mut best_prof) = eval_unshared(best_in, &mut arena.opt_work);
         let mut best_out = if init_out.is_zero() { c.amount_out } else { init_out };
         let anchor = best_in;
+        let is_big = c.amount_out.saturating_sub(c.amount_in) >= U256::from(10_000_000_000_000_000u128);
         let mut improved = false;
-        let coarse_pm: &[u64] = if c.amount_out.saturating_sub(c.amount_in) >= U256::from(10_000_000_000_000_000u128) {
-            &COARSE_PM_WIDE
-        } else {
-            &COARSE_PM_FAST
-        };
+        let coarse_pm: &[u64] = if is_big { &COARSE_PM_WIDE } else { &COARSE_PM_FAST };
         for &pm in coarse_pm {
             let try_in = (anchor.saturating_mul(U256::from(pm)) / U256::from(1000u64)).clamp(min_in, max_in);
             if try_in == best_in || try_in.is_zero() {
@@ -4039,7 +4037,7 @@ fn polish_unshared_exact<M: VenueMath>(
                 improved = true;
             }
         }
-        if improved {
+        if improved || is_big {
             let anchor2 = best_in;
             for &pm in &FINE_PM {
                 let try_in = (anchor2.saturating_mul(U256::from(pm)) / U256::from(1000u64)).clamp(min_in, max_in);
@@ -4054,8 +4052,26 @@ fn polish_unshared_exact<M: VenueMath>(
                     best_out = amt;
                 }
             }
-            arena.selected[i].amount_in = best_in;
-            arena.selected[i].amount_out = best_out;
+            if is_big {
+                let anchor3 = best_in;
+                for &ppm in &MICRO_PPM {
+                    let try_in = (anchor3.saturating_mul(U256::from(ppm)) / U256::from(10_000u64)).clamp(min_in, max_in);
+                    if try_in == best_in || try_in.is_zero() {
+                        continue;
+                    }
+                    let (amt, prof) = eval_unshared(try_in, &mut arena.opt_work);
+                    evals += 1;
+                    if amt > try_in && prof > best_prof {
+                        best_prof = prof;
+                        best_in = try_in;
+                        best_out = amt;
+                    }
+                }
+            }
+            if best_in != c.amount_in {
+                arena.selected[i].amount_in = best_in;
+                arena.selected[i].amount_out = best_out;
+            }
         }
     }
     for k in 0..d {
@@ -4886,7 +4902,11 @@ fn post_polish_refine<M: VenueMath>(
 
     // E. Strictly-monotonic extra fine/wide pairwise exact ratio polish.
     if arena.selected_count >= 2 {
+        let prev_cnt = arena.selected_count;
         evaluated += polish_shared_exact::<M, true>(graph, ctx, p, math, arena);
+        if arena.selected_count < prev_cnt {
+            evaluated += polish_unshared_exact(graph, ctx, p, math, arena);
+        }
         let cur_full = exact_selected_net_full(graph, gas_price, math, arena, weth);
         let cur_net = exact_selected_net(graph, gas_price, arena);
         if cur_net <= best_net || cur_full.net <= best_full.net {
@@ -6237,6 +6257,8 @@ fn polish_shared_exact<M: VenueMath, const FINE_EXTRA: bool>(
 ) -> u32 {
     const EXACT_PM: [u64; 18] = [750, 850, 920, 950, 970, 985, 992, 996, 998, 1002, 1004, 1008, 1015, 1030, 1050, 1080, 1150, 1250];
     const EXACT_ULTRA_PM: [u64; 6] = [995, 997, 999, 1001, 1003, 1005];
+    const EXACT_MICRO_PPM: [u64; 8] = [9992, 9995, 9998, 9999, 10001, 10002, 10005, 10008];
+    const ADD_FRAC_PM: [u64; 8] = [2, 6, 15, 40, 100, 250, 500, 800];
     const EXACT_PAIR_BASE: [(u64, u64); 12] = [
         (1040, 960), (960, 1040),
         (1100, 900), (900, 1100),
@@ -6347,7 +6369,7 @@ fn polish_shared_exact<M: VenueMath, const FINE_EXTRA: bool>(
 
     let mut evals = 0u32;
     let mut any_changed = false;
-    let max_sweeps = if FINE_EXTRA { 2usize } else { 3usize };
+    let max_sweeps = 3usize;
     let pair_list: &[(u64, u64)] = if FINE_EXTRA { &EXACT_PAIR_EXTRA } else { &EXACT_PAIR_BASE };
     for sweep in 0..max_sweeps {
         let mut pm = shared_comp;
@@ -6610,6 +6632,22 @@ fn polish_shared_exact<M: VenueMath, const FINE_EXTRA: bool>(
                                 }
                             }
                         }
+                        if FINE_EXTRA {
+                            let anchor_m = best_x;
+                            for &ppm_val in &EXACT_MICRO_PPM {
+                                let cand_x = (anchor_m.saturating_mul(U256::from(ppm_val)) / U256::from(10_000u64)).clamp(min_in, max_in);
+                                if cand_x == best_x || cand_x.is_zero() {
+                                    continue;
+                                }
+                                evals += 1;
+                                if let Some(v) = eval_exact(cand_x, &x, arena) {
+                                    if v > best_val {
+                                        best_val = v;
+                                        best_x = cand_x;
+                                    }
+                                }
+                            }
+                        }
                     }
                     if best_x != x[i] {
                         x[i] = best_x;
@@ -6635,13 +6673,7 @@ fn polish_shared_exact<M: VenueMath, const FINE_EXTRA: bool>(
                         let mut p_best_xi = base_xi;
                         let mut p_best_xj = base_xj;
                         let mut p_best_val = best_val;
-                        for &(ni, nj) in pair_list {
-                            let cxi = (base_xi.saturating_mul(U256::from(ni)) / U256::from(1000u64)).clamp(min_in, max_in);
-                            let cxj = (base_xj.saturating_mul(U256::from(nj)) / U256::from(1000u64)).clamp(min_in, max_in);
-                            if cxi == p_best_xi && cxj == p_best_xj {
-                                continue;
-                            }
-                            evals += 1;
+                        let eval_pair = |cxi: U256, cxj: U256, arena: &mut SearchArena| -> Option<i128> {
                             let mut dm = dep_pools;
                             while dm != 0 {
                                 let k = dm.trailing_zeros() as usize;
@@ -6651,7 +6683,6 @@ fn polish_shared_exact<M: VenueMath, const FINE_EXTRA: bool>(
                                 copy_pool_mutable(dst, src);
                             }
                             let mut total = 0i128;
-                            let mut ok = true;
                             for idx in 0..dep_len {
                                 let c_idx = perm[dep_pos[idx]];
                                 let amt_in = if c_idx == i { cxi } else if c_idx == j { cxj } else { x[c_idx] };
@@ -6672,8 +6703,7 @@ fn polish_shared_exact<M: VenueMath, const FINE_EXTRA: bool>(
                                 let net_c = profit_wei_i128(amt_in, amt).saturating_sub(cycle_gas[c_idx]);
                                 if net_c <= 0 {
                                     if c_idx == i || c_idx == j {
-                                        ok = false;
-                                        break;
+                                        return None;
                                     }
                                     continue;
                                 }
@@ -6688,26 +6718,66 @@ fn polish_shared_exact<M: VenueMath, const FINE_EXTRA: bool>(
                                 }
                                 total = total.saturating_add(net_c);
                             }
-                            if ok {
-                                let mut tm = dep_pools & cl_ticks_mask;
-                                if tm != 0 {
-                                    let mut ticks: u64 = 0;
-                                    while tm != 0 {
-                                        let k = tm.trailing_zeros() as usize;
-                                        tm &= tm - 1;
-                                        if let Some(post) = &arena.opt_work[k] {
-                                            ticks = ticks.saturating_add(count_crossed_ticks(graph.pool(arena.opt_pids[k]), post));
-                                        }
+                            let mut tm = dep_pools & cl_ticks_mask;
+                            if tm != 0 {
+                                let mut ticks: u64 = 0;
+                                while tm != 0 {
+                                    let k = tm.trailing_zeros() as usize;
+                                    tm &= tm - 1;
+                                    if let Some(post) = &arena.opt_work[k] {
+                                        ticks = ticks.saturating_add(count_crossed_ticks(graph.pool(arena.opt_pids[k]), post));
                                     }
-                                    let tg = (ticks.saturating_mul(TICK_CROSS_GAS) as u128).saturating_mul(gas_price);
-                                    let tgw = if tg > i128::MAX as u128 { i128::MAX } else { tg as i128 };
-                                    total = total.saturating_sub(tgw);
+                                }
+                                let tg = (ticks.saturating_mul(TICK_CROSS_GAS) as u128).saturating_mul(gas_price);
+                                let tgw = if tg > i128::MAX as u128 { i128::MAX } else { tg as i128 };
+                                total = total.saturating_sub(tgw);
+                            }
+                            Some(total)
+                        };
+                        for &(ni, nj) in pair_list {
+                            let cxi = (base_xi.saturating_mul(U256::from(ni)) / U256::from(1000u64)).clamp(min_in, max_in);
+                            let cxj = (base_xj.saturating_mul(U256::from(nj)) / U256::from(1000u64)).clamp(min_in, max_in);
+                            if cxi == p_best_xi && cxj == p_best_xj {
+                                continue;
+                            }
+                            evals += 1;
+                            if let Some(total) = eval_pair(cxi, cxj, arena) {
+                                if total > p_best_val {
+                                    p_best_val = total;
+                                    p_best_xi = cxi;
+                                    p_best_xj = cxj;
                                 }
                             }
-                            if ok && total > p_best_val {
-                                p_best_val = total;
-                                p_best_xi = cxi;
-                                p_best_xj = cxj;
+                        }
+                        if FINE_EXTRA {
+                            // Additive WETH-conserving transfers follow x_i +- x_j = const even when x_i and x_j differ in scale.
+                            let add_xi = p_best_xi;
+                            let add_xj = p_best_xj;
+                            let base_min = add_xi.min(add_xj);
+                            for &frac in &ADD_FRAC_PM {
+                                let delta = base_min.saturating_mul(U256::from(frac)) / U256::from(1000u64);
+                                if delta.is_zero() {
+                                    continue;
+                                }
+                                let cands = [
+                                    (add_xi.saturating_add(delta).clamp(min_in, max_in), add_xj.saturating_sub(delta).clamp(min_in, max_in)),
+                                    (add_xi.saturating_sub(delta).clamp(min_in, max_in), add_xj.saturating_add(delta).clamp(min_in, max_in)),
+                                    (add_xi.saturating_add(delta).clamp(min_in, max_in), add_xj.saturating_add(delta).clamp(min_in, max_in)),
+                                    (add_xi.saturating_sub(delta).clamp(min_in, max_in), add_xj.saturating_sub(delta).clamp(min_in, max_in)),
+                                ];
+                                for (cxi, cxj) in cands {
+                                    if (cxi == p_best_xi && cxj == p_best_xj) || cxi.is_zero() || cxj.is_zero() {
+                                        continue;
+                                    }
+                                    evals += 1;
+                                    if let Some(total) = eval_pair(cxi, cxj, arena) {
+                                        if total > p_best_val {
+                                            p_best_val = total;
+                                            p_best_xi = cxi;
+                                            p_best_xj = cxj;
+                                        }
+                                    }
+                                }
                             }
                         }
                         if p_best_xi != base_xi || p_best_xj != base_xj {
