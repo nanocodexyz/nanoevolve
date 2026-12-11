@@ -356,7 +356,7 @@ pub fn plan<M: VenueMath>(
             // - Subsequent rounds: spot discovery with dirty-edge repricing fills remaining steps to MAX_STEPS_PER_TX.
             let step_bound = is_deep_plan(st.max_cycles);
             let base_dens = if step_bound { 48 } else { 44 };
-            evaluated += run_search_passes(graph, ctx, &p, math, &hy, arena, &mut st, weth, step_bound, base_dens, 6);
+            evaluated += run_search_passes(graph, ctx, &p, math, &hy, arena, &mut st, weth, step_bound, base_dens, 6, false);
             if step_bound && arena.selected_count >= 2 {
                 let mut total_gross = U256::ZERO;
                 for i in 0..arena.selected_count {
@@ -368,11 +368,17 @@ pub fn plan<M: VenueMath>(
                 let high_val = total_gross >= U256::from(500_000_000_000_000_000u128);
                 let big_val = total_gross >= U256::from(2_000_000_000_000_000_000u128);
                 if big_val || (high_val && st.steps_used >= 52) {
-                    evaluated += try_alt_ordering(graph, ctx, &p, math, &hy, arena, &mut st, weth, 0, 6);
+                    evaluated += try_alt_ordering(graph, ctx, &p, math, &hy, arena, &mut st, weth, 0, 6, false);
                 }
                 if big_val {
-                    evaluated += try_alt_ordering(graph, ctx, &p, math, &hy, arena, &mut st, weth, MAX_STEPS_PER_TX, 6);
-                    evaluated += try_alt_ordering(graph, ctx, &p, math, &hy, arena, &mut st, weth, base_dens, 8);
+                    evaluated += try_alt_ordering(graph, ctx, &p, math, &hy, arena, &mut st, weth, MAX_STEPS_PER_TX, 6, false);
+                    evaluated += try_alt_ordering(graph, ctx, &p, math, &hy, arena, &mut st, weth, base_dens, 8, false);
+                    if st.applied >= st.max_cycles {
+                        evaluated += try_alt_ordering(graph, ctx, &p, math, &hy, arena, &mut st, weth, base_dens, 6, true);
+                        evaluated += try_alt_ordering(graph, ctx, &p, math, &hy, arena, &mut st, weth, 0, 6, true);
+                        evaluated += try_alt_ordering(graph, ctx, &p, math, &hy, arena, &mut st, weth, MAX_STEPS_PER_TX, 6, true);
+                        evaluated += try_alt_ordering(graph, ctx, &p, math, &hy, arena, &mut st, weth, base_dens, 8, true);
+                    }
                 }
                 let capped = st.steps_used >= 52;
                 if arena.selected_count >= 5 && (high_val || big_val) {
@@ -1514,6 +1520,7 @@ fn stack_cycles<M: VenueMath>(
     tail_floor_wei: i128,
     tail_frac_div: i128,
     density_from_steps: usize,
+    cycle_evict: bool,
 ) -> (u32, bool) {
     let n = arena.cands.len;
     assert!(n >= 1 && n <= MAX_CANDIDATES);
@@ -1615,10 +1622,10 @@ fn stack_cycles<M: VenueMath>(
     }
     let mut hit_reserve = false;
     for _iter in 0..STACK_ITER_CAP {
-        if applied >= max_cycles {
+        if applied >= max_cycles && (!cycle_evict || !step_bound || evict_left == 0) {
             break;
         }
-        let use_density = steps_used >= density_from_steps;
+        let use_density = steps_used >= density_from_steps && (!cycle_evict || applied < max_cycles);
         let mut best: Option<usize> = None;
         let mut best_score = 0i128;
         let mut best_net = 0i128;
@@ -1675,7 +1682,7 @@ fn stack_cycles<M: VenueMath>(
             }
             continue; // lazy: re-pick the best after refreshing this one
         }
-        if steps_used + len > MAX_STEPS_PER_TX {
+        if steps_used + len > MAX_STEPS_PER_TX || (cycle_evict && applied >= max_cycles) {
             if evict_left == 0 || arena.selected_count == 0 {
                 arena.cands.items[bi].state = CAND_DEAD;
                 continue;
@@ -1696,6 +1703,7 @@ fn stack_cycles<M: VenueMath>(
                 cand_gas_wei,
                 min_in,
                 max_in,
+                max_cycles,
                 &mut applied,
                 &mut steps_used,
                 &mut stacked_net,
@@ -1791,6 +1799,7 @@ fn try_knapsack_evict<M: VenueMath>(
     cand_gas_wei: i128,
     min_in: U256,
     max_in: U256,
+    max_cycles: usize,
     applied: &mut usize,
     steps_used: &mut usize,
     stacked_net: &mut i128,
@@ -1799,10 +1808,11 @@ fn try_knapsack_evict<M: VenueMath>(
     cleared_count: &mut usize,
 ) -> (u32, bool) {
     let m = arena.selected_count;
-    if m == 0 || *steps_used + cand_len <= MAX_STEPS_PER_TX {
+    let need = (*steps_used + cand_len).saturating_sub(MAX_STEPS_PER_TX);
+    let need_cycles = (*applied + 1).saturating_sub(max_cycles);
+    if m == 0 || (need == 0 && need_cycles == 0) {
         return (0, false);
     }
-    let need = *steps_used + cand_len - MAX_STEPS_PER_TX;
     let gas_price = (ctx.base_fee_wei + ctx.priority_fee_wei) as i128;
 
     let mut sel_net = [0i128; MAX_CYCLES_PER_PLAN];
@@ -1859,7 +1869,7 @@ fn try_knapsack_evict<M: VenueMath>(
     let mut best1_dens = usize::MAX;
     let mut best1_dens_score = i128::MAX;
     for i in 0..m {
-        if sel_len[i] >= need {
+        if need_cycles <= 1 && sel_len[i] >= need {
             if sel_net[i] < best1_net {
                 best1_net = sel_net[i];
                 best1 = i;
@@ -1887,7 +1897,7 @@ fn try_knapsack_evict<M: VenueMath>(
     // Also consider up to 2 additional shared-pool single-cycle victims (e.g. a larger cycle draining cand's pool).
     let mut extra_sh = 0usize;
     for i in 0..m {
-        if shares_cand[i] && sel_len[i] >= need && i != best1 && i != best1_sh && extra_sh < 2 {
+        if need_cycles <= 1 && shares_cand[i] && sel_len[i] >= need && i != best1 && i != best1_sh && extra_sh < 2 {
             push_set(&mut sets, &mut nsets, i, usize::MAX, usize::MAX, sel_net[i], true);
             extra_sh += 1;
         }
@@ -1904,7 +1914,7 @@ fn try_knapsack_evict<M: VenueMath>(
     for i in 0..m {
         for j in (i + 1)..m {
             let pair_len = sel_len[i] + sel_len[j];
-            if pair_len >= need {
+            if need_cycles <= 2 && pair_len >= need {
                 let s = sel_net[i].saturating_add(sel_net[j]);
                 let sh = shares_cand[i] || shares_cand[j];
                 if s < best2_net {
@@ -2285,7 +2295,7 @@ fn try_knapsack_evict<M: VenueMath>(
         exact_total_net = exact_total_net.saturating_add(cand_exact_net);
     }
 
-    if exact_total_net <= old_total_net || new_m == 0 {
+    if exact_total_net <= old_total_net || new_m == 0 || new_m > max_cycles || new_steps > MAX_STEPS_PER_TX {
         for k in 0..d {
             arena.opt_pool_idx[arena.opt_pids[k].0 as usize] = u8::MAX;
         }
@@ -2810,6 +2820,7 @@ fn run_search_passes<M: VenueMath>(
     step_bound: bool,
     density_from_steps: usize,
     base_bcap: u8,
+    cycle_evict: bool,
 ) -> u32 {
     const ROUND0_SCALES_DEEP: [(u128, u128); 4] = [(300, 1), (100, 1), (25, 1), (5, 1)];
     const ROUND0_SCALES_STD: [(u128, u128); 2] = [(25, 1), (5, 1)];
@@ -2921,7 +2932,7 @@ fn run_search_passes<M: VenueMath>(
             (MAX_STEPS_PER_TX, 0, 0)
         };
         let epoch_before = st.epoch;
-        let (sevals, _hit_reserve) = stack_cycles(graph, ctx, p, math, hy, arena, st, pass, reserve_steps, tail_floor_wei, tail_frac_div, density_from_steps);
+        let (sevals, _hit_reserve) = stack_cycles(graph, ctx, p, math, hy, arena, st, pass, reserve_steps, tail_floor_wei, tail_frac_div, density_from_steps, cycle_evict);
         evaluated += sevals;
         let changed = st.epoch != epoch_before;
         let added = arena.selected_count > before;
@@ -2931,7 +2942,7 @@ fn run_search_passes<M: VenueMath>(
             let (opt_evals, _) = reoptimize_selected(graph, ctx, p, math, hy, arena, st, new_from, sweeps, cap);
             evaluated += opt_evals;
         }
-        if st.applied >= st.max_cycles || st.resizes_left == 0 {
+        if st.resizes_left == 0 || (st.applied >= st.max_cycles && (!cycle_evict || !step_bound)) {
             break;
         }
         if !changed && is_spot_pass {
@@ -2953,7 +2964,7 @@ fn run_search_passes<M: VenueMath>(
             }
             break;
         }
-        if st.steps_used + 2 > MAX_STEPS_PER_TX {
+        if st.steps_used + 2 > MAX_STEPS_PER_TX || (cycle_evict && st.applied >= st.max_cycles) {
             if step_bound && full_evict_passes < 2 && (changed || (full_evict_passes == 0 && !is_spot_pass)) {
                 full_evict_passes += 1;
             } else {
@@ -3035,7 +3046,7 @@ fn run_search_passes<M: VenueMath>(
                     break;
                 }
                 let epoch_before = st.epoch;
-                let (sevals, _) = stack_cycles(graph, ctx, p, math, hy, arena, st, MAX_PASSES + refill, MAX_STEPS_PER_TX, 0, 0, 0);
+                let (sevals, _) = stack_cycles(graph, ctx, p, math, hy, arena, st, MAX_PASSES + refill, MAX_STEPS_PER_TX, 0, 0, 0, false);
                 evaluated += sevals;
                 if st.epoch == epoch_before {
                     break;
@@ -3066,12 +3077,18 @@ fn try_alt_ordering<M: VenueMath>(
     weth: TokenId,
     alt_density_from: usize,
     alt_bcap: u8,
+    cycle_evict: bool,
 ) -> u32 {
     let gas_price = ctx.base_fee_wei.saturating_add(ctx.priority_fee_wei);
     let saved_sel = arena.selected;
     let saved_m = arena.selected_count;
     let saved_st = *st;
     let saved_net = exact_selected_net(graph, gas_price, arena);
+    let saved_full = if cycle_evict {
+        exact_selected_net_full(graph, gas_price, math, arena, weth)
+    } else {
+        FullNetStats { net: 0, gas: 0, cold_pools: 0, cold_toks: 0 }
+    };
 
     arena.reset_overlay();
     arena.selected_count = 0;
@@ -3082,10 +3099,16 @@ fn try_alt_ordering<M: VenueMath>(
         max_cycles: p.max_cycles_per_tx as usize,
         epoch: saved_st.epoch.saturating_add(1),
     };
-    let evals = run_search_passes(graph, ctx, p, math, hy, arena, &mut alt_st, weth, true, alt_density_from, alt_bcap);
+    let evals = run_search_passes(graph, ctx, p, math, hy, arena, &mut alt_st, weth, true, alt_density_from, alt_bcap, cycle_evict);
 
     let alt_net = exact_selected_net(graph, gas_price, arena);
-    if alt_net > saved_net {
+    let accept = if cycle_evict {
+        let alt_full = exact_selected_net_full(graph, gas_price, math, arena, weth);
+        alt_net > saved_net && alt_full.net > saved_full.net
+    } else {
+        alt_net > saved_net
+    };
+    if accept {
         *st = alt_st;
     } else {
         arena.selected = saved_sel;
@@ -3411,7 +3434,7 @@ fn lns_polish_step_capped<M: VenueMath>(
                 break;
             }
             let ep_before = work_st.epoch;
-            let (se, _) = stack_cycles(graph, ctx, p, math, hy, arena, &mut work_st, MAX_PASSES + 2 + round, MAX_STEPS_PER_TX, 0, 0, dens_from);
+            let (se, _) = stack_cycles(graph, ctx, p, math, hy, arena, &mut work_st, MAX_PASSES + 2 + round, MAX_STEPS_PER_TX, 0, 0, dens_from, false);
             evals += se;
             if work_st.epoch == ep_before {
                 break;
@@ -3497,7 +3520,7 @@ fn lns_polish_step_capped<M: VenueMath>(
         let mut kept = false;
         if arena.cands.len > 0 {
             let ep_before = st.epoch;
-            let (se, _) = stack_cycles(graph, ctx, p, math, hy, arena, st, MAX_PASSES + 6, MAX_STEPS_PER_TX, 0, 0, 0);
+            let (se, _) = stack_cycles(graph, ctx, p, math, hy, arena, st, MAX_PASSES + 6, MAX_STEPS_PER_TX, 0, 0, 0, false);
             evals += se;
             if st.epoch != ep_before {
                 if arena.selected_count >= 2 {
@@ -3790,7 +3813,7 @@ fn lns_polish_step_capped<M: VenueMath>(
                     break;
                 }
                 let ep_before = work_st.epoch;
-                let (se, _) = stack_cycles(graph, ctx, p, math, hy, arena, &mut work_st, MAX_PASSES + 8 + round, MAX_STEPS_PER_TX, 0, 0, dens_from);
+                let (se, _) = stack_cycles(graph, ctx, p, math, hy, arena, &mut work_st, MAX_PASSES + 8 + round, MAX_STEPS_PER_TX, 0, 0, dens_from, false);
                 evals += se;
                 if work_st.epoch == ep_before {
                     break;
@@ -3875,7 +3898,7 @@ fn lns_polish_step_capped<M: VenueMath>(
             let mut kept = false;
             if arena.cands.len > 0 {
                 let ep_before = st.epoch;
-                let (se, _) = stack_cycles(graph, ctx, p, math, hy, arena, st, MAX_PASSES + 11, MAX_STEPS_PER_TX, 0, 0, 0);
+                let (se, _) = stack_cycles(graph, ctx, p, math, hy, arena, st, MAX_PASSES + 11, MAX_STEPS_PER_TX, 0, 0, 0, false);
                 evals += se;
                 if st.epoch != ep_before {
                     if arena.selected_count >= 2 {
@@ -4105,7 +4128,7 @@ fn five_hop_topup<M: VenueMath>(
     let mut kept = false;
     if arena.cands.len > 0 {
         let ep_before = st.epoch;
-        let (se, _) = stack_cycles(graph, ctx, &p5, math, hy, arena, st, MAX_PASSES + 13, MAX_STEPS_PER_TX, 0, 0, 0);
+        let (se, _) = stack_cycles(graph, ctx, &p5, math, hy, arena, st, MAX_PASSES + 13, MAX_STEPS_PER_TX, 0, 0, 0, false);
         evals += se;
         if st.epoch != ep_before {
             if arena.selected_count >= 2 {
@@ -4558,6 +4581,14 @@ fn post_polish_refine<M: VenueMath>(
         if did_splice {
             if arena.selected_count >= 2 {
                 let _ = coalesce_duplicate_cycles(graph, ctx, math, arena, st);
+                if best_m >= best_st.max_cycles
+                    && arena.selected_count < st.max_cycles
+                    && st.steps_used + 2 <= MAX_STEPS_PER_TX
+                    && st.resizes_left > 0
+                {
+                    let _ = rebuild_overlay_exact(graph, gas_price, math, arena, st);
+                    evaluated += post_freed_refill(graph, ctx, p, math, hy, arena, st, weth);
+                }
                 let (oe2, _) = reoptimize_selected(graph, ctx, p, math, hy, arena, st, 0, 8, 8192);
                 evaluated += oe2;
             }
@@ -4631,12 +4662,17 @@ fn post_polish_refine<M: VenueMath>(
         p5.max_hops = 5;
     }
     let mut weak_idx = [usize::MAX; 4];
-    for _drop_pass in 0..2usize {
+    for drop_pass in 0..3usize {
         let mut cur_steps = 0usize;
         for i in 0..best_m {
             cur_steps += best_sel[i].len as usize;
         }
-        if cur_steps < 56 || best_m < 4 || best_st.resizes_left == 0 {
+        let cycle_capped = best_m >= best_st.max_cycles && cur_steps + 4 < MAX_STEPS_PER_TX;
+        if (drop_pass >= 2 && !cycle_capped)
+            || (cur_steps < 56 && !cycle_capped)
+            || best_m < 4
+            || best_st.resizes_left == 0
+        {
             break;
         }
         weak_idx = [usize::MAX; 4];
@@ -4653,7 +4689,7 @@ fn post_polish_refine<M: VenueMath>(
             sync_overlay_exact(graph, math, arena);
             let without_i = exact_selected_net(graph, gas_price, arena);
             let marg = best_net.saturating_sub(without_i);
-            let dens = marg / (best_sel[i].len as i128).max(1);
+            let dens = if cycle_capped { marg } else { marg / (best_sel[i].len as i128).max(1) };
             if dens < weak_dens[3] {
                 weak_dens[3] = dens;
                 weak_idx[3] = i;
@@ -4728,7 +4764,7 @@ fn post_polish_refine<M: VenueMath>(
     for i in 0..best_m {
         cur_steps_2 += best_sel[i].len as usize;
     }
-    if cur_steps_2 >= 56 && best_m >= 5 && best_st.resizes_left > 0 {
+    if (cur_steps_2 >= 56 || best_m >= best_st.max_cycles) && best_m >= 5 && best_st.resizes_left > 0 {
         let pairs = [(weak_idx[0], weak_idx[1]), (weak_idx[0], weak_idx[2])];
         for (d0, d1) in pairs {
             if d0 == usize::MAX || d1 == usize::MAX || d0 == d1 || d0 >= best_m || d1 >= best_m {
@@ -6040,7 +6076,7 @@ fn ruin_exact_marginal_step_capped<M: VenueMath>(
                 break;
             }
             let ep_before = work_st.epoch;
-            let (se, _) = stack_cycles(graph, ctx, p, math, hy, arena, &mut work_st, MAX_PASSES + 13 + round, MAX_STEPS_PER_TX, 0, 0, 0);
+            let (se, _) = stack_cycles(graph, ctx, p, math, hy, arena, &mut work_st, MAX_PASSES + 13 + round, MAX_STEPS_PER_TX, 0, 0, 0, false);
             evals += se;
             if work_st.epoch == ep_before {
                 break;
@@ -6136,7 +6172,7 @@ fn post_freed_refill<M: VenueMath>(
     let mut kept = false;
     if arena.cands.len > 0 {
         let ep_before = st.epoch;
-        let (se, _) = stack_cycles(graph, ctx, p, math, hy, arena, st, MAX_PASSES + 12, MAX_STEPS_PER_TX, 0, 0, 0);
+        let (se, _) = stack_cycles(graph, ctx, p, math, hy, arena, st, MAX_PASSES + 12, MAX_STEPS_PER_TX, 0, 0, 0, false);
         evals += se;
         if st.epoch != ep_before {
             if arena.selected_count >= 2 {
