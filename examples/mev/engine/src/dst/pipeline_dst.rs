@@ -282,6 +282,17 @@ pub fn hash_pool(h: &mut Fnv64, p: &PoolEntry) {
             h.write_u128(s.backing0);
             h.write_u128(s.backing1);
         }
+        PoolData::FluidDex(s) => {
+            h.write_u128(s.col_r0);
+            h.write_u128(s.col_r1);
+            h.write_u128(s.col_i0);
+            h.write_u128(s.col_i1);
+            h.write_u128(s.debt_r0);
+            h.write_u128(s.debt_r1);
+            h.write_u128(s.debt_i0);
+            h.write_u128(s.debt_i1);
+            h.write_u64(s.fee_ppm as u64);
+        }
     }
 }
 
@@ -1085,6 +1096,10 @@ impl World {
                 }
             }
             PoolData::RingV2(s) => (if e.zero_for_one { s.v2.reserve0 } else { s.v2.reserve1 }) as f64,
+            PoolData::FluidDex(s) => {
+                let r = if e.zero_for_one { s.col_r0.saturating_add(s.debt_r0) } else { s.col_r1.saturating_add(s.debt_r1) };
+                r as f64
+            }
         };
         d.max(1_000.0)
     }
@@ -1189,6 +1204,10 @@ impl World {
                     let (from, to) = if a.backing1 > b.backing1 { (sender, a.fw1) } else { (a.fw1, sender) };
                     logs.push(mk_log(before.token1_addr, vec![topics::erc20_transfer(), t_addr(from), t_addr(to)], &[w_n(d1)]));
                 }
+                return;
+            }
+            (PoolData::FluidDex(_), PoolData::FluidDex(_)) => {
+                logs.push(mk_log(addr, vec![topics::fluid_swap()], &[w_n(u128::from(edge.zero_for_one)), w_u(amt_in), w_u(amt_out), *t_addr(sender)]));
                 return;
             }
             _ => unreachable!("kind never changes"),
@@ -1706,6 +1725,17 @@ fn visible_eq(a: &PoolEntry, b: &PoolEntry) -> bool {
                     && x.v2.fee_ppm == y.v2.fee_ppm
                     && x.backing0 == y.backing0
                     && x.backing1 == y.backing1
+            }
+            (PoolData::FluidDex(x), PoolData::FluidDex(y)) => {
+                x.col_r0 == y.col_r0
+                    && x.col_r1 == y.col_r1
+                    && x.col_i0 == y.col_i0
+                    && x.col_i1 == y.col_i1
+                    && x.debt_r0 == y.debt_r0
+                    && x.debt_r1 == y.debt_r1
+                    && x.debt_i0 == y.debt_i0
+                    && x.debt_i1 == y.debt_i1
+                    && x.fee_ppm == y.fee_ppm
             }
             _ => false,
         }

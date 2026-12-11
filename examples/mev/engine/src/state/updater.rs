@@ -62,6 +62,10 @@ mod balancer_ev {
     use super::sol;
     sol! { event Swap(bytes32 indexed poolId, address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut); }
 }
+mod fluid_ev {
+    use super::sol;
+    sol! { event Swap(bool swap0to1, uint256 amountIn, uint256 amountOut, address to); }
+}
 
 /// Event topics and types the updater decodes (exported for tests and tooling).
 pub mod topics {
@@ -96,6 +100,9 @@ pub mod topics {
     }
     pub fn psm_file() -> B256 {
         super::psm_ev::File::SIGNATURE_HASH
+    }
+    pub fn fluid_swap() -> B256 {
+        super::fluid_ev::Swap::SIGNATURE_HASH
     }
 }
 
@@ -161,6 +168,7 @@ struct Topics {
     balancer_swap: B256,
     erc20_transfer: B256,
     psm_file: B256,
+    fluid_swap: B256,
 }
 
 impl Topics {
@@ -180,6 +188,7 @@ impl Topics {
             balancer_swap: balancer_ev::Swap::SIGNATURE_HASH,
             erc20_transfer: erc20_ev::Transfer::SIGNATURE_HASH,
             psm_file: psm_ev::File::SIGNATURE_HASH,
+            fluid_swap: fluid_ev::Swap::SIGNATURE_HASH,
         }
     }
 }
@@ -577,6 +586,18 @@ impl GraphUpdater {
             let psm = self.apply_psm_transfer(graph, log, topics[1], topics[2], value);
             let ring = self.apply_ring_transfer(graph, log, topics[1], topics[2], value);
             pidx = psm.or(ring)?;
+        } else if t0 == t.fluid_swap {
+            if data.len() < 128 {
+                return None;
+            }
+            pidx = self.find_addr(graph, &log.address)?;
+            let zfo = !U256::from_be_slice(word(data, 0)).is_zero();
+            let amt_in = U256::from_be_slice(word(data, 1));
+            let amt_out = U256::from_be_slice(word(data, 2));
+            match &mut graph.pool_mut(PoolId(pidx as u16)).data {
+                PoolData::FluidDex(s) => crate::venues::fluid::apply(s, zfo, amt_in, amt_out),
+                _ => return None,
+            }
         } else {
             return None;
         }
@@ -864,6 +885,10 @@ pub fn edge_ln_rate(p: &PoolEntry, e: &Edge) -> Option<f64> {
                 }
                 Some(ln_u256(b.balances[j]) - ln_u256(b.weights[j]) - ln_u256(b.balances[i]) + ln_u256(b.weights[i]) + fee)
             }
+        }
+        PoolData::FluidDex(f) => {
+            let r = crate::venues::fluid::spot_rate(f, e.zero_for_one);
+            (r > 0.0 && r.is_finite()).then(|| r.ln())
         }
     }
 }

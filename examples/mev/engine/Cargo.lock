@@ -2970,6 +2970,7 @@ dependencies = [
  "alloy-signer-local",
  "alloy-sol-types",
  "alloy-transport",
+ "alloy-transport-http",
  "evm2",
  "futures-util",
  "libloading",

@@ -341,6 +341,17 @@ fn verify_plan_on_evm2(
     verify_plan_on_evm2_with_route(verifier, plan, gas_price).map(|(i, _, vr, pools)| (i, vr, pools))
 }
 
+#[inline]
+fn verify_surplus_wei(vr: &VerifyResult) -> i128 {
+    vr.profit_wei.saturating_add(i128::try_from(vr.coinbase_wei).unwrap_or(i128::MAX))
+}
+
+#[inline]
+fn verify_rank(vr: &VerifyResult) -> (i128, i128) {
+    let (_, auct) = auction_expected(vr.profit_wei, vr.coinbase_wei, None);
+    (auct, vr.profit_wei)
+}
+
 fn verify_plan_on_evm2_with_route(
     verifier: &BundleVerifier,
     plan: &mevbot::types::PlanOutput,
@@ -359,10 +370,7 @@ fn verify_plan_on_evm2_with_route(
         let res = verifier.verify(&[CandidateTx { calldata, gas_limit: 0 }]);
         if res.status && res.profit_wei > 0 {
             let pools = route_pools(&route);
-            let take = match &best {
-                None => true,
-                Some((_, _, b, _)) => res.profit_wei > b.profit_wei,
-            };
+            let take = best.as_ref().map_or(true, |(_, _, b, _)| verify_rank(&res) > verify_rank(b));
             if take {
                 best = Some((i, route, res, pools));
             }
@@ -376,9 +384,12 @@ fn verify_plan_on_evm2_with_route(
             if bounds.len() > 1 {
                 bounds.push(route.step_count);
                 // Greedy sequential prefix stacking: preserve post-trade state dependencies between
-                // stacked sub-cycles, keeping each sub-cycle iff appending it increases verified profit.
+                // stacked sub-cycles, keeping each sub-cycle iff appending it increases real
+                // economic surplus (gross - gas) and auction-expected value while staying net > 0.
                 let mut good_subs: Vec<(usize, usize, U256)> = Vec::new();
-                let mut prefix_profit: i128 = 0;
+                let mut prefix_surplus: i128 = 0;
+                let mut prefix_rank: (i128, i128) = (i128::MIN, i128::MIN);
+                let total_steps = route.step_count.max(1) as u64;
                 for c_idx in 0..bounds.len() - 1 {
                     let lo = bounds[c_idx];
                     let hi = bounds[c_idx + 1];
@@ -409,15 +420,57 @@ fn verify_plan_on_evm2_with_route(
                     cand.flash_token = route.flash_token;
                     cand.amount_in = max_in;
                     cand.bid_bps = route.bid_bps;
-                    cand.min_profit = gas_floor / U256::from(2u64);
-                    cand.estimated_gas = route.estimated_gas;
+                    let sub_gas = (route.estimated_gas.max(120_000).saturating_mul(pos as u64) / total_steps).max(120_000);
+                    cand.estimated_gas = sub_gas;
+                    cand.min_profit = U256::from(1u64);
                     let sr = verifier.verify(&[CandidateTx { calldata: encode_execute_and_bid(&cand), gas_limit: 0 }]);
-                    if sr.status && sr.profit_wei > prefix_profit {
+                    let sr_surplus = verify_surplus_wei(&sr);
+                    let sr_rank = verify_rank(&sr);
+                    if sr.status && sr.profit_wei > 0 && sr_surplus > prefix_surplus && sr_rank > prefix_rank {
                         good_subs.push((lo, hi, sub_amt));
-                        prefix_profit = sr.profit_wei;
-                        let pools = route_pools(&cand);
-                        let take = best.as_ref().map_or(true, |(_, _, b, _)| sr.profit_wei > b.profit_wei);
-                        if take { best = Some((i, cand, sr, pools)); }
+                        prefix_surplus = sr_surplus;
+                        prefix_rank = sr_rank;
+                        let mut stored = cand;
+                        stored.min_profit = U256::from(gas_price).saturating_mul(U256::from(sr.gas_used.max(120_000)));
+                        let pools = route_pools(&stored);
+                        let take = best.as_ref().map_or(true, |(_, _, b, _)| sr_rank > verify_rank(b));
+                        if take { best = Some((i, stored, sr, pools)); }
+                    } else {
+                        // Scale down only the failing sub-cycle while preserving good_subs at 100%.
+                        let sub_start = pos - (hi - lo);
+                        let prev_max_in = good_subs.iter().map(|(_, _, a)| *a).fold(U256::ZERO, U256::max);
+                        for scale_num in [98u128, 95, 90, 80, 65, 50] {
+                            let scaled_amt = sub_amt * U256::from(scale_num) / U256::from(100u128);
+                            if scaled_amt.is_zero() {
+                                break;
+                            }
+                            let mut sc_cand = cand;
+                            if good_subs.is_empty() {
+                                sc_cand.steps[0].amount_override = U256::ZERO;
+                            } else {
+                                sc_cand.steps[sub_start].amount_override = scaled_amt;
+                            }
+                            sc_cand.amount_in = prev_max_in.max(scaled_amt);
+                            let sc_sr = verifier.verify(&[CandidateTx {
+                                calldata: encode_execute_and_bid(&sc_cand),
+                                gas_limit: 0,
+                            }]);
+                            let sc_surplus = verify_surplus_wei(&sc_sr);
+                            let sc_rank = verify_rank(&sc_sr);
+                            if sc_sr.status && sc_sr.profit_wei > 0 && sc_surplus > prefix_surplus && sc_rank > prefix_rank {
+                                good_subs.push((lo, hi, scaled_amt));
+                                prefix_surplus = sc_surplus;
+                                prefix_rank = sc_rank;
+                                let mut stored = sc_cand;
+                                stored.min_profit = U256::from(gas_price).saturating_mul(U256::from(sc_sr.gas_used.max(120_000)));
+                                let pools = route_pools(&stored);
+                                let take = best.as_ref().map_or(true, |(_, _, b, _)| sc_rank > verify_rank(b));
+                                if take {
+                                    best = Some((i, stored, sc_sr, pools));
+                                }
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -437,10 +490,7 @@ fn verify_plan_on_evm2_with_route(
                 let r2 = verifier.verify(&[CandidateTx { calldata: cd, gas_limit: 0 }]);
                 if r2.status && r2.profit_wei > 0 {
                     let pools = route_pools(&scaled);
-                    let take = match &best {
-                        None => true,
-                        Some((_, _, b, _)) => r2.profit_wei > b.profit_wei,
-                    };
+                    let take = best.as_ref().map_or(true, |(_, _, b, _)| verify_rank(&r2) > verify_rank(b));
                     if take {
                         best = Some((i, scaled, r2, pools));
                     }
@@ -767,6 +817,7 @@ fn updater_swap_topics() -> Vec<B256> {
         topics::v4_swap(),
         topics::v4_modify(),
         topics::psm_file(),
+        topics::fluid_swap(),
         // Additional swap topics recognized by is_swap_log / updater:
         alloy_primitives::b256!("0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822"),
         alloy_primitives::b256!("0x8b3e96f2b889fa771c53c981b40daf005f63f637f1869f707052d15a3dd97140"),
@@ -1396,6 +1447,7 @@ enum BgPoolTarget {
     Curve { pid: mevbot::types::PoolId, addr: Address, n_coins: u8 },
     BalancerV2 { pid: mevbot::types::PoolId, addr: Address, pool_id: B256, n_tokens: u8 },
     Erc4626 { pid: mevbot::types::PoolId, addr: Address },
+    FluidDex { pid: mevbot::types::PoolId, addr: Address },
 }
 
 enum BgRefreshJob {
@@ -1418,7 +1470,18 @@ enum BgPatchKind {
     UniV4 { pool_id: B256, sqrt_price_x96: U256, liquidity: u128, tick: i32, ticks: Option<Vec<(i32, i128)>> },
     CurveBalances { balances: Vec<U256> },
     BalancerBalances { pool_id: B256, balances: Vec<U256> },
-    Erc4626 { total_assets: U256, total_supply: U256 },
+    Erc4626 { total_assets: U256, total_supply: U256, max_deposit: Option<U256> },
+    FluidDex {
+        col_r0: u128,
+        col_r1: u128,
+        col_i0: u128,
+        col_i1: u128,
+        debt_r0: u128,
+        debt_r1: u128,
+        debt_i0: u128,
+        debt_i1: u128,
+        fee_ppm: u32,
+    },
 }
 
 struct BgStatePatch {
@@ -1709,6 +1772,16 @@ fn spawn_bg_state_worker(
                                     let s = call_reqs.len();
                                     call_reqs.push((*addr, abi_sel("totalAssets()")));
                                     call_reqs.push((*addr, abi_sel("totalSupply()")));
+                                    call_reqs.push((*addr, abi_sel1("maxDeposit(address)", U256::from(0xdead_u64))));
+                                    spans.push((s, 3));
+                                }
+                                BgPoolTarget::FluidDex { addr, .. } => {
+                                    let s = call_reqs.len();
+                                    call_reqs.push((
+                                        addrs::FLUID_DEX_RESERVES_RESOLVER,
+                                        abi_sel1("getPoolReservesAdjusted(address)", U256::from_be_slice(addr.as_slice())),
+                                    ));
+                                    call_reqs.push((*addr, abi_sel1("readFromStorage(bytes32)", U256::from(1u8))));
                                     spans.push((s, 2));
                                 }
                             }
@@ -1792,8 +1865,73 @@ fn spawn_bg_state_worker(
                                         call_res.get(s).and_then(|o| o.as_deref()).and_then(|o| abi_word(o, 0)),
                                         call_res.get(s + 1).and_then(|o| o.as_deref()).and_then(|o| abi_word(o, 0)),
                                     ) {
+                                        let md = call_res.get(s + 2).and_then(|o| o.as_deref()).and_then(|o| abi_word(o, 0));
                                         let _ = patch_tx.try_send(BgStatePatch {
-                                            block, pid, addr, kind: BgPatchKind::Erc4626 { total_assets: ta, total_supply: ts },
+                                            block,
+                                            pid,
+                                            addr,
+                                            kind: BgPatchKind::Erc4626 {
+                                                total_assets: ta,
+                                                total_supply: ts,
+                                                max_deposit: md,
+                                            },
+                                        });
+                                    }
+                                }
+                                BgPoolTarget::FluidDex { pid, addr } => {
+                                    if let Some(raw) = call_res.get(s).and_then(|o| o.as_deref())
+                                        && let Some(v2) = call_res.get(s + 1).and_then(|o| o.as_deref()).and_then(|o| abi_word(o, 0))
+                                        && raw.len() >= 14 * 32
+                                        && let (
+                                            Some(fee_w),
+                                            Some(mut col_r0),
+                                            Some(mut col_r1),
+                                            Some(mut col_i0),
+                                            Some(mut col_i1),
+                                            Some(mut debt_r0),
+                                            Some(mut debt_r1),
+                                            Some(mut debt_i0),
+                                            Some(mut debt_i1),
+                                        ) = (
+                                            abi_word(raw, 3),
+                                            abi_u128_word(raw, 4),
+                                            abi_u128_word(raw, 5),
+                                            abi_u128_word(raw, 6),
+                                            abi_u128_word(raw, 7),
+                                            abi_u128_word(raw, 10),
+                                            abi_u128_word(raw, 11),
+                                            abi_u128_word(raw, 12),
+                                            abi_u128_word(raw, 13),
+                                        )
+                                    {
+                                        if v2.bit(255) || !v2.bit(0) {
+                                            col_r0 = 0;
+                                            col_r1 = 0;
+                                            col_i0 = 0;
+                                            col_i1 = 0;
+                                        }
+                                        if v2.bit(255) || !v2.bit(1) {
+                                            debt_r0 = 0;
+                                            debt_r1 = 0;
+                                            debt_i0 = 0;
+                                            debt_i1 = 0;
+                                        }
+                                        let fee_ppm = u32::try_from(fee_w).unwrap_or(0);
+                                        let _ = patch_tx.try_send(BgStatePatch {
+                                            block,
+                                            pid,
+                                            addr,
+                                            kind: BgPatchKind::FluidDex {
+                                                col_r0,
+                                                col_r1,
+                                                col_i0,
+                                                col_i1,
+                                                debt_r0,
+                                                debt_r1,
+                                                debt_i0,
+                                                debt_i1,
+                                                fee_ppm,
+                                            },
                                         });
                                     }
                                 }
@@ -1913,6 +2051,7 @@ fn queue_pools_for_refresh(
                     n_tokens: st.n_tokens,
                 }),
                 PoolData::Erc4626(_) => Some(BgPoolTarget::Erc4626 { pid: entry.id, addr: entry.address }),
+                PoolData::FluidDex(_) => Some(BgPoolTarget::FluidDex { pid: entry.id, addr: entry.address }),
                 PoolData::LitePsm(_) => None,
             };
             if let Some(t) = target {
@@ -2042,10 +2181,59 @@ fn apply_bg_state_patches(
                 }
                 c
             }
-            (BgPatchKind::Erc4626 { total_assets, total_supply }, PoolData::Erc4626(s)) => {
-                let c = s.total_assets != total_assets || s.total_supply != total_supply;
+            (BgPatchKind::Erc4626 { total_assets, total_supply, max_deposit }, PoolData::Erc4626(s)) => {
+                let mut c = s.total_assets != total_assets || s.total_supply != total_supply;
                 s.total_assets = total_assets;
                 s.total_supply = total_supply;
+                if let Some(md) = max_deposit {
+                    if s.max_deposit != md {
+                        s.max_deposit = md;
+                        c = true;
+                    }
+                    let old_v = s.virtual_offset;
+                    if md.is_zero() {
+                        s.virtual_offset |= mevbot::types::Erc4626State::FLAG_NO_DEPOSIT;
+                    } else {
+                        s.virtual_offset &= !mevbot::types::Erc4626State::FLAG_NO_DEPOSIT;
+                    }
+                    if s.virtual_offset != old_v {
+                        c = true;
+                    }
+                }
+                c
+            }
+            (
+                BgPatchKind::FluidDex {
+                    col_r0,
+                    col_r1,
+                    col_i0,
+                    col_i1,
+                    debt_r0,
+                    debt_r1,
+                    debt_i0,
+                    debt_i1,
+                    fee_ppm,
+                },
+                PoolData::FluidDex(s),
+            ) => {
+                let c = s.col_r0 != col_r0
+                    || s.col_r1 != col_r1
+                    || s.col_i0 != col_i0
+                    || s.col_i1 != col_i1
+                    || s.debt_r0 != debt_r0
+                    || s.debt_r1 != debt_r1
+                    || s.debt_i0 != debt_i0
+                    || s.debt_i1 != debt_i1
+                    || s.fee_ppm != fee_ppm;
+                s.col_r0 = col_r0;
+                s.col_r1 = col_r1;
+                s.col_i0 = col_i0;
+                s.col_i1 = col_i1;
+                s.debt_r0 = debt_r0;
+                s.debt_r1 = debt_r1;
+                s.debt_i0 = debt_i0;
+                s.debt_i1 = debt_i1;
+                s.fee_ppm = fee_ppm;
                 c
             }
             _ => continue,
@@ -2134,14 +2322,17 @@ fn fetch_pending_batch(
     }
     *last_http_poll_ms = t_now;
     let pending_block: Option<alloy_rpc_types_eth::Block> = rpc.rt.block_on(async {
-        rpc.provider
-            .raw_request::<_, Option<alloy_rpc_types_eth::Block>>(
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            rpc.provider.raw_request::<_, Option<alloy_rpc_types_eth::Block>>(
                 "eth_getBlockByNumber".into(),
                 ("pending", true),
-            )
-            .await
-            .ok()
-            .flatten()
+            ),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
     });
     if let Some(pb) = pending_block {
         out.extend(pb.transactions.into_transactions());
@@ -2154,7 +2345,7 @@ fn fetch_pending_batch(
 /// sub-cycle if multi-cycle, and 50% scale-down) with explicit gas_limit (no redundant dry-run
 /// call_tx and no 20-step unprefetched fallback loops that blow a 12-second Ethereum slot).
 fn build_live_candidates(route: PlannedRoute, gas_floor: U256) -> Vec<PlannedRoute> {
-    let mut cands = Vec::with_capacity(3);
+    let mut cands = Vec::with_capacity(4);
     let mut full = route;
     full.min_profit = gas_floor;
     cands.push(full);
@@ -2191,6 +2382,19 @@ fn build_live_candidates(route: PlannedRoute, gas_floor: U256) -> Vec<PlannedRou
         }
     }
 
+    // 90% size scale-down fallback (catches narrow tick/cap edge cases without giving up half the arb).
+    let mut ninety = route;
+    ninety.amount_in = ninety.amount_in * U256::from(9u64) / U256::from(10u64);
+    for s in 0..ninety.step_count {
+        if !ninety.steps[s].amount_override.is_zero() {
+            ninety.steps[s].amount_override = ninety.steps[s].amount_override * U256::from(9u64) / U256::from(10u64);
+        }
+    }
+    ninety.min_profit = gas_floor;
+    if !ninety.amount_in.is_zero() {
+        cands.push(ninety);
+    }
+
     // 50% size scale-down fallback (catches tick-boundary or Curve fee edge cases).
     let mut half = route;
     half.amount_in = half.amount_in / U256::from(2u64);
@@ -2223,6 +2427,56 @@ fn verify_live_candidates(
         }
     }
     None
+}
+
+/// Immediately disables an ERC-4626 vault direction in the live graph when on-chain EVM verification
+/// returns an explicit maxRedeem / maxDeposit / SparkVault revert, preventing repeated phantom TOB loops.
+fn auto_disable_reverted_erc4626(
+    graph: &mut mevbot::graph::PoolGraph,
+    math: &ExactVenueMath,
+    route: &PlannedRoute,
+    reason: &str,
+    head: u64,
+) -> usize {
+    let is_erc4626_cap = reason.contains("ERC4626")
+        || reason.contains("Exceeded max redeem")
+        || reason.contains("Exceeded max deposit")
+        || reason.contains("SparkVault");
+    if !is_erc4626_cap {
+        return 0;
+    }
+    let mut disabled = Vec::new();
+    for s_idx in 0..route.step_count {
+        let step = route.steps[s_idx];
+        for pid in 0..graph.pool_count {
+            let Some(entry) = &mut graph.pools[pid] else {
+                continue;
+            };
+            if entry.address != step.pool {
+                continue;
+            }
+            if let PoolData::Erc4626(ref mut st) = entry.data {
+                if step.zero_for_one {
+                    st.virtual_offset |= mevbot::types::Erc4626State::FLAG_NO_DEPOSIT;
+                    st.max_deposit = U256::ZERO;
+                } else {
+                    st.virtual_offset |= mevbot::types::Erc4626State::FLAG_NO_REDEEM;
+                    st.max_redeem = U256::ZERO;
+                }
+                disabled.push(entry.id);
+                eprintln!(
+                    "erc4626_auto_disable blk {head} pool={:#x} dir={} reason={reason}",
+                    entry.address,
+                    if step.zero_for_one { "deposit" } else { "redeem" }
+                );
+            }
+            break;
+        }
+    }
+    if !disabled.is_empty() {
+        strategy::refresh_pool_edges(graph, math, &disabled);
+    }
+    disabled.len()
 }
 
 /// Creates a SharedBackend pinned at the given block number with an empty cache.
@@ -2694,7 +2948,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         let mut tob_sent = 0usize;
         let t_tob = Instant::now();
         let tob_cutoff_ms = head_ts_ms.saturating_add(3_000).min(send_cutoff_ms);
-        let mut tob_choice: Option<(mevbot::types::PlannedRoute, u64, u64)> = None;
+        let mut tob_choices: Vec<(mevbot::types::PlannedRoute, u64, u64)> = Vec::with_capacity(3);
         if po.route_count > 0 {
             for ri in 0..po.route_count.min(MAX_CALLS_PER_PLAN) {
                 let r = po.routes[ri];
@@ -2707,12 +2961,15 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                     continue;
                 }
                 tob_active += 1;
-                if tob_choice.is_none() && now_ms() < tob_cutoff_ms {
-                    tob_choice = Some((r, r_sig, f_sig));
+                if tob_choices.len() < 3 && now_ms() < tob_cutoff_ms {
+                    tob_choices.push((r, r_sig, f_sig));
                 }
             }
         }
-        if let Some((mut cand_route, top_sig, first_sig)) = tob_choice {
+        for (mut cand_route, top_sig, first_sig) in tob_choices {
+            if tob_sent > 0 || now_ms() >= tob_cutoff_ms {
+                break;
+            }
             let est_gross = u128::try_from(cand_route.expected_gross_profit).unwrap_or(0);
             let est_gas_cost = next_gp.saturating_mul(cand_route.estimated_gas.max(120_000) as u128);
             let pre_bid = auction.optimal_bid_bps_in_range(est_gross, est_gas_cost, 0, min_bid_bps, max_bid_bps);
@@ -2895,6 +3152,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                             }
                             None => "rebid_verify_failed".to_string(),
                         };
+                        let _ = auto_disable_reverted_erc4626(&mut graph, &math, &route, &reason, head);
                         let queued = queue_pools_for_refresh(&bg_state_tx, &graph, head, &route);
                         eprintln!(
                             "tob_revert blk {head}: stage=rebid reason={reason} first_pool={first_pool:#x} steps={} est_gross={:.6} ETH queued_refresh={queued}",
@@ -2912,6 +3170,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                         }
                         None => "evm2_verify_failed".to_string(),
                     };
+                    let _ = auto_disable_reverted_erc4626(&mut graph, &math, &cand_route, &reason, head);
                     let queued = queue_pools_for_refresh(&bg_state_tx, &graph, head, &cand_route);
                     eprintln!(
                         "tob_revert blk {head}: stage=verify reason={reason} first_pool={first_pool:#x} steps={} est_gross={:.6} ETH queued_refresh={queued}",
@@ -3461,7 +3720,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
 
                     // Require the backrun route to actually touch at least one pool modified by this victim
                     // so stale TOB routes are never re-submitted as fake backruns on unrelated victims.
-                    let mut chosen_route: Option<mevbot::types::PlannedRoute> = None;
+                    let mut v_route_choices: Vec<mevbot::types::PlannedRoute> = Vec::with_capacity(3);
                     for ri in 0..victim_po.route_count.min(MAX_CALLS_PER_PLAN) {
                         let r = victim_po.routes[ri];
                         if r.step_count == 0 || r.step_count > LIVE_MAX_ROUTE_STEPS {
@@ -3470,138 +3729,168 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                         if !route_touches_victim_pool(&r, &victim_graph, victim_upd.touched_pools()) {
                             continue;
                         }
-                        chosen_route = Some(r);
-                        break;
-                    }
-                    let Some(mut best_v_route) = chosen_route else {
-                        continue;
-                    };
-
-                    victim_hits += 1;
-
-                    let est_v_gross = u128::try_from(best_v_route.expected_gross_profit).unwrap_or(0);
-                    let est_v_gas = next_bf.saturating_mul(best_v_route.estimated_gas.max(120_000) as u128);
-                    let est_v_bid = auction.optimal_backrun_bid_bps(est_v_gross, est_v_gas, 0, min_bid_bps, max_bid_bps);
-                    if est_v_bid == mevbot::landing::auction::NO_PROFITABLE_BID_BPS {
-                        continue;
-                    }
-                    best_v_route.bid_bps = est_v_bid;
-                    best_v_route.min_profit = U256::from(est_v_gas);
-
-                    let v_cands = build_live_candidates(best_v_route, U256::from(est_v_gas));
-                    // Prefetch [victim, arb_cand_i] bundle prestates via debug_traceCallMany (+ WETH.balanceOf) in one RTT.
-                    if let Some(exec_addr) = executor_addr {
-                        let trace_gp = next_bf.max(head_bf).saturating_add(1);
-                        let mut bal_cd = vec![0x70, 0xa0, 0x82, 0x31];
-                        bal_cd.extend_from_slice(&[0u8; 12]);
-                        bal_cd.extend_from_slice(signer_addr.as_ref());
-                        let searcher_ov = json!({
-                            format!("{signer_addr:#x}"): { "balance": format!("0x{SEARCHER_BALANCE:x}") }
-                        });
-                        let arb_calls: Vec<serde_json::Value> = v_cands
-                            .iter()
-                            .map(|c| {
-                                let probe_cd = encode_execute_and_bid(c);
-                                json!({
-                                    "from": signer_addr,
-                                    "to": exec_addr,
-                                    "gas": format!("0x{MAX_TX_GAS:x}"),
-                                    "gasPrice": format!("0x{trace_gp:x}"),
-                                    "data": format!("0x{}", alloy_primitives::hex::encode(&probe_cd)),
-                                })
-                            })
-                            .collect();
-                        let extra_calls = vec![(
-                            json!({
-                                "from": signer_addr,
-                                "to": addrs::WETH,
-                                "data": format!("0x{}", alloy_primitives::hex::encode(&bal_cd)),
-                            }),
-                            None,
-                        )];
-                        if let Some(ref v_call_obj) = victim_call_objs[fi] {
-                            let _ = mevbot::fork::prestate::prefetch_prestate_bundle(
-                                &rpc,
-                                head,
-                                v_call_obj,
-                                &arb_calls,
-                                Some(&searcher_ov),
-                                &extra_calls,
-                                Some(signer_addr),
-                                &mut code_cache,
-                                backend.data(),
-                            );
-                        } else {
-                            let mut pref_calls: Vec<(serde_json::Value, Option<serde_json::Value>)> =
-                                arb_calls.into_iter().map(|c| (c, Some(searcher_ov.clone()))).collect();
-                            pref_calls.extend(extra_calls);
-                            prefetch_prestate_calls(&rpc, head, &pref_calls, Some(signer_addr), &mut code_cache, backend.data());
+                        v_route_choices.push(r);
+                        if v_route_choices.len() >= 3 {
+                            break;
                         }
                     }
+                    if v_route_choices.is_empty() {
+                        continue;
+                    }
+
+                    victim_hits += 1;
 
                     let exec_spec = match executor_addr {
                         Some(addr) => Executor::Deployed(addr),
                         None => Executor::Initcode(initcode.clone()),
                     };
-                    let victim_verifier = match BundleVerifier::new_with_caller(
-                        &backend, head_env.spec_id, next_env, &post_victim_cache,
-                        exec_spec, U256::ZERO, addrs::WETH, next_bf.saturating_add(1), signer_addr,
-                    ) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    };
-                    // NEVER poison phantom_tob on a failed backrun route (victim-specific state differs from TOB).
-                    let Some((mut v_route, v_vr)) = verify_live_candidates(&victim_verifier, &v_cands, send_cutoff_ms) else {
-                        continue;
-                    };
+                    let mut verified_backrun = None;
+                    let mut last_skip_stage: &'static str = "pre_bid";
 
-                    // Size bid from EVM-verified actual gross profit using adversarial competitor prediction.
-                    let v_gas_cost = next_bf.saturating_mul(v_vr.gas_used as u128);
-                    let v_actual_gross = (v_vr.profit_wei.max(0) as u128)
-                        .saturating_add(u128::try_from(v_vr.coinbase_wei).unwrap_or(0))
-                        .saturating_add(v_gas_cost);
-                    let v_primary_pool = primary_pool_of_route(&v_route);
-                    let v_adv_sched = if adversarial_enabled {
-                        Some(adversarial_bidder.builder_bid_schedule(
-                            &competitor_tracker,
-                            &auction,
-                            &BidContext {
-                                block_number: head + 1,
-                                slot_elapsed_ms: now_ms().saturating_sub(head_ts_ms),
-                                pool: v_primary_pool,
-                                kind: OpportunityKind::MempoolBackrun,
-                                gross_profit_wei: v_actual_gross,
-                                gas_cost_wei: v_gas_cost,
-                                observed_rival_wei: 0,
-                                min_bid_bps,
-                                max_bid_bps,
-                            },
-                            &builder_kinds[..builder_count],
-                        ))
-                    } else {
-                        None
-                    };
-                    let v_bid_bps = match v_adv_sched {
-                        Some(ref s) if s.max_bid_bps > 0 => s.max_bid_bps,
-                        Some(_) => mevbot::landing::auction::NO_PROFITABLE_BID_BPS,
-                        None => auction.optimal_backrun_bid_bps(v_actual_gross, v_gas_cost, 0, min_bid_bps, max_bid_bps),
-                    };
-                    if v_bid_bps == mevbot::landing::auction::NO_PROFITABLE_BID_BPS {
-                        continue;
+                    for mut best_v_route in v_route_choices {
+                        if now_ms() >= send_cutoff_ms {
+                            break;
+                        }
+                        let est_v_gross = u128::try_from(best_v_route.expected_gross_profit).unwrap_or(0);
+                        let est_v_gas = next_bf.saturating_mul(best_v_route.estimated_gas.max(120_000) as u128);
+                        let mut est_v_bid = auction.optimal_backrun_bid_bps(est_v_gross, est_v_gas, 0, min_bid_bps, max_bid_bps);
+                        if est_v_bid == mevbot::landing::auction::NO_PROFITABLE_BID_BPS {
+                            // If planner gross exceeds estimated gas by >5%, probe with min_bid_bps so EVM2
+                            // measures true gas and gross before discarding a marginal backrun.
+                            if est_v_gross > est_v_gas.saturating_mul(105) / 100 {
+                                est_v_bid = min_bid_bps;
+                            } else {
+                                last_skip_stage = "pre_bid";
+                                continue;
+                            }
+                        }
+                        best_v_route.bid_bps = est_v_bid;
+                        best_v_route.min_profit = U256::from(est_v_gas);
+
+                        let v_cands = build_live_candidates(best_v_route, U256::from(est_v_gas));
+                        // Prefetch [victim, arb_cand_i] bundle prestates via debug_traceCallMany (+ WETH.balanceOf) in one RTT.
+                        if let Some(exec_addr) = executor_addr {
+                            let trace_gp = next_bf.max(head_bf).saturating_add(1);
+                            let mut bal_cd = vec![0x70, 0xa0, 0x82, 0x31];
+                            bal_cd.extend_from_slice(&[0u8; 12]);
+                            bal_cd.extend_from_slice(signer_addr.as_ref());
+                            let searcher_ov = json!({
+                                format!("{signer_addr:#x}"): { "balance": format!("0x{SEARCHER_BALANCE:x}") }
+                            });
+                            let arb_calls: Vec<serde_json::Value> = v_cands
+                                .iter()
+                                .map(|c| {
+                                    let probe_cd = encode_execute_and_bid(c);
+                                    json!({
+                                        "from": signer_addr,
+                                        "to": exec_addr,
+                                        "gas": format!("0x{MAX_TX_GAS:x}"),
+                                        "gasPrice": format!("0x{trace_gp:x}"),
+                                        "data": format!("0x{}", alloy_primitives::hex::encode(&probe_cd)),
+                                    })
+                                })
+                                .collect();
+                            let extra_calls = vec![(
+                                json!({
+                                    "from": signer_addr,
+                                    "to": addrs::WETH,
+                                    "data": format!("0x{}", alloy_primitives::hex::encode(&bal_cd)),
+                                }),
+                                None,
+                            )];
+                            if let Some(ref v_call_obj) = victim_call_objs[fi] {
+                                let _ = mevbot::fork::prestate::prefetch_prestate_bundle(
+                                    &rpc,
+                                    head,
+                                    v_call_obj,
+                                    &arb_calls,
+                                    Some(&searcher_ov),
+                                    &extra_calls,
+                                    Some(signer_addr),
+                                    &mut code_cache,
+                                    backend.data(),
+                                );
+                            } else {
+                                let mut pref_calls: Vec<(serde_json::Value, Option<serde_json::Value>)> =
+                                    arb_calls.into_iter().map(|c| (c, Some(searcher_ov.clone()))).collect();
+                                pref_calls.extend(extra_calls);
+                                prefetch_prestate_calls(&rpc, head, &pref_calls, Some(signer_addr), &mut code_cache, backend.data());
+                            }
+                        }
+
+                        let victim_verifier = match BundleVerifier::new_with_caller(
+                            &backend, head_env.spec_id, next_env, &post_victim_cache,
+                            exec_spec.clone(), U256::ZERO, addrs::WETH, next_bf.saturating_add(1), signer_addr,
+                        ) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                last_skip_stage = "verifier_init";
+                                continue;
+                            }
+                        };
+                        // NEVER poison phantom_tob on a failed backrun route (victim-specific state differs from TOB).
+                        let Some((mut v_route, v_vr)) = verify_live_candidates(&victim_verifier, &v_cands, send_cutoff_ms) else {
+                            last_skip_stage = "verify_fail";
+                            continue;
+                        };
+
+                        // Size bid from EVM-verified actual gross profit using adversarial competitor prediction.
+                        let v_gas_cost = next_bf.saturating_mul(v_vr.gas_used as u128);
+                        let v_actual_gross = (v_vr.profit_wei.max(0) as u128)
+                            .saturating_add(u128::try_from(v_vr.coinbase_wei).unwrap_or(0))
+                            .saturating_add(v_gas_cost);
+                        let v_primary_pool = primary_pool_of_route(&v_route);
+                        let v_adv_sched = if adversarial_enabled {
+                            Some(adversarial_bidder.builder_bid_schedule(
+                                &competitor_tracker,
+                                &auction,
+                                &BidContext {
+                                    block_number: head + 1,
+                                    slot_elapsed_ms: now_ms().saturating_sub(head_ts_ms),
+                                    pool: v_primary_pool,
+                                    kind: OpportunityKind::MempoolBackrun,
+                                    gross_profit_wei: v_actual_gross,
+                                    gas_cost_wei: v_gas_cost,
+                                    observed_rival_wei: 0,
+                                    min_bid_bps,
+                                    max_bid_bps,
+                                },
+                                &builder_kinds[..builder_count],
+                            ))
+                        } else {
+                            None
+                        };
+                        let v_bid_bps = match v_adv_sched {
+                            Some(ref s) if s.max_bid_bps > 0 => s.max_bid_bps,
+                            Some(_) => mevbot::landing::auction::NO_PROFITABLE_BID_BPS,
+                            None => auction.optimal_backrun_bid_bps(v_actual_gross, v_gas_cost, 0, min_bid_bps, max_bid_bps),
+                        };
+                        if v_bid_bps == mevbot::landing::auction::NO_PROFITABLE_BID_BPS {
+                            last_skip_stage = "bid_unprofitable";
+                            continue;
+                        }
+                        let (v_calldata, v_re) = if v_bid_bps == v_route.bid_bps {
+                            (encode_execute_and_bid(&v_route), v_vr)
+                        } else {
+                            v_route.bid_bps = v_bid_bps;
+                            v_route.min_profit = U256::from(v_gas_cost);
+                            let cd = encode_execute_and_bid(&v_route);
+                            let gl = (v_vr.gas_used * 13 / 10).min(MAX_TX_GAS);
+                            let rv = victim_verifier.verify(&[CandidateTx { calldata: cd.clone(), gas_limit: gl }]);
+                            (cd, rv)
+                        };
+                        if !v_re.status || v_re.profit_wei <= 0 {
+                            last_skip_stage = "rebid_fail";
+                            continue;
+                        }
+                        let v_verifier_exec = victim_verifier.executor();
+                        verified_backrun = Some((v_route, v_calldata, v_re, v_gas_cost, v_bid_bps, v_primary_pool, v_adv_sched, v_verifier_exec));
+                        break;
                     }
-                    let (v_calldata, v_re) = if v_bid_bps == v_route.bid_bps {
-                        (encode_execute_and_bid(&v_route), v_vr)
-                    } else {
-                        v_route.bid_bps = v_bid_bps;
-                        v_route.min_profit = U256::from(v_gas_cost);
-                        let cd = encode_execute_and_bid(&v_route);
-                        let gl = (v_vr.gas_used * 13 / 10).min(MAX_TX_GAS);
-                        let rv = victim_verifier.verify(&[CandidateTx { calldata: cd.clone(), gas_limit: gl }]);
-                        (cd, rv)
-                    };
-                    if !v_re.status || v_re.profit_wei <= 0 {
+                    let Some((v_route, v_calldata, v_re, v_gas_cost, v_bid_bps, v_primary_pool, v_adv_sched, v_verifier_exec)) = verified_backrun else {
+                        eprintln!("backrun_skip blk {head} victim={victim_hash:#x} stage={last_skip_stage}");
                         continue;
-                    }
+                    };
 
                     // Verify head hasn't advanced before committing a live submission.
                     let t_now_ms = now_ms();
@@ -3632,7 +3921,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                     let v_gas_limit = v_re.gas_used * 12 / 10;
                     let v_bid_wei = u128::try_from(v_re.coinbase_wei).unwrap_or(u128::MAX);
                     let target_raw = encode_victim_raw(&victim_recovered);
-                    let v_exec_to = executor_addr.unwrap_or(victim_verifier.executor());
+                    let v_exec_to = executor_addr.unwrap_or(v_verifier_exec);
                     let mut prepared = Vec::with_capacity(targets.len());
 
                     for &tgt_blk in &targets {

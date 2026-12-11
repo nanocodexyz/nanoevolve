@@ -108,7 +108,7 @@ fn fixture() -> Fixture {
     cc.fee_1e10 = 3_000_000;
     let crypto = g.add_pool(pool_entry(VenueKind::CurveCrypto, CRYPTO_POOL, usdt, wbtc, addrs::USDT, addrs::WBTC, PoolData::CurveCrypto(cc)));
 
-    let vs = Erc4626State { asset: weth, share, asset_addr: addrs::WETH, share_addr: VAULT_4626, total_assets: U256::from(1_000u64) * U256::from(10u64.pow(18)), total_supply: U256::from(900u64) * U256::from(10u64.pow(18)), virtual_offset: 0 };
+    let vs = Erc4626State { asset: weth, share, asset_addr: addrs::WETH, share_addr: VAULT_4626, total_assets: U256::from(1_000u64) * U256::from(10u64.pow(18)), total_supply: U256::from(900u64) * U256::from(10u64.pow(18)), virtual_offset: 0, ..Default::default() };
     let vault = g.add_pool(pool_entry(VenueKind::Erc4626, VAULT_4626, weth, share, addrs::WETH, VAULT_4626, PoolData::Erc4626(vs)));
 
     let mut bs = BalancerV2State { pool_id: BAL_ID, n_tokens: 2, swap_fee: U256::from(3u64) * U256::from(10u64.pow(15)), ..Default::default() };

@@ -85,7 +85,7 @@ pub const LISTA_V3_FACTORY: Address = address!("0x956920f97690bdd76a6a10c7ba931d
 pub const UNI_V4_POSITION_MANAGER: Address = address!("0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e");
 /// Curve's pseudo address for native ETH.
 pub const CURVE_ETH: Address = address!("0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE");
-const SNAPSHOT_VERSION: u32 = 5;
+const SNAPSHOT_VERSION: u32 = 7;
 const BATCH_SIZE: usize = 100;
 const BATCH_CONCURRENCY: usize = 8;
 const LOG_CHUNK_BLOCKS: u64 = 4;
@@ -108,6 +108,8 @@ pub struct DiscoveryConfig {
     pub cap_ring: usize,
     /// Hydrate the Maker LitePSM (USDC <-> DAI) when it is deployed at the block.
     pub lite_psm: bool,
+    /// Hydrate Fluid DexT1 pools via FluidDexReservesResolver when deployed at the block.
+    pub fluid_dex: bool,
     /// Initialized-tick bitmap words read on each side of the current tick (V3/V4).
     pub tick_words: i32,
     /// Accepted V2 factories and their swap fee in ppm.
@@ -132,6 +134,7 @@ impl Default for DiscoveryConfig {
             cap_vault: 40,
             cap_ring: 60,
             lite_psm: true,
+            fluid_dex: true,
             tick_words: 4,
             v2_factories: vec![(addrs::UNI_V2_FACTORY, 3000), (addrs::SUSHI_V2_FACTORY, 3000)],
             v3_factories: vec![addrs::UNI_V3_FACTORY, SUSHI_V3_FACTORY, AERODROME_SLIPSTREAM_FACTORY, COMMUNITY_V3_FACTORY],
@@ -187,10 +190,22 @@ impl ChainRpc {
                     continue;
                 }
             };
+            let http_client = match alloy_transport_http::reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(15))
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    errors.push(format!("http client: {e}"));
+                    continue;
+                }
+            };
+            let transport = alloy_transport_http::Http::with_client(http_client, parsed);
             let policy = OrRetryPolicyFn::new(RateLimitRetryPolicy::default(), |e: &alloy_transport::TransportError| matches!(e, alloy_transport::RpcError::Transport(_)));
-            let client = RpcClient::builder().layer(RetryBackoffLayer::new_with_policy(10, 300, 10_000, policy)).http(parsed);
+            let client = RpcClient::builder().layer(RetryBackoffLayer::new_with_policy(5, 300, 10_000, policy)).transport(transport, false);
             let provider = RootProvider::<Ethereum>::new(client);
-            match rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), provider.get_block_number()).await }) {
+            match rt.block_on(async { tokio::time::timeout(Duration::from_secs(15), provider.get_block_number()).await }) {
                 Ok(Ok(_)) => return Ok(Self { provider, rt }),
                 Ok(Err(e)) => errors.push(e.to_string()),
                 Err(_) => errors.push("timeout".to_string()),
@@ -200,7 +215,10 @@ impl ChainRpc {
     }
 
     pub fn head(&self) -> Result<u64, String> {
-        self.rt.block_on(self.provider.get_block_number()).map_err(|e| e.to_string())
+        self.rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(15), self.provider.get_block_number()).await })
+            .map_err(|_| "head rpc timeout".to_string())?
+            .map_err(|e| e.to_string())
     }
 
     /// Sends raw requests in concurrent JSON-RPC batches; a failed request yields None.
@@ -269,11 +287,19 @@ async fn send_chunk(provider: RootProvider<Ethereum>, chunk: Vec<(&'static str, 
     for (method, params) in &chunk {
         waiters.push(batch.add_call::<_, Value>(*method, params).ok());
     }
-    if batch.send().await.is_err() {
-        // The endpoint refused the batch: send the requests one by one.
+    let send_ok = tokio::time::timeout(Duration::from_secs(20), batch.send()).await;
+    if !matches!(send_ok, Ok(Ok(()))) {
+        // The endpoint refused or timed out the batch: send the requests one by one with bounded timeout.
         let mut out = Vec::with_capacity(chunk.len());
         for (method, params) in chunk {
-            out.push(provider.raw_request::<_, Value>(Cow::Borrowed(method), params).await.ok());
+            let res = tokio::time::timeout(
+                Duration::from_secs(10),
+                provider.raw_request::<_, Value>(Cow::Borrowed(method), params),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok);
+            out.push(res);
         }
         return out;
     }
@@ -347,6 +373,7 @@ struct Candidate {
     addr: Address,
     id: B256,
     events: u32,
+    sample_owner: Address,
 }
 
 /// Counts swap / exchange / vault events per emitter over the recent blocks and returns the
@@ -373,7 +400,7 @@ fn scan(rpc: &ChainRpc, head: u64, cfg: &DiscoveryConfig) -> Vec<Candidate> {
         reqs.push(("eth_getLogs", json!([{"fromBlock": format!("0x{from:x}"), "toBlock": format!("0x{to:x}"), "topics": [t0s]}])));
         from = to + 1;
     }
-    let mut counts: HashMap<(Family, Address, B256), u32> = HashMap::new();
+    let mut counts: HashMap<(Family, Address, B256), (u32, Address)> = HashMap::new();
     for resp in rpc.batch(reqs).into_iter().flatten() {
         let Some(logs) = resp.as_array() else { continue };
         for log in logs {
@@ -391,10 +418,31 @@ fn scan(rpc: &ChainRpc, head: u64, cfg: &DiscoveryConfig) -> Vec<Candidate> {
                 Family::V2 | Family::V3 => continue,
                 _ => (family, addr, B256::ZERO),
             };
-            *counts.entry(key).or_default() += 1;
+            let ent = counts.entry(key).or_insert((0, Address::ZERO));
+            ent.0 += 1;
+            if family == Family::Vault && ent.1 == Address::ZERO {
+                // Deposit(sender, owner, ...) -> topics[2]; Withdraw(sender, receiver, owner, ...) -> topics[3].
+                let owner_word = if *t0 == ev::vault::Deposit::SIGNATURE_HASH && tps.len() >= 3 {
+                    Some(tps[2])
+                } else if *t0 == ev::vault::Withdraw::SIGNATURE_HASH && tps.len() >= 4 {
+                    Some(tps[3])
+                } else {
+                    None
+                };
+                if let Some(w) = owner_word {
+                    let owner = Address::from_word(w);
+                    if owner != Address::ZERO {
+                        ent.1 = owner;
+                    }
+                }
+            }
         }
     }
-    let mut out: Vec<Candidate> = counts.into_iter().filter(|(_, n)| *n >= cfg.min_events).map(|((family, addr, id), events)| Candidate { family, addr, id, events }).collect();
+    let mut out: Vec<Candidate> = counts
+        .into_iter()
+        .filter(|(_, (n, _))| *n >= cfg.min_events)
+        .map(|((family, addr, id), (events, sample_owner))| Candidate { family, addr, id, events, sample_owner })
+        .collect();
     out.sort_by(|a, b| b.events.cmp(&a.events).then(a.addr.cmp(&b.addr)).then(a.id.cmp(&b.id)));
     out
 }
@@ -1047,34 +1095,170 @@ fn hydrate_vault(rpc: &ChainRpc, block: u64, cands: &[&Candidate]) -> Vec<Raw> {
             reqs.push((c.addr, sel(s)));
         }
         reqs.push((c.addr, max_dep_call.clone()));
+        let owner_u = U256::from_be_slice(c.sample_owner.as_slice());
+        reqs.push((c.addr, sel1("balanceOf(address)", owner_u)));
+        reqs.push((c.addr, sel1("maxRedeem(address)", owner_u)));
     }
     let res = rpc.calls(block, &reqs);
     let mut dec: HashMap<Address, u8> = HashMap::new();
     let mut parsed = Vec::new();
     for (k, c) in cands.iter().enumerate() {
-        let r = &res[k * 6..k * 6 + 6];
-        let (Some(asset), Some(ta), Some(ts), Some(sd)) = (r[0].as_deref().and_then(|o| addr_word(o, 0)), r[1].as_deref().and_then(|o| word(o, 0)), r[2].as_deref().and_then(|o| word(o, 0)), r[3].as_deref().and_then(|o| word(o, 0))) else { continue };
+        let r = &res[k * 8..k * 8 + 8];
+        let (Some(asset), Some(ta), Some(ts), Some(sd)) = (
+            r[0].as_deref().and_then(|o| addr_word(o, 0)),
+            r[1].as_deref().and_then(|o| word(o, 0)),
+            r[2].as_deref().and_then(|o| word(o, 0)),
+            r[3].as_deref().and_then(|o| word(o, 0)),
+        ) else {
+            continue;
+        };
         if ta.is_zero() || ts.is_zero() || asset == Address::ZERO {
             continue;
         }
         let has_cooldown = r[4].as_deref().and_then(|o| word(o, 0)).is_some_and(|v| !v.is_zero());
-        let no_deposit = r[5].as_deref().and_then(|o| word(o, 0)).is_some_and(|v| v.is_zero());
-        parsed.push((c, asset, ta, ts, u8::try_from(sd).unwrap_or(18), has_cooldown, no_deposit));
+        let max_deposit = r[5].as_deref().and_then(|o| word(o, 0)).unwrap_or(U256::MAX);
+        let no_deposit = max_deposit.is_zero();
+        let owner_bal = r[6].as_deref().and_then(|o| word(o, 0)).unwrap_or(U256::ZERO);
+        let owner_max_redeem = r[7].as_deref().and_then(|o| word(o, 0));
+        let mut no_redeem = has_cooldown;
+        let mut max_redeem = U256::MAX;
+        if c.sample_owner != Address::ZERO && !owner_bal.is_zero() {
+            if let Some(mr) = owner_max_redeem {
+                if mr.is_zero() {
+                    no_redeem = true;
+                    max_redeem = U256::ZERO;
+                } else if mr.saturating_add(U256::from(10u64)) < owner_bal {
+                    max_redeem = mr;
+                }
+            }
+        }
+        parsed.push((c, asset, ta, ts, u8::try_from(sd).unwrap_or(18), no_redeem, no_deposit, max_deposit, max_redeem));
     }
     let assets: Vec<Address> = parsed.iter().map(|p| p.1).collect();
     rpc.decimals(block, &assets, &mut dec);
+    // Probe previewRedeem(1 share) to catch vaults whose redeem path reverts (e.g. SparkVault insufficient-balance).
+    let preview_reqs: Vec<(Address, Bytes)> = parsed
+        .iter()
+        .map(|p| (p.0.addr, sel1("previewRedeem(uint256)", pow10(u32::from(p.4.min(18))))))
+        .collect();
+    let preview_res = if preview_reqs.is_empty() { Vec::new() } else { rpc.calls(block, &preview_reqs) };
     parsed
         .into_iter()
-        .map(|(c, asset, ta, ts, sd, has_cooldown, no_deposit)| {
+        .enumerate()
+        .map(|(idx, (c, asset, ta, ts, sd, mut no_redeem, no_deposit, max_deposit, mut max_redeem))| {
             let ad = dec.get(&asset).copied().unwrap_or(18);
-            // Bit 7 (0x80): cooldown-locked redeem(). Bit 6 (0x40): permissioned/paused deposit() (maxDeposit == 0).
+            let unit_asset = pow10(u32::from(ad.min(18)));
+            if ta >= unit_asset && preview_res.get(idx).and_then(|o| o.as_deref()).and_then(|o| word(o, 0)).is_none() {
+                no_redeem = true;
+                max_redeem = U256::ZERO;
+            }
+            // Bit 7 (0x80): redeem disabled (cooldown / maxRedeem==0 / previewRedeem revert).
+            // Bit 6 (0x40): deposit disabled (maxDeposit == 0).
             let vo = sd.saturating_sub(ad).min(18)
-                | if has_cooldown { Erc4626State::FLAG_NO_REDEEM } else { 0 }
+                | if no_redeem { Erc4626State::FLAG_NO_REDEEM } else { 0 }
                 | if no_deposit { Erc4626State::FLAG_NO_DEPOSIT } else { 0 };
-            let st = Erc4626State { asset: TokenId(0), share: TokenId(0), asset_addr: asset, share_addr: c.addr, total_assets: ta, total_supply: ts, virtual_offset: vo };
+            let st = Erc4626State {
+                asset: TokenId(0),
+                share: TokenId(0),
+                asset_addr: asset,
+                share_addr: c.addr,
+                total_assets: ta,
+                total_supply: ts,
+                virtual_offset: vo,
+                max_deposit,
+                max_redeem,
+            };
             raw2(blank_entry(VenueKind::Erc4626, c.addr, PoolData::Erc4626(st), asset, c.addr), c.events)
         })
         .collect()
+}
+
+/// Hydrates all active, unpaused Fluid DexT1 pools via FluidDexReservesResolver + dexVariables2 (slot 1).
+fn hydrate_fluid_dex(rpc: &ChainRpc, block: u64) -> Vec<Raw> {
+    let res = rpc.calls(block, &[(addrs::FLUID_DEX_RESERVES_RESOLVER, sel("getAllPoolsReservesAdjusted()"))]);
+    let Some(bytes) = res.into_iter().next().flatten() else {
+        return Vec::new();
+    };
+    let Some(len) = word(&bytes, 1).and_then(|w| usize::try_from(w).ok()) else {
+        return Vec::new();
+    };
+    let mut cands: Vec<(Address, Address, Address, FluidDexState)> = Vec::with_capacity(len.min(128));
+    for k in 0..len.min(256) {
+        let base = 2 + k * 14;
+        let (Some(pool), Some(raw_t0), Some(raw_t1), Some(fee_w)) = (
+            addr_word(&bytes, base),
+            addr_word(&bytes, base + 1),
+            addr_word(&bytes, base + 2),
+            word(&bytes, base + 3),
+        ) else {
+            break;
+        };
+        let fee_ppm = u32::try_from(fee_w).unwrap_or(u32::MAX);
+        if pool == Address::ZERO || raw_t0 == Address::ZERO || raw_t1 == Address::ZERO || fee_ppm >= 1_000_000 {
+            continue;
+        }
+        let native_eth = raw_t0 == addrs::FLUID_NATIVE || raw_t1 == addrs::FLUID_NATIVE;
+        let t0 = if raw_t0 == addrs::FLUID_NATIVE { addrs::WETH } else { raw_t0 };
+        let t1 = if raw_t1 == addrs::FLUID_NATIVE { addrs::WETH } else { raw_t1 };
+        if t0 == t1 {
+            continue;
+        }
+        let w_u128 = |off: usize| word(&bytes, base + off).map(|w| w.saturating_to::<u128>()).unwrap_or(0);
+        let (col_r0, col_r1, col_i0, col_i1) = (w_u128(4), w_u128(5), w_u128(6), w_u128(7));
+        let (debt_r0, debt_r1, debt_i0, debt_i1) = (w_u128(10), w_u128(11), w_u128(12), w_u128(13));
+        if (col_r0 == 0 && debt_r0 == 0) || (col_r1 == 0 && debt_r1 == 0) {
+            continue;
+        }
+        let st = FluidDexState {
+            col_r0,
+            col_r1,
+            col_i0,
+            col_i1,
+            debt_r0,
+            debt_r1,
+            debt_i0,
+            debt_i1,
+            fee_ppm,
+            dec0: 18,
+            dec1: 18,
+            native_eth,
+        };
+        cands.push((pool, t0, t1, st));
+    }
+    if cands.is_empty() {
+        return Vec::new();
+    }
+    // Check dexVariables2 (storage slot 1) on every candidate:
+    // bit 0 = isSmartColEnabled, bit 1 = isSmartDebtEnabled, bit 255 = pauseSwapAndArbitrage.
+    let slot1_call = sel1("readFromStorage(bytes32)", U256::from(1u8));
+    let slot1_reqs: Vec<(Address, Bytes)> = cands.iter().map(|(pool, _, _, _)| (*pool, slot1_call.clone())).collect();
+    let slot1_res = rpc.calls(block, &slot1_reqs);
+    let mut out = Vec::with_capacity(cands.len());
+    for ((pool, t0, t1, mut st), raw_v2) in cands.into_iter().zip(slot1_res) {
+        let Some(v2) = raw_v2.as_deref().and_then(|o| word(o, 0)) else {
+            continue;
+        };
+        if v2.bit(255) {
+            continue;
+        }
+        if !v2.bit(0) {
+            st.col_r0 = 0;
+            st.col_r1 = 0;
+            st.col_i0 = 0;
+            st.col_i1 = 0;
+        }
+        if !v2.bit(1) {
+            st.debt_r0 = 0;
+            st.debt_r1 = 0;
+            st.debt_i0 = 0;
+            st.debt_i1 = 0;
+        }
+        if (st.col_r0 == 0 && st.debt_r0 == 0) || (st.col_r1 == 0 && st.debt_r1 == 0) {
+            continue;
+        }
+        out.push(raw2(blank_entry(VenueKind::FluidDex, pool, PoolData::FluidDex(st), t0, t1), 500));
+    }
+    out
 }
 
 fn pow10(n: u32) -> U256 {
@@ -1283,7 +1467,7 @@ fn hydrate_balancer(rpc: &ChainRpc, block: u64, cands: &[&Candidate]) -> Vec<Raw
 
 fn edges_of(entry: &PoolEntry) -> usize {
     match &entry.data {
-        PoolData::UniV2(_) | PoolData::UniV3(_) | PoolData::UniV4(_) | PoolData::Erc4626(_) | PoolData::LitePsm(_) | PoolData::RingV2(_) => 2,
+        PoolData::UniV2(_) | PoolData::UniV3(_) | PoolData::UniV4(_) | PoolData::Erc4626(_) | PoolData::LitePsm(_) | PoolData::RingV2(_) | PoolData::FluidDex(_) => 2,
         PoolData::CurveStable(c) => (c.n_coins as usize) * (c.n_coins as usize - 1),
         PoolData::CurveCrypto(c) => (c.n_coins as usize) * (c.n_coins as usize - 1),
         PoolData::BalancerV2(b) => (b.n_tokens as usize) * (b.n_tokens as usize - 1),
@@ -1314,6 +1498,10 @@ fn add_raw(graph: &mut PoolGraph, raw: &Raw, decimals: &HashMap<Address, u8>) ->
             v.asset = ids[0];
             v.share = ids[1];
         }
+        PoolData::FluidDex(f) => {
+            f.dec0 = decimals.get(&raw.addrs[0]).copied().unwrap_or(18);
+            f.dec1 = decimals.get(&raw.addrs[1]).copied().unwrap_or(18);
+        }
         _ => {}
     }
     let id = graph.add_pool(e);
@@ -1341,6 +1529,9 @@ pub fn discover(rpc: &ChainRpc, block: Option<u64>, cfg: &DiscoveryConfig) -> Re
     raws.extend(hydrate_ring(rpc, head, cfg, &top(&cands, &[Family::V2], cfg.cap_v2 + RING_SCAN_EXTRA)));
     if cfg.lite_psm {
         raws.extend(hydrate_lite_psm(rpc, head));
+    }
+    if cfg.fluid_dex {
+        raws.extend(hydrate_fluid_dex(rpc, head));
     }
     raws.extend(hydrate_v3(rpc, head, cfg, &top(&cands, &[Family::V3], cfg.cap_v3)));
     raws.extend(hydrate_v4(rpc, head, cfg, &top(&cands, &[Family::V4], cfg.cap_v4)));

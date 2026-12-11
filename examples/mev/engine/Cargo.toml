@@ -21,6 +21,7 @@ alloy-rpc-client = { version = "2.0.4", features = ["reqwest"] }
 alloy-rpc-types-eth = { version = "2.0.4", features = ["std"] }
 alloy-sol-types = { version = "1.5.7", features = ["std", "json"] }
 alloy-transport = "2.0.4"
+alloy-transport-http = { version = "2.0.4", default-features = false, features = ["reqwest", "reqwest-rustls-tls"] }
 alloy-json-rpc = "2.0.4"
 alloy-network = "2.0.4"
 alloy-signer = "2.0.4"

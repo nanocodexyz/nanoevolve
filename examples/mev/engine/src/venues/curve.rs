@@ -554,13 +554,13 @@ fn offset_pow(s: &Erc4626State) -> U256 {
 
 /// convertToShares (floor): assets * (totalSupply + 10^offset) / (totalAssets + 1).
 pub fn erc4626_convert_to_shares(s: &Erc4626State, assets: U256) -> U256 {
-    if !s.can_deposit() { return U256::ZERO; }
+    if !s.can_deposit() || assets > s.max_deposit { return U256::ZERO; }
     mul_div(assets, s.total_supply + offset_pow(s), s.total_assets + u(1)).unwrap_or(U256::ZERO)
 }
 
 /// convertToAssets (floor): shares * (totalAssets + 1) / (totalSupply + 10^offset).
 pub fn erc4626_convert_to_assets(s: &Erc4626State, shares: U256) -> U256 {
-    if !s.can_redeem() { return U256::ZERO; }
+    if !s.can_redeem() || shares > s.max_redeem { return U256::ZERO; }
     mul_div(shares, s.total_assets + u(1), s.total_supply + offset_pow(s)).unwrap_or(U256::ZERO)
 }
 
@@ -573,9 +573,15 @@ pub fn erc4626_apply(s: &mut Erc4626State, zero_for_one: bool, amount_in: U256, 
     if zero_for_one {
         s.total_assets += amount_in;
         s.total_supply += amount_out;
+        if s.max_deposit != U256::MAX {
+            s.max_deposit = s.max_deposit.saturating_sub(amount_in);
+        }
     } else {
         s.total_supply = s.total_supply.saturating_sub(amount_in);
         s.total_assets = s.total_assets.saturating_sub(amount_out);
+        if s.max_redeem != U256::MAX {
+            s.max_redeem = s.max_redeem.saturating_sub(amount_in);
+        }
     }
 }
 

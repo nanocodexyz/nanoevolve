@@ -29,6 +29,7 @@ pub fn step_gas(kind: VenueKind) -> u32 {
         VenueKind::LitePsm => 90_000,
         // wrap + V2 swap + unwrap
         VenueKind::RingV2 => 220_000,
+        VenueKind::FluidDex => 145_000,
     }
 }
 

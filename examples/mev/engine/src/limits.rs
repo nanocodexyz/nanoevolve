@@ -44,5 +44,9 @@ pub mod addrs {
     pub const LITE_PSM_USDC_A: Address = address!("0xf6e72Db5454dd049d0788e411b06CfAF16853042");
     /// Ring V2 pair factory (Few-wrapped Uniswap V2 fork).
     pub const RING_V2_FACTORY: Address = address!("0xeb2A625B704d73e82946d8D026e1F588eEd06416");
+    /// Fluid DexT1 reserves resolver (batch-reads all pools' adjusted reserves in one eth_call).
+    pub const FLUID_DEX_RESERVES_RESOLVER: Address = address!("0xE8a07a32489BD9d5a00f01A55749Cf5cB854Fd13");
+    /// Fluid DexT1 pseudo-address for native ETH.
+    pub const FLUID_NATIVE: Address = address!("0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE");
     pub const TITAN_BUILDER: Address = address!("0x4838b106fce9647bdf1e7877bf73ce8b0bad5f97");
 }

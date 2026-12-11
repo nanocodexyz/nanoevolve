@@ -2392,6 +2392,16 @@ fn copy_pool_mutable(dst: &mut PoolEntry, src: &PoolEntry) {
             d.gem_balance = s.gem_balance;
             d.dai_balance = s.dai_balance;
         }
+        (PoolData::FluidDex(d), PoolData::FluidDex(s)) => {
+            d.col_r0 = s.col_r0;
+            d.col_r1 = s.col_r1;
+            d.col_i0 = s.col_i0;
+            d.col_i1 = s.col_i1;
+            d.debt_r0 = s.debt_r0;
+            d.debt_r1 = s.debt_r1;
+            d.debt_i0 = s.debt_i0;
+            d.debt_i1 = s.debt_i1;
+        }
         _ => *dst = *src,
     }
 }
@@ -2421,6 +2431,8 @@ fn exact_step_gas(kind: VenueKind, warm: bool) -> u64 {
         (VenueKind::LitePsm, true) => 62_000,
         (VenueKind::RingV2, false) => 210_000,
         (VenueKind::RingV2, true) => 145_000,
+        (VenueKind::FluidDex, false) => 145_000,
+        (VenueKind::FluidDex, true) => 110_000,
     }
 }
 
@@ -7577,6 +7589,11 @@ fn build_step(graph: &PoolGraph, e: &Edge, amount_override: U256) -> SwapStep {
         PoolData::CurveCrypto(v) => s.flags = v.flags,
         PoolData::BalancerV2(v) => s.pool_id = v.pool_id,
         PoolData::Erc4626(_) | PoolData::LitePsm(_) => {}
+        PoolData::FluidDex(v) => {
+            if v.native_eth {
+                s.flags = 4;
+            }
+        }
     }
     s
 }

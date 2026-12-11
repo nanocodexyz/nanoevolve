@@ -597,6 +597,7 @@ fn build_erc4626(mb: &mut MarketBuilder, rng: &mut Prng, i: usize) {
         total_assets: u(f64_u128(shares_whole * r * 10f64.powi(ta.decimals as i32))),
         total_supply: u(f64_u128(shares_whole * 10f64.powi(ts.decimals as i32))),
         virtual_offset,
+        ..Default::default()
     };
     let address = mb.pool_address();
     mb.add(PoolEntry {

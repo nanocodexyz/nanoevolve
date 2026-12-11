@@ -6,6 +6,7 @@
 
 pub mod curve;
 pub mod encode;
+pub mod fluid;
 pub mod psm;
 pub mod ring;
 pub mod univ2;
@@ -80,7 +81,7 @@ impl crate::strategy::VenueMath for ExactVenueMath {
         }
         // On WETH-out legs, quote a real 0.05 WETH probe so dust pools cannot present fake infinite rates.
         let from_addr = if edge.zero_for_one { pool.token0_addr } else { pool.token1_addr };
-        let r = if from_addr == crate::limits::addrs::WETH && matches!(pool.kind, crate::types::VenueKind::UniV2 | crate::types::VenueKind::RingV2 | crate::types::VenueKind::UniV3 | crate::types::VenueKind::UniV4) {
+        let r = if from_addr == crate::limits::addrs::WETH && matches!(pool.kind, crate::types::VenueKind::UniV2 | crate::types::VenueKind::RingV2 | crate::types::VenueKind::UniV3 | crate::types::VenueKind::UniV4 | crate::types::VenueKind::FluidDex) {
             let probe = U256::from(50_000_000_000_000_000u128);
             let out = quote_pool(pool, edge, probe);
             if out.is_zero() { return crate::strategy::DEAD_EDGE_COST; }
@@ -138,6 +139,7 @@ pub fn quote_pool(pool: &PoolEntry, edge: &Edge, amount_in: U256) -> U256 {
         PoolData::BalancerV2(s) => curve::balancer_quote(s, i, j, amount_in),
         PoolData::Erc4626(s) => curve::erc4626_quote(s, edge.zero_for_one, amount_in),
         PoolData::LitePsm(s) => psm::quote(s, edge.zero_for_one, amount_in),
+        PoolData::FluidDex(s) => fluid::quote(s, edge.zero_for_one, amount_in),
     }
 }
 
@@ -158,6 +160,7 @@ pub fn spot_rate(pool: &PoolEntry, edge: &Edge) -> f64 {
         PoolData::BalancerV2(s) => curve::balancer_spot_rate(s, i, j),
         PoolData::Erc4626(s) => curve::erc4626_spot_rate(s, edge.zero_for_one),
         PoolData::LitePsm(s) => psm::spot_rate(s, edge.zero_for_one),
+        PoolData::FluidDex(s) => fluid::spot_rate(s, edge.zero_for_one),
     }
 }
 
@@ -208,6 +211,7 @@ pub fn apply_swap(pool: &mut PoolEntry, edge: &Edge, amount_in: U256, amount_out
         PoolData::BalancerV2(s) => curve::balancer_apply(s, i, j, amount_in, amount_out),
         PoolData::Erc4626(s) => curve::erc4626_apply(s, edge.zero_for_one, amount_in, amount_out),
         PoolData::LitePsm(s) => psm::apply(s, edge.zero_for_one, amount_in, amount_out),
+        PoolData::FluidDex(s) => fluid::apply(s, edge.zero_for_one, amount_in, amount_out),
     }
 }
 

@@ -752,6 +752,7 @@ mod tests {
                 total_assets: U256::from((v * WETH_F / self.value[a]) as u128),
                 total_supply: U256::from((v * WETH_F / self.value[b]) as u128),
                 virtual_offset: 0,
+                ..Default::default()
             };
             let n = self.graph.pool_count;
             let e = self.entry(VenueKind::Erc4626, a, b, PoolData::Erc4626(st), n);

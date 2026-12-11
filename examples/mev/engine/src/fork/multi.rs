@@ -337,8 +337,14 @@ pub fn http_provider<N: Network>(url: &str) -> ForkResult<DynProvider<N>> {
     let BuiltInConnectionString::Http(url) = BuiltInConnectionString::try_as_http(url).map_err(connect_error)? else {
         return Err(connect_error(TransportErrorKind::custom_str("expected an HTTP URL")));
     };
+    let http_client = alloy_transport_http::reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| connect_error(TransportErrorKind::custom(e)))?;
+    let transport = alloy_transport_http::Http::with_client(http_client, url);
     let retry = RetryBackoffLayer::new(MAX_RATE_LIMIT_RETRIES, INITIAL_BACKOFF_MS, COMPUTE_UNITS_PER_SECOND);
-    let client = RpcClient::builder().layer(retry).http(url);
+    let client = RpcClient::builder().layer(retry).transport(transport, false);
     Ok(RootProvider::<N>::new(client).erased())
 }
 

@@ -100,6 +100,10 @@ fn erc4626_out_f64(s: &Erc4626State, zfo: bool, x: f64) -> f64 {
     if !(x > 0.0) || (zfo && !s.can_deposit()) || (!zfo && !s.can_redeem()) {
         return 0.0;
     }
+    let cap = if zfo { s.max_deposit } else { s.max_redeem };
+    if cap != U256::MAX && x > u256_to_f64(cap) {
+        return 0.0;
+    }
     let d = s.decimals_offset();
     let idx = d as usize;
     let off = if idx < POW10_U128.len() { POW10_U128[idx] as f64 } else { 10f64.powi(d as i32) };
@@ -110,6 +114,10 @@ fn erc4626_out_f64(s: &Erc4626State, zfo: bool, x: f64) -> f64 {
 
 #[inline]
 fn erc4626_out(s: &Erc4626State, zfo: bool, amount_in: U256) -> U256 {
+    let cap = if zfo { s.max_deposit } else { s.max_redeem };
+    if amount_in > cap {
+        return U256::ZERO;
+    }
     f64_to_u256(erc4626_out_f64(s, zfo, u256_to_f64(amount_in)))
 }
 
@@ -292,6 +300,7 @@ pub fn quote_f64(pool: &PoolEntry, edge: &Edge, x: f64) -> f64 {
         }
         PoolData::Erc4626(s) => erc4626_out_f64(s, edge.zero_for_one, x),
         PoolData::LitePsm(s) => u256_to_f64(crate::venues::psm::quote(s, edge.zero_for_one, f64_to_u256(x))),
+        PoolData::FluidDex(s) => u256_to_f64(crate::venues::fluid::quote(s, edge.zero_for_one, f64_to_u256(x))),
     }
 }
 
@@ -305,6 +314,7 @@ impl VenueMath for FastVenueMath {
             PoolData::RingV2(s) => crate::venues::ring::quote(s, edge.zero_for_one, amount_in),
             PoolData::Erc4626(s) => erc4626_out(s, edge.zero_for_one, amount_in),
             PoolData::LitePsm(s) => crate::venues::psm::quote(s, edge.zero_for_one, amount_in),
+            PoolData::FluidDex(s) => crate::venues::fluid::quote(s, edge.zero_for_one, amount_in),
             _ => f64_to_u256(quote_f64(pool, edge, u256_to_f64(amount_in))),
         }
     }
@@ -374,11 +384,18 @@ impl VenueMath for FastVenueMath {
                 if edge.zero_for_one {
                     s.total_assets = s.total_assets.saturating_add(amount_in);
                     s.total_supply = s.total_supply.saturating_add(amount_out);
+                    if s.max_deposit != U256::MAX {
+                        s.max_deposit = s.max_deposit.saturating_sub(amount_in);
+                    }
                 } else {
                     s.total_assets = s.total_assets.saturating_sub(amount_out);
                     s.total_supply = s.total_supply.saturating_sub(amount_in);
+                    if s.max_redeem != U256::MAX {
+                        s.max_redeem = s.max_redeem.saturating_sub(amount_in);
+                    }
                 }
             }
+            PoolData::FluidDex(s) => crate::venues::fluid::apply(s, edge.zero_for_one, amount_in, amount_out),
         }
     }
 
@@ -388,6 +405,7 @@ impl VenueMath for FastVenueMath {
         }
         let rate = match &pool.data {
             PoolData::LitePsm(s) => crate::venues::psm::spot_rate(s, edge.zero_for_one),
+            PoolData::FluidDex(s) => crate::venues::fluid::spot_rate(s, edge.zero_for_one),
             PoolData::UniV2(s) => {
                 let (rin, rout) = if edge.zero_for_one { (s.reserve0, s.reserve1) } else { (s.reserve1, s.reserve0) };
                 if rin == 0 || rout == 0 {

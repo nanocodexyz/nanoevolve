@@ -151,6 +151,7 @@ pub fn from_abi_step(s: &Step) -> SwapStep {
         6 => VenueKind::Erc4626,
         7 => VenueKind::LitePsm,
         8 => VenueKind::RingV2,
+        9 => VenueKind::FluidDex,
         k => panic!("unknown venue kind {k}"),
     };
     SwapStep {
@@ -254,7 +255,7 @@ pub fn encode_execute_packed(route: &PlannedRoute) -> Bytes {
             VenueKind::BalancerV2 => {
                 buf.extend_from_slice(s.pool_id.as_slice());
             }
-            VenueKind::UniV3 | VenueKind::Erc4626 | VenueKind::LitePsm => {}
+            VenueKind::UniV3 | VenueKind::Erc4626 | VenueKind::LitePsm | VenueKind::FluidDex => {}
         }
         if has_ovr {
             buf.extend_from_slice(&ovr_u128.to_be_bytes());
@@ -326,6 +327,11 @@ pub fn make_step(graph: &PoolGraph, edge: &Edge) -> SwapStep {
         PoolData::CurveCrypto(s) => step.flags = s.flags,
         PoolData::BalancerV2(s) => step.pool_id = s.pool_id,
         PoolData::Erc4626(_) => {}
+        PoolData::FluidDex(s) => {
+            if s.native_eth {
+                step.flags |= FLAG_NATIVE;
+            }
+        }
     }
     step
 }

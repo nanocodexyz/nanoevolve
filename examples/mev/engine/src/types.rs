@@ -18,6 +18,8 @@ pub enum VenueKind {
     LitePsm = 7,
     /// Ring V2 (Few-wrapped Uniswap V2 fork): constant product over `fwToken` reserves, traded in the underlying.
     RingV2 = 8,
+    /// Fluid DexT1: dual collateral + debt constant-product reserves at 1e12 internal precision.
+    FluidDex = 9,
 }
 
 #[repr(u8)]
@@ -186,7 +188,12 @@ pub struct BalancerV2State {
     pub amp: U256,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[inline]
+fn u256_max() -> U256 {
+    U256::MAX
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Erc4626State {
     pub asset: TokenId,
     pub share: TokenId,
@@ -194,8 +201,30 @@ pub struct Erc4626State {
     pub share_addr: Address,
     pub total_assets: U256,
     pub total_supply: U256,
-    /// Lower 6 bits: decimal offset (0..=18). Bit 7 (0x80): redeem disabled (cooldown). Bit 6 (0x40): deposit disabled (maxDeposit == 0).
+    /// Lower 6 bits: decimal offset (0..=18). Bit 7 (0x80): redeem disabled (cooldown / cap). Bit 6 (0x40): deposit disabled (maxDeposit == 0).
     pub virtual_offset: u8,
+    /// Maximum depositable asset amount (U256::MAX when uncapped).
+    #[serde(default = "u256_max")]
+    pub max_deposit: U256,
+    /// Maximum redeemable share amount (U256::MAX when uncapped).
+    #[serde(default = "u256_max")]
+    pub max_redeem: U256,
+}
+
+impl Default for Erc4626State {
+    fn default() -> Self {
+        Self {
+            asset: TokenId(0),
+            share: TokenId(0),
+            asset_addr: Address::ZERO,
+            share_addr: Address::ZERO,
+            total_assets: U256::ZERO,
+            total_supply: U256::ZERO,
+            virtual_offset: 0,
+            max_deposit: U256::MAX,
+            max_redeem: U256::MAX,
+        }
+    }
 }
 
 impl Erc4626State {
@@ -209,13 +238,30 @@ impl Erc4626State {
 
     #[inline]
     pub fn can_deposit(&self) -> bool {
-        (self.virtual_offset & Self::FLAG_NO_DEPOSIT) == 0
+        (self.virtual_offset & Self::FLAG_NO_DEPOSIT) == 0 && !self.max_deposit.is_zero()
     }
 
     #[inline]
     pub fn can_redeem(&self) -> bool {
-        (self.virtual_offset & Self::FLAG_NO_REDEEM) == 0
+        (self.virtual_offset & Self::FLAG_NO_REDEEM) == 0 && !self.max_redeem.is_zero()
     }
+}
+
+/// Fluid DexT1 pool state: collateral + debt real/imaginary reserves normalized to 1e12 decimals.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct FluidDexState {
+    pub col_r0: u128,
+    pub col_r1: u128,
+    pub col_i0: u128,
+    pub col_i1: u128,
+    pub debt_r0: u128,
+    pub debt_r1: u128,
+    pub debt_i0: u128,
+    pub debt_i1: u128,
+    pub fee_ppm: u32,
+    pub dec0: u8,
+    pub dec1: u8,
+    pub native_eth: bool,
 }
 
 /// Maker LitePSM: sells gem (USDC) for DAI at `tin` and buys it back at `tout`, both fees in 1e18 units.
@@ -265,6 +311,7 @@ pub enum PoolData {
     Erc4626(Erc4626State),
     LitePsm(LitePsmState),
     RingV2(RingV2State),
+    FluidDex(FluidDexState),
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
