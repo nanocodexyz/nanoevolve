@@ -2944,13 +2944,154 @@ fn cmd_live(a: &Args) -> Result<(), String> {
             phantom_tob.invalidate_pools_after_ttl(&touched_addrs[..ta_len], head);
         }
 
-        // Use HybridMath for hot-path planning (f64 tick walk for V3/V4)
-        let po = strategy::plan(&graph, &ctx, &params, &hybrid, &mut arena);
-        let tob_routes = po.route_count;
-        let mut tob_active = 0usize; // routes not suppressed by phantom cache
         let mut tob_sent = 0usize;
         let t_tob = Instant::now();
         let tob_cutoff_ms = head_ts_ms.saturating_add(3_000).min(send_cutoff_ms);
+
+        // --- TOB Multi-Protocol Liquidation Scan FIRST (Morpho Blue / Aave V3 / Compound V3) ---
+        // Runs before slow atomic-arb verification so discounted Comet inventory buys leave at slot < +500ms.
+        // Evaluates up to 6 descending-profit candidates (multi-fraction fallback when 100% exceeds tick depth or wallet gas).
+        if liquidations_enabled && now_ms() < tob_cutoff_ms {
+            let n_liq = liq_engine.scan_tob(&graph, &hybrid, next_bf, &mut liq_cands);
+            if n_liq > 0 {
+                total_liq_tob += n_liq as u64;
+                let max_fee_liq = next_bf.saturating_mul(120) / 100 + priority_fee_wei;
+                let tag_hex = format!("0x{head:x}");
+                for cand_idx in 0..n_liq.min(6) {
+                    if tob_sent > 0 || now_ms() >= tob_cutoff_ms {
+                        break;
+                    }
+                    let top_liq = liq_cands[cand_idx];
+                    let liq_gas_cost = next_gp.saturating_mul(top_liq.estimated_gas as u128);
+                    let liq_sched = adversarial_bidder.builder_bid_schedule(
+                        &competitor_tracker,
+                        &auction,
+                        &BidContext {
+                            block_number: head + 1,
+                            slot_elapsed_ms: now_ms().saturating_sub(head_ts_ms),
+                            pool: top_liq.primary_pool,
+                            kind: OpportunityKind::Liquidation,
+                            gross_profit_wei: top_liq.estimated_gross_weth,
+                            gas_cost_wei: liq_gas_cost,
+                            observed_rival_wei: 0,
+                            min_bid_bps,
+                            max_bid_bps,
+                        },
+                        &builder_kinds[..builder_count],
+                    );
+                    if liq_sched.max_bid_bps == 0 {
+                        continue;
+                    }
+                    if let Some(liq_exec) = liquidator_addr {
+                        let liq_bid_wei = AuctionModel::bid_wei_for_bps(top_liq.estimated_gross_weth, liq_sched.max_bid_bps);
+                        let verify_cd = top_liq.encode_calldata(U256::from(liq_gas_cost), liq_sched.max_bid_bps);
+                        let call_obj = serde_json::json!({
+                            "from": format!("{signer_addr:#x}"),
+                            "to": format!("{liq_exec:#x}"),
+                            "data": format!("0x{}", alloy_primitives::hex::encode(&verify_cd)),
+                        });
+                        let vres = rpc.batch(vec![
+                            ("eth_call", serde_json::json!([call_obj.clone(), tag_hex])),
+                            ("eth_estimateGas", serde_json::json!([call_obj, tag_hex])),
+                        ]);
+                        let call_ok = vres.first().and_then(|o| o.as_ref()).is_some();
+                        let est_gas_real = vres.get(1).and_then(|o| o.as_ref()).and_then(|v| v.as_str())
+                            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                            .unwrap_or(0);
+                        let real_gas_limit = est_gas_real.saturating_mul(125) / 100;
+                        let real_gas_cost = next_gp.saturating_mul(est_gas_real as u128);
+                        let wallet_upfront = max_fee_liq.saturating_mul(real_gas_limit as u128);
+                        let liq_net_wei = top_liq.estimated_gross_weth.saturating_sub(real_gas_cost).saturating_sub(liq_bid_wei);
+                        if !call_ok || est_gas_real == 0 {
+                            eprintln!("liq_revert blk {head} [{cand_idx}/{n_liq}]: proto={:?} est_gross={:.6} ETH skipped (eth_call failed)", top_liq.protocol, top_liq.estimated_gross_weth as f64 / 1e18);
+                            continue;
+                        }
+                        if U256::from(wallet_upfront) > live_eth_bal {
+                            eprintln!("liq_budget_skip blk {head} [{cand_idx}/{n_liq}]: proto={:?} gas_limit={real_gas_limit} upfront={:.5} ETH > wallet", top_liq.protocol, wallet_upfront as f64 / 1e18);
+                            continue;
+                        }
+                        if liq_net_wei == 0 {
+                            continue;
+                        }
+                        let liq_sim = SimVerification {
+                            target_block: head + 1,
+                            sim_ok: true,
+                            net_profit_wei: liq_net_wei.min(i128::MAX as u128) as i128,
+                            gas_used: est_gas_real,
+                            bid_wei: liq_bid_wei,
+                            executor_has_profit_guard: true,
+                        };
+                        let liq_intent = BundleIntent {
+                            target_block: head + 1,
+                            current_head: head,
+                            base_fee_wei: next_bf,
+                            max_fee_per_gas_wei: max_fee_liq,
+                            gas_limit: real_gas_limit.min(MAX_TX_GAS),
+                        };
+                        if let Ok(permit) = guard.authorize_send(now_ms() / 1_000, &liq_intent, &liq_sim) {
+                            let repl = make_replacement_uuid(head + 1, OpportunityKind::Liquidation, top_liq.primary_pool, B256::ZERO);
+                            if let Ok(diff) = build_differential_bundles(
+                                &guard, &signer, &liq_sched, head + 1, live_nonce, liq_intent.gas_limit,
+                                liq_intent.max_fee_per_gas_wei, priority_fee_wei, liq_exec, None, Some(&repl),
+                                |bps| top_liq.encode_calldata(U256::from(real_gas_cost), bps),
+                            ) {
+                                match rpc.rt.block_on(client.send_differential_bundles(&guard, &permit, &diff.per_builder, &diff.fallback)) {
+                                    Ok(rep) => {
+                                        let bid = count * 1000 + 800;
+                                        let _ = ledger.append(&LedgerRecord::bundle_submitted(
+                                            now_ms() / 1_000, bid, head + 1,
+                                            rep.first_bundle_hash().map(str::to_string),
+                                            &[diff.primary_hash], liq_bid_wei, liq_sim.net_profit_wei,
+                                            rep.accepted() as u8, send_mode == SendMode::Live,
+                                        ));
+                                        tracker.track(permit, PendingBundle {
+                                            bundle_id: bid, target_block: head + 1,
+                                            tx_hashes: [diff.primary_hash, B256::ZERO, B256::ZERO, B256::ZERO], tx_count: 1,
+                                            expected_net_profit_wei: liq_sim.net_profit_wei, bid_wei: liq_bid_wei,
+                                            pre_eth_balance: live_eth_bal.saturating_to::<u128>(), pre_weth_balance: 0,
+                                            is_mev_share: false,
+                                            primary_pool: top_liq.primary_pool,
+                                            opp_kind: OpportunityKind::Liquidation,
+                                            bid_bps: diff.headline_bid_bps,
+                                            alt_our_hashes: diff.alt_hashes,
+                                            alt_our_count: diff.alt_count,
+                                        });
+                                        tob_sent += 1;
+                                        eprintln!(
+                                            "liq_tob blk {head}->{} [{cand_idx}/{n_liq}] proto={:?} est_gross={:.6} ETH gas={est_gas_real} bid=[{}..{}]bps sent={}/{} [{}]",
+                                            head + 1, top_liq.protocol, top_liq.estimated_gross_weth as f64 / 1e18,
+                                            liq_sched.min_bid_bps, liq_sched.max_bid_bps, rep.accepted(), rep.count, rep.summary()
+                                        );
+                                    }
+                                    Err(e) => {
+                                        guard.finish_bundle(permit);
+                                        eprintln!("liq_tob blk {head} send failed: {e}");
+                                    }
+                                }
+                            } else {
+                                guard.finish_bundle(permit);
+                            }
+                        }
+                    } else {
+                        eprintln!(
+                            "liq_tob_shadow blk {head}->{} proto={:?} cands={n_liq} est_gross={:.6} ETH adv_bid=[{}..{}]bps (set --liquidator to submit)",
+                            head + 1, top_liq.protocol, top_liq.estimated_gross_weth as f64 / 1e18,
+                            liq_sched.min_bid_bps, liq_sched.max_bid_bps
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Use HybridMath for hot-path atomic-arb planning (skipped if TOB liquidation already claimed the nonce)
+        let po = if tob_sent == 0 {
+            strategy::plan(&graph, &ctx, &params, &hybrid, &mut arena)
+        } else {
+            mevbot::types::PlanOutput::default()
+        };
+        let tob_routes = po.route_count;
+        let mut tob_active = 0usize; // routes not suppressed by phantom cache
         let mut tob_choices: Vec<(mevbot::types::PlannedRoute, u64, u64)> = Vec::with_capacity(3);
         if po.route_count > 0 {
             for ri in 0..po.route_count.min(MAX_CALLS_PER_PLAN) {
@@ -3181,128 +3322,6 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                     );
                     phantom_tob.insert_with_ttl(top_sig, &cand_route, head, 50);
                     phantom_tob.insert_first_cycle_with_ttl(first_sig, &cand_route, head, 50);
-                }
-            }
-        }
-        // --- TOB Multi-Protocol Liquidation Scan (Morpho Blue / Aave V3 / Compound V3) ---
-        if liquidations_enabled && now_ms() < tob_cutoff_ms {
-            let n_liq = liq_engine.scan_tob(&graph, &hybrid, next_bf, &mut liq_cands);
-            if n_liq > 0 {
-                total_liq_tob += n_liq as u64;
-                let top_liq = liq_cands[0];
-                let liq_gas_cost = next_gp.saturating_mul(top_liq.estimated_gas as u128);
-                let liq_sched = adversarial_bidder.builder_bid_schedule(
-                    &competitor_tracker,
-                    &auction,
-                    &BidContext {
-                        block_number: head + 1,
-                        slot_elapsed_ms: now_ms().saturating_sub(head_ts_ms),
-                        pool: top_liq.primary_pool,
-                        kind: OpportunityKind::Liquidation,
-                        gross_profit_wei: top_liq.estimated_gross_weth,
-                        gas_cost_wei: liq_gas_cost,
-                        observed_rival_wei: 0,
-                        min_bid_bps,
-                        max_bid_bps,
-                    },
-                    &builder_kinds[..builder_count],
-                );
-                if liq_sched.max_bid_bps > 0 {
-                    if let Some(liq_exec) = liquidator_addr {
-                        let liq_bid_wei = AuctionModel::bid_wei_for_bps(top_liq.estimated_gross_weth, liq_sched.max_bid_bps);
-                        let max_fee_liq = next_bf.saturating_mul(120) / 100 + priority_fee_wei;
-                        // Mandatory live eth_call + eth_estimateGas verification against deployed FlashLiquidator (never fake sim_ok=true!)
-                        let verify_cd = top_liq.encode_calldata(U256::from(liq_gas_cost), liq_sched.max_bid_bps);
-                        let call_obj = serde_json::json!({
-                            "from": format!("{signer_addr:#x}"),
-                            "to": format!("{liq_exec:#x}"),
-                            "data": format!("0x{}", alloy_primitives::hex::encode(&verify_cd)),
-                        });
-                        let tag_hex = format!("0x{head:x}");
-                        let vres = rpc.batch(vec![
-                            ("eth_call", serde_json::json!([call_obj.clone(), tag_hex])),
-                            ("eth_estimateGas", serde_json::json!([call_obj, tag_hex])),
-                        ]);
-                        let call_ok = vres.first().and_then(|o| o.as_ref()).is_some();
-                        let est_gas_real = vres.get(1).and_then(|o| o.as_ref()).and_then(|v| v.as_str())
-                            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
-                            .unwrap_or(0);
-                        let real_gas_limit = est_gas_real.saturating_mul(125) / 100;
-                        let real_gas_cost = next_gp.saturating_mul(est_gas_real as u128);
-                        let wallet_upfront = max_fee_liq.saturating_mul(real_gas_limit as u128);
-                        let liq_net_wei = top_liq.estimated_gross_weth.saturating_sub(real_gas_cost).saturating_sub(liq_bid_wei);
-                        if !call_ok || est_gas_real == 0 {
-                            eprintln!("liq_revert blk {head}: proto={:?} est_gross={:.6} ETH skipped (eth_call failed)", top_liq.protocol, top_liq.estimated_gross_weth as f64 / 1e18);
-                        } else if U256::from(wallet_upfront) > live_eth_bal {
-                            eprintln!("liq_budget_skip blk {head}: proto={:?} gas_limit={real_gas_limit} upfront={:.5} ETH > wallet", top_liq.protocol, wallet_upfront as f64 / 1e18);
-                        } else if liq_net_wei > 0 {
-                            let liq_sim = SimVerification {
-                                target_block: head + 1,
-                                sim_ok: true,
-                                net_profit_wei: liq_net_wei.min(i128::MAX as u128) as i128,
-                                gas_used: est_gas_real,
-                                bid_wei: liq_bid_wei,
-                                executor_has_profit_guard: true,
-                            };
-                            let liq_intent = BundleIntent {
-                                target_block: head + 1,
-                                current_head: head,
-                                base_fee_wei: next_bf,
-                                max_fee_per_gas_wei: max_fee_liq,
-                                gas_limit: real_gas_limit.min(MAX_TX_GAS),
-                            };
-                            if let Ok(permit) = guard.authorize_send(now_ms() / 1_000, &liq_intent, &liq_sim) {
-                                let repl = make_replacement_uuid(head + 1, OpportunityKind::Liquidation, top_liq.primary_pool, B256::ZERO);
-                                if let Ok(diff) = build_differential_bundles(
-                                    &guard, &signer, &liq_sched, head + 1, live_nonce, liq_intent.gas_limit,
-                                    liq_intent.max_fee_per_gas_wei, priority_fee_wei, liq_exec, None, Some(&repl),
-                                    |bps| top_liq.encode_calldata(U256::from(real_gas_cost), bps),
-                                ) {
-                                    match rpc.rt.block_on(client.send_differential_bundles(&guard, &permit, &diff.per_builder, &diff.fallback)) {
-                                        Ok(rep) => {
-                                            let bid = count * 1000 + 800;
-                                            let _ = ledger.append(&LedgerRecord::bundle_submitted(
-                                                now_ms() / 1_000, bid, head + 1,
-                                                rep.first_bundle_hash().map(str::to_string),
-                                                &[diff.primary_hash], liq_bid_wei, liq_sim.net_profit_wei,
-                                                rep.accepted() as u8, send_mode == SendMode::Live,
-                                            ));
-                                            tracker.track(permit, PendingBundle {
-                                                bundle_id: bid, target_block: head + 1,
-                                                tx_hashes: [diff.primary_hash, B256::ZERO, B256::ZERO, B256::ZERO], tx_count: 1,
-                                                expected_net_profit_wei: liq_sim.net_profit_wei, bid_wei: liq_bid_wei,
-                                                pre_eth_balance: live_eth_bal.saturating_to::<u128>(), pre_weth_balance: 0,
-                                                is_mev_share: false,
-                                                primary_pool: top_liq.primary_pool,
-                                                opp_kind: OpportunityKind::Liquidation,
-                                                bid_bps: diff.headline_bid_bps,
-                                                alt_our_hashes: diff.alt_hashes,
-                                                alt_our_count: diff.alt_count,
-                                            });
-                                            tob_sent += 1;
-                                            eprintln!(
-                                                "liq_tob blk {head}->{} proto={:?} est_gross={:.6} ETH bid=[{}..{}]bps sent={}/{} [{}]",
-                                                head + 1, top_liq.protocol, top_liq.estimated_gross_weth as f64 / 1e18,
-                                                liq_sched.min_bid_bps, liq_sched.max_bid_bps, rep.accepted(), rep.count, rep.summary()
-                                            );
-                                        }
-                                        Err(e) => {
-                                            guard.finish_bundle(permit);
-                                            eprintln!("liq_tob blk {head} send failed: {e}");
-                                        }
-                                    }
-                                } else {
-                                    guard.finish_bundle(permit);
-                                }
-                            }
-                        }
-                    } else {
-                        eprintln!(
-                            "liq_tob_shadow blk {head}->{} proto={:?} cands={n_liq} est_gross={:.6} ETH adv_bid=[{}..{}]bps (set --liquidator to submit)",
-                            head + 1, top_liq.protocol, top_liq.estimated_gross_weth as f64 / 1e18,
-                            liq_sched.min_bid_bps, liq_sched.max_bid_bps
-                        );
-                    }
                 }
             }
         }
@@ -3588,7 +3607,10 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                         let oracle_raw = encode_victim_raw(&oracle_rec);
                                         let liq_bid_wei = AuctionModel::bid_wei_for_bps(top_liq.estimated_gross_weth, liq_sched.max_bid_bps);
                                         let liq_net_wei = top_liq.estimated_gross_weth.saturating_sub(liq_gas_cost).saturating_sub(liq_bid_wei);
-                                        if liq_net_wei > 0 {
+                                        let orb_max_fee = next_bf.saturating_mul(120) / 100 + priority_fee_wei;
+                                        let orb_gas_limit = (top_liq.estimated_gas * 13 / 10).min(MAX_TX_GAS);
+                                        let orb_upfront = orb_max_fee.saturating_mul(orb_gas_limit as u128);
+                                        if liq_net_wei > 0 && U256::from(orb_upfront) <= live_eth_bal {
                                             let liq_sim = SimVerification {
                                                 target_block: head + 1,
                                                 sim_ok: true,
@@ -3601,8 +3623,8 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                                 target_block: head + 1,
                                                 current_head: head,
                                                 base_fee_wei: next_bf,
-                                                max_fee_per_gas_wei: next_bf.saturating_mul(145) / 100,
-                                                gas_limit: (top_liq.estimated_gas * 13 / 10).min(MAX_TX_GAS),
+                                                max_fee_per_gas_wei: orb_max_fee,
+                                                gas_limit: orb_gas_limit,
                                             };
                                             if let Ok(permit) = guard.authorize_send(now_ms() / 1_000, &liq_intent, &liq_sim) {
                                                 let repl = make_replacement_uuid(head + 1, OpportunityKind::Liquidation, top_liq.primary_pool, oracle_upd.tx_hash);

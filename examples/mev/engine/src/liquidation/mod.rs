@@ -20,7 +20,7 @@ use crate::graph::PoolGraph;
 use crate::limits::addrs;
 use crate::state::discovery::{self, ChainRpc};
 use crate::strategy::VenueMath;
-use crate::types::{FlashSource, SwapStep};
+use crate::types::{FlashSource, SwapStep, TokenId};
 use crate::venues::encode::make_step;
 use alloy_primitives::{Address, B256, Bytes, U256};
 use futures_util::{StreamExt, stream};
@@ -1353,12 +1353,25 @@ pub fn find_best_swap_route<M: VenueMath>(
         }
     }
 
-    // 2-hop via intermediate hubs (capped at top 8 outgoing edges per intermediate to keep O(1) fast)
-    let mut first_hops: [(u16, U256); 8] = [(0, U256::ZERO); 8];
+    // 2-hop via intermediate hubs: keep the best first-hop pool per distinct intermediate token
+    // that has an active edge to `tid_out`. Comparing per intermediate token avoids cross-decimal
+    // eviction (e.g., 18-dec tokens evicting 6-dec USDC/USDT or 8-dec WBTC/cbBTC).
+    let mut first_hops: [(TokenId, u16, U256); 32] = [(TokenId(0), 0, U256::ZERO); 32];
     let mut fh_count = 0usize;
     for &ei in graph.outgoing_edges(tid_in) {
         let e = &graph.edges[ei as usize];
         if !e.active || e.to_token == tid_out || e.to_token == tid_in {
+            continue;
+        }
+        let mut can_reach = false;
+        for &ei2 in graph.outgoing_edges(e.to_token) {
+            let e2 = &graph.edges[ei2 as usize];
+            if e2.active && e2.to_token == tid_out && e2.pool_id != e.pool_id && graph.pool(e2.pool_id).active {
+                can_reach = true;
+                break;
+            }
+        }
+        if !can_reach {
             continue;
         }
         let pool = graph.pool(e.pool_id);
@@ -1369,23 +1382,24 @@ pub fn find_best_swap_route<M: VenueMath>(
         if mid_out.is_zero() {
             continue;
         }
-        if fh_count < 8 {
-            first_hops[fh_count] = (ei, mid_out);
+        let mut existing = None;
+        for k in 0..fh_count {
+            if first_hops[k].0 == e.to_token {
+                existing = Some(k);
+                break;
+            }
+        }
+        if let Some(k) = existing {
+            if mid_out > first_hops[k].2 {
+                first_hops[k] = (e.to_token, ei, mid_out);
+            }
+        } else if fh_count < first_hops.len() {
+            first_hops[fh_count] = (e.to_token, ei, mid_out);
             fh_count += 1;
-        } else {
-            let mut min_idx = 0;
-            for k in 1..8 {
-                if first_hops[k].1 < first_hops[min_idx].1 {
-                    min_idx = k;
-                }
-            }
-            if mid_out > first_hops[min_idx].1 {
-                first_hops[min_idx] = (ei, mid_out);
-            }
         }
     }
 
-    for &(ei1, mid_out) in &first_hops[..fh_count] {
+    for &(_mid_tok, ei1, mid_out) in &first_hops[..fh_count] {
         let e1 = &graph.edges[ei1 as usize];
         for &ei2 in graph.outgoing_edges(e1.to_token) {
             let e2 = &graph.edges[ei2 as usize];
@@ -2278,6 +2292,91 @@ mod tests {
         assert_eq!(eng.aave_positions()[0].debt_balance, 15_000_000_000);
         assert_eq!(eng.aave_positions()[0].account_hf_wad, 0);
         assert_eq!(eng.comet_slots()[0].protocol_reserves, 3 * compound_v3::WAD);
+    }
+
+    #[test]
+    fn two_hop_route_does_not_evict_low_decimal_hub() {
+        let math = ExactVenueMath;
+        let mut g = PoolGraph::new_boxed();
+        let tok_in = Address::repeat_byte(0xA1);
+        let tok_out = Address::repeat_byte(0xA2);
+        let low_dec_hub = Address::repeat_byte(0xB0);
+        let tid_in = g.register_token(tok_in, 18);
+        let tid_out = g.register_token(tok_out, 18);
+        let tid_low = g.register_token(low_dec_hub, 6);
+        let mut next_id = 0u16;
+        for i in 0u8..10 {
+            let decoy = Address::repeat_byte(0xC0 + i);
+            let tid_d = g.register_token(decoy, 18);
+            g.add_pool(PoolEntry {
+                id: PoolId(next_id),
+                kind: VenueKind::UniV2,
+                address: Address::repeat_byte(0x10 + i),
+                token0: tid_in,
+                token1: tid_d,
+                token0_addr: tok_in,
+                token1_addr: decoy,
+                active: true,
+                data: PoolData::UniV2(UniV2State {
+                    reserve0: 10_000 * 10u128.pow(18),
+                    reserve1: 10_000_000_000 * 10u128.pow(18),
+                    fee_ppm: 3_000,
+                }),
+            });
+            next_id += 1;
+            g.add_pool(PoolEntry {
+                id: PoolId(next_id),
+                kind: VenueKind::UniV2,
+                address: Address::repeat_byte(0x20 + i),
+                token0: tid_d,
+                token1: tid_out,
+                token0_addr: decoy,
+                token1_addr: tok_out,
+                active: true,
+                data: PoolData::UniV2(UniV2State {
+                    reserve0: 10_000_000_000 * 10u128.pow(18),
+                    reserve1: 1_000 * 10u128.pow(18),
+                    fee_ppm: 3_000,
+                }),
+            });
+            next_id += 1;
+        }
+        g.add_pool(PoolEntry {
+            id: PoolId(next_id),
+            kind: VenueKind::UniV2,
+            address: Address::repeat_byte(0x31),
+            token0: tid_in,
+            token1: tid_low,
+            token0_addr: tok_in,
+            token1_addr: low_dec_hub,
+            active: true,
+            data: PoolData::UniV2(UniV2State {
+                reserve0: 10_000 * 10u128.pow(18),
+                reserve1: 10_000_000 * 10u128.pow(6),
+                fee_ppm: 3_000,
+            }),
+        });
+        next_id += 1;
+        g.add_pool(PoolEntry {
+            id: PoolId(next_id),
+            kind: VenueKind::UniV2,
+            address: Address::repeat_byte(0x32),
+            token0: tid_low,
+            token1: tid_out,
+            token0_addr: low_dec_hub,
+            token1_addr: tok_out,
+            active: true,
+            data: PoolData::UniV2(UniV2State {
+                reserve0: 10_000_000 * 10u128.pow(6),
+                reserve1: 50_000 * 10u128.pow(18),
+                fee_ppm: 3_000,
+            }),
+        });
+        let (steps, len, out) = find_best_swap_route(&g, &math, tok_in, tok_out, U256::from(10u128.pow(18)))
+            .expect("expected 2-hop route via 6-dec hub");
+        assert_eq!(len, 2);
+        assert_eq!(steps[0].token_out, low_dec_hub);
+        assert!(out > U256::from(4u128 * 10u128.pow(18)), "expected ~4.97e18 out, got {out}");
     }
 
     #[test]
