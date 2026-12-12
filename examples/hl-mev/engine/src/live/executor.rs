@@ -131,6 +131,22 @@ pub async fn verify_flash_eth_call(
     u64::from_str_radix(gas_hex.trim_start_matches("0x"), 16).map_err(|e| format!("gas hex: {e}"))
 }
 
+/// Real on-chain eth_call verification using HyperEVM state overrides to inject Solar-compiled FlashArbHL
+/// runtime bytecode (owner immutable = 0x0) so shadow/dry-run proves real flash-loan execution before deploy!
+pub async fn verify_flash_state_override(
+    client: &reqwest::Client,
+    rpc: &str,
+    calldata: &[u8],
+) -> Result<(), String> {
+    let v: serde_json::Value = serde_json::from_str(FLASH_ARB_JSON).map_err(|e| format!("json: {e}"))?;
+    let rt_hex = v["deployedBytecode"].as_str().ok_or("missing deployedBytecode")?;
+    let sim_addr = "0x000000000000000000000000000000000000f1a5";
+    let call_obj = serde_json::json!({"from": "0x0000000000000000000000000000000000000000", "to": sim_addr, "data": format!("0x{}", alloy_primitives::hex::encode(calldata))});
+    let overrides = serde_json::json!({ sim_addr: { "code": rt_hex } });
+    let _ = rpc_call(client, rpc, "eth_call", serde_json::json!([call_obj, "latest", overrides])).await?;
+    Ok(())
+}
+
 pub async fn inspect_wallet(rpc: &str, addr: Address) -> Result<(), String> {
     let client = build_rpc_client()?;
     let bal_val = rpc_call(&client, rpc, "eth_getBalance", serde_json::json!([format!("{addr:#x}"), "latest"])).await?;
@@ -240,7 +256,7 @@ pub async fn run_live(cfg: &LiveConfig, params: &StrategyParams) -> Result<LiveS
     let mut last_blk = stats.head_block.saturating_sub(1);
     let whype_id = graph.find_token(addrs::WHYPE).unwrap_or(TokenId(0));
 
-    while summary.blocks_seen < cfg.max_blocks {
+    while cfg.max_blocks == 0 || summary.blocks_seen < cfg.max_blocks {
         let head_val = match rpc_call(&client, &cfg.rpc, "eth_blockNumber", serde_json::json!([])).await {
             Ok(v) => v,
             Err(_) => { tokio::time::sleep(std::time::Duration::from_millis(400)).await; continue; }
@@ -292,7 +308,16 @@ pub async fn run_live(cfg: &LiveConfig, params: &StrategyParams) -> Result<LiveS
                     }
                 }
             } else {
-                println!("[hl-mev live] blk={head} SHADOW_FLASH src={} hops={} amt_in={:.4} gross={:.6} fee={:.6} tip={opt_tip_gwei:.2}gwei plan={plan_us}us", enc.source.label(), route.hop_count, crate::venues::univ3::u256_to_f64(enc.amount_in) / 1e18, crate::venues::univ3::u256_to_f64(enc.gross_profit_wei) / 1e18, crate::venues::univ3::u256_to_f64(enc.flash_fee_wei) / 1e18);
+                match verify_flash_state_override(&client, &cfg.rpc, &enc.calldata).await {
+                    Ok(()) => {
+                        summary.verified_ok += 1;
+                        println!("[hl-mev live] blk={head} OVERRIDE_VERIFIED_OK src={} hops={} amt_in={:.4} gross={:.6} fee={:.6} tip={opt_tip_gwei:.2}gwei plan={plan_us}us", enc.source.label(), route.hop_count, crate::venues::univ3::u256_to_f64(enc.amount_in) / 1e18, crate::venues::univ3::u256_to_f64(enc.gross_profit_wei) / 1e18, crate::venues::univ3::u256_to_f64(enc.flash_fee_wei) / 1e18);
+                    }
+                    Err(e) => {
+                        summary.verified_revert += 1;
+                        println!("[hl-mev live] blk={head} OVERRIDE_REVERT src={} hops={} gross={:.6} err={}", enc.source.label(), route.hop_count, crate::venues::univ3::u256_to_f64(enc.gross_profit_wei) / 1e18, &e[..e.len().min(110)]);
+                    }
+                }
                 false
             };
 

@@ -22,6 +22,37 @@ pub const CORE_FLASH_TOKENS: &[(&str, Address, u8)] = &[
 const V3_SWAP_TOPIC_HEX: &str = "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67";
 const V2_SYNC_TOPIC_HEX: &str = "0x1c411e9a96e071241c2f21f7726b17ae89e3cab4c78be50e06c903a9fb9bc176";
 const V2_SWAP_TOPIC_HEX: &str = "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822";
+const ALGEBRA_SWAP_TOPIC_HEX: &str = "0x19b47279256b2a23a1665c810c8d55a1758940ee09377d4f8d26497a3577dc83";
+
+/// 26 live-verified highest-activity HyperEVM mainnet pools (WHYPE/USDC x4, WHYPE/USDT0 x8, USDC/USDT0 x4, etc.).
+pub const SEED_HYPEREVM_POOLS: &[Address] = &[
+    address!("0x12df9913e9e08453440e3c4b1ae73819160b513e"),
+    address!("0x6c9a33e3b592c0d65b3ba59355d5be0d38259285"),
+    address!("0xbd19e19e4b70eb7f248695a42208bc1edbbfb57d"),
+    address!("0x3c1403335d0ca7d0a73c9e775b25514537c2b809"),
+    address!("0x337b56d87a6185cd46af3ac2cdf03cbc37070c30"),
+    address!("0xb1fb35a21f2e1dcc6f287bb24bc67199a054adab"),
+    address!("0x586304481f7be6cb7738bbb913a693dfdd801480"),
+    address!("0xce17208bda21f2d84e1a410f8704ac56038a179d"),
+    address!("0x78cc152a531dbde2f3fe7001ad659fa120fa893b"),
+    address!("0xda9f36762362e6e87f75aaf9fd68065c88756cd2"),
+    address!("0x16c969c457c82b5ad2526426584a8d483633120b"),
+    address!("0x9aa281b23341ce69d4b1500367a43cfc42005538"),
+    address!("0x6df19a40aaf19d01c2616a1765d4d2a4842bffaf"),
+    address!("0xd0f5d7e6edc83ffd6b6ad3f164476dc13464b01f"),
+    address!("0x709ca66bf2e0f76fc957d88dc0f34d3662ab2754"),
+    address!("0xc477f349f2912e034eac45bc41ec1f643580db2e"),
+    address!("0x5a177cf0effb7e0e7115d792e587c1a5a9cbc9d4"),
+    address!("0xee02e3a3034e9ef3bd569b140bc9911fcf1ba067"),
+    address!("0x20e6e73c91a29d21bde672562a4b16649d66623e"),
+    address!("0x46abbdfc675ffa9ddf032c64fee363745204e63e"),
+    address!("0xc22fad66665343d385608cc45d2e1484f9ba8d6b"),
+    address!("0xc8c4be1dc9b90fabf408fbe8ecc5554b980a07f8"),
+    address!("0x5f1cdd16ece38d4527b9a792ca90a11c62b23cab"),
+    address!("0x55443b2a8ee28dc35172d9e7d8982b4282415356"),
+    address!("0x7319ac5bb90164191bd236c16000fa3f1c29e456"),
+    address!("0x613bc619741354a6171692b04228c9640373e54b"),
+];
 
 sol! {
     struct Call3 {
@@ -230,7 +261,7 @@ pub async fn discover_live_graph(
     let mut from = start;
     while from <= head {
         let to = (from + chunk_size - 1).min(head);
-        let filter = serde_json::json!([{"fromBlock": format!("0x{from:x}"), "toBlock": format!("0x{to:x}"), "topics": [[V3_SWAP_TOPIC_HEX, V2_SYNC_TOPIC_HEX, V2_SWAP_TOPIC_HEX]]}]);
+        let filter = serde_json::json!([{"fromBlock": format!("0x{from:x}"), "toBlock": format!("0x{to:x}"), "topics": [[V3_SWAP_TOPIC_HEX, ALGEBRA_SWAP_TOPIC_HEX, V2_SYNC_TOPIC_HEX, V2_SWAP_TOPIC_HEX]]}]);
         if let Ok(logs_val) = rpc_call(client, rpc, "eth_getLogs", filter).await {
             if let Some(arr) = logs_val.as_array() {
                 for l in arr {
@@ -245,6 +276,7 @@ pub async fn discover_live_graph(
         from = to + 1; if from <= head { tokio::time::sleep(std::time::Duration::from_millis(250)).await; }
     }
 
+    for &sp in SEED_HYPEREVM_POOLS { activity.entry(sp).or_insert(1); }
     let mut ranked: Vec<(Address, u32)> = activity.into_iter().collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1));
     ranked.truncate(max_pools.min(MAX_POOLS));

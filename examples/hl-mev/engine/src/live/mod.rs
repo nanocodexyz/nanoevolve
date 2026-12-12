@@ -126,7 +126,7 @@ pub(crate) fn apply_receipt_logs(graph: &mut PoolGraph, receipts: &serde_json::V
                 None => continue,
             };
 
-            if topic0 == V3_SWAP_TOPIC && data.len() >= 160 {
+            if (topic0 == V3_SWAP_TOPIC || topic0 == "19b47279256b2a23a1665c810c8d55a1758940ee09377d4f8d26497a3577dc83") && data.len() >= 160 {
                 let sqrt_px = alloy_primitives::U256::from_be_slice(&data[64..96]);
                 let liquidity = u128::from_be_bytes(data[112..128].try_into().unwrap_or([0; 16]));
                 let tick = i32::from_be_bytes(data[156..160].try_into().unwrap_or([0; 4]));
