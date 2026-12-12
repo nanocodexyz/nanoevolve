@@ -65,13 +65,22 @@ contract MockV2Pair {
         return (reserve0, reserve1, uint32(block.timestamp));
     }
 
-    function swap(uint256 amount0Out, uint256 amount1Out, address to, bytes calldata) external {
+    function swap(uint256 amount0Out, uint256 amount1Out, address to, bytes calldata data) external {
         require(amount0Out > 0 || amount1Out > 0, "zero");
         require(amount0Out < reserve0 && amount1Out < reserve1, "insufficient");
         if (amount0Out > 0) MockToken(token0).transfer(to, amount0Out);
         if (amount1Out > 0) MockToken(token1).transfer(to, amount1Out);
-        reserve0 = uint112(MockToken(token0).balanceOf(address(this)));
-        reserve1 = uint112(MockToken(token1).balanceOf(address(this)));
+        if (data.length > 0) {
+            (bool ok,) = to.call(
+                abi.encodeWithSignature("uniswapV2Call(address,uint256,uint256,bytes)", msg.sender, amount0Out, amount1Out, data)
+            );
+            require(ok, "v2callback");
+        }
+        uint256 bal0 = MockToken(token0).balanceOf(address(this));
+        uint256 bal1 = MockToken(token1).balanceOf(address(this));
+        require(bal0 * bal1 >= uint256(reserve0) * uint256(reserve1), "k");
+        reserve0 = uint112(bal0);
+        reserve1 = uint112(bal1);
     }
 
     function setReserves(uint112 _r0, uint112 _r1) external {
@@ -113,11 +122,14 @@ contract MockV3Pool {
             amount0 = -int256(amtOut);
             amount1 = int256(amtIn);
         }
+        address tokIn = zeroForOne ? token0 : token1;
+        uint256 preIn = MockToken(tokIn).balanceOf(address(this));
+        MockToken(zeroForOne ? token1 : token0).transfer(recipient, amtOut);
         (bool ok,) = msg.sender.call(
             abi.encodeWithSignature("uniswapV3SwapCallback(int256,int256,bytes)", amount0, amount1, data)
         );
         require(ok, "callback");
-        MockToken(zeroForOne ? token1 : token0).transfer(recipient, amtOut);
+        require(MockToken(tokIn).balanceOf(address(this)) >= preIn + amtIn, "repay");
     }
 }
 
@@ -152,11 +164,14 @@ contract MockAlgebraPool {
             amount0 = -int256(amtOut);
             amount1 = int256(amtIn);
         }
+        address tokIn = zeroForOne ? token0 : token1;
+        uint256 preIn = MockToken(tokIn).balanceOf(address(this));
+        MockToken(zeroForOne ? token1 : token0).transfer(recipient, amtOut);
         (bool ok,) = msg.sender.call(
             abi.encodeWithSignature("algebraSwapCallback(int256,int256,bytes)", amount0, amount1, data)
         );
         require(ok, "callback");
-        MockToken(zeroForOne ? token1 : token0).transfer(recipient, amtOut);
+        require(MockToken(tokIn).balanceOf(address(this)) >= preIn + amtIn, "repay");
     }
 }
 
@@ -274,4 +289,43 @@ contract MockCoreWriter {
     }
 
     receive() external payable {}
+}
+
+
+/// Morpho Blue flash-loan mock (0 bps fee, matches HyperEVM 0x68e37dE8... singleton).
+contract MockMorphoBlue {
+    function flashLoan(address token, uint256 assets, bytes calldata data) external {
+        require(assets > 0, "zero");
+        MockToken(token).transfer(msg.sender, assets);
+        (bool ok,) = msg.sender.call(
+            abi.encodeWithSignature("onMorphoFlashLoan(uint256,bytes)", assets, data)
+        );
+        require(ok, "morpho_cb");
+        MockToken(token).transferFrom(msg.sender, address(this), assets);
+    }
+}
+
+/// HyperLend (Aave V3) flashLoanSimple mock (4 bps premium, matches HyperEVM 0x00A89d7a...).
+contract MockHyperLend {
+    uint256 public constant PREMIUM_BPS = 4;
+
+    function flashLoanSimple(
+        address receiverAddress,
+        address asset,
+        uint256 amount,
+        bytes calldata params,
+        uint16
+    ) external {
+        require(amount > 0, "zero");
+        uint256 premium = (amount * PREMIUM_BPS + 9_999) / 10_000;
+        MockToken(asset).transfer(receiverAddress, amount);
+        (bool ok, bytes memory ret) = receiverAddress.call(
+            abi.encodeWithSignature(
+                "executeOperation(address,uint256,uint256,address,bytes)",
+                asset, amount, premium, msg.sender, params
+            )
+        );
+        require(ok && ret.length >= 32 && abi.decode(ret, (bool)), "hyperlend_cb");
+        MockToken(asset).transferFrom(receiverAddress, address(this), amount + premium);
+    }
 }

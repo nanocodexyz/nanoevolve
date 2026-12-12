@@ -1,12 +1,21 @@
-//! Live Cross-Chain Shadow Scanner.
-//! Fetches REAL live HyperCore metaAndAssetCtxs + l2Book from https://api.hyperliquid.xyz/info
-//! AND REAL live Ethereum mainnet UniV3 pool slot0/liquidity via eth_call.
+//! Live Cross-Chain Shadow Scanner: HyperCore L2 Orderbooks (20 perps, concurrent) vs
+//! 34 Live-Verified Ethereum Mainnet UniV3 Pools (single Multicall3 batch + live gasPrice).
 
-use super::planner;
-use super::types::*;
-use alloy_primitives::U256;
+use crate::cross_chain::planner;
+use crate::cross_chain::types::*;
+use alloy_primitives::{Address, Bytes, U256, address};
+use alloy_sol_types::{SolCall, sol};
+use std::collections::HashMap;
 
-#[derive(Clone, Copy, Debug)]
+const ETH_MULTICALL3: Address = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
+
+sol! {
+    struct EthCall3 { address target; bool allowFailure; bytes callData; }
+    struct EthResult3 { bool success; bytes returnData; }
+    function aggregate3(EthCall3[] calldata calls) external payable returns (EthResult3[] memory returnData);
+}
+
+#[derive(Clone, Copy)]
 pub struct PoolConfig {
     pub address: &'static str,
     pub asset_symbol: &'static str,
@@ -18,53 +27,49 @@ pub struct PoolConfig {
 }
 
 pub static SHADOW_POOLS: &[PoolConfig] = &[
-    // ---- Existing 30bps / 5bps / 100bps pools ----
-    PoolConfig { address: "88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640", asset_symbol: "ETH",
-        is_base_token0: false, base_decimals: 18, quote_decimals: 6, fee_ppm: 500, quote_is_weth: false },
-    PoolConfig { address: "11b815efB8f581194ae79006d24E0d814B7697F6", asset_symbol: "ETH",
-        is_base_token0: true, base_decimals: 18, quote_decimals: 6, fee_ppm: 500, quote_is_weth: false },
-    PoolConfig { address: "99ac8cA7087fA4A2A1FB6357269965A2014ABc35", asset_symbol: "BTC",
-        is_base_token0: true, base_decimals: 8, quote_decimals: 6, fee_ppm: 3000, quote_is_weth: false },
-    PoolConfig { address: "CBCdF9626bC03E24f779434178A73a0B4bad62eD", asset_symbol: "BTC",
-        is_base_token0: true, base_decimals: 8, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
-    PoolConfig { address: "5aB53EE1d50eeF2C1DD3d5402789cd27bB52c1bB", asset_symbol: "AAVE",
-        is_base_token0: true, base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
-    PoolConfig { address: "1d42064Fc4Beb5F8aAF85F4617AE8b3b5B8Bd801", asset_symbol: "UNI",
-        is_base_token0: true, base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
-    PoolConfig { address: "a6Cc3C2531FdaA6Ae1A3CA84c2855806728693e8", asset_symbol: "LINK",
-        is_base_token0: true, base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
-    PoolConfig { address: "68F5C0A2DE713a54991E01858Fd27a3832198770", asset_symbol: "ENA",
-        is_base_token0: true, base_decimals: 18, quote_decimals: 6, fee_ppm: 10000, quote_is_weth: false },
-    PoolConfig { address: "02950460E2b9529D0E00284A5fA2d7bDF3fA4d72", asset_symbol: "USDe",
-        is_base_token0: true, base_decimals: 18, quote_decimals: 6, fee_ppm: 500, quote_is_weth: false },
-    PoolConfig { address: "a3f558aEbaaEf0e3BB8e8a4FC0E5C1a6b8d6A7A5", asset_symbol: "LDO",
-        is_base_token0: true, base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
-    PoolConfig { address: "57af956d3E2cCa3B86f3D8C6772C03c6f9D15A05", asset_symbol: "PENDLE",
-        is_base_token0: true, base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
-    PoolConfig { address: "919Fa96e88d67499339577Fa202345436bcDaf79", asset_symbol: "CRV",
-        is_base_token0: false, base_decimals: 18, quote_decimals: 18, fee_ppm: 10000, quote_is_weth: true },
-    // ---- Low-fee 1bps and 5bps Ethereum mainnet UniV3 pools ----
-    // USDC/USDT 1bps
-    PoolConfig { address: "3416cF6C708Da44DB2624D63ea0AAef7113527C6", asset_symbol: "USDe",
-        is_base_token0: true, base_decimals: 6, quote_decimals: 6, fee_ppm: 100, quote_is_weth: false },
-    // WBTC/WETH 5bps
-    PoolConfig { address: "4585FE77225b41b697C938B018E2Ac67Ac5a20c0", asset_symbol: "BTC",
-        is_base_token0: true, base_decimals: 8, quote_decimals: 18, fee_ppm: 500, quote_is_weth: true },
-    // WETH/USDC 5bps (token0=WETH on this pool)
-    PoolConfig { address: "88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640", asset_symbol: "ETH",
-        is_base_token0: false, base_decimals: 18, quote_decimals: 6, fee_ppm: 500, quote_is_weth: false },
-    // WETH/USDT 5bps
-    PoolConfig { address: "11b815efB8f581194ae79006d24E0d814B7697F6", asset_symbol: "ETH",
-        is_base_token0: true, base_decimals: 18, quote_decimals: 6, fee_ppm: 500, quote_is_weth: false },
-    // USDe/USDT 1bps
-    PoolConfig { address: "435664008F38B0DB37d10ee9bb06a1561dC22185", asset_symbol: "USDe",
-        is_base_token0: true, base_decimals: 18, quote_decimals: 6, fee_ppm: 100, quote_is_weth: false },
+    PoolConfig { address: "e0554a476a092703abdb3ef35c80e0d76d32939f", asset_symbol: "ETH", is_base_token0: false, base_decimals: 18, quote_decimals: 6, fee_ppm: 100, quote_is_weth: false },
+    PoolConfig { address: "88e6a0c2ddd26feeb64f039a2c41296fcb3f5640", asset_symbol: "ETH", is_base_token0: false, base_decimals: 18, quote_decimals: 6, fee_ppm: 500, quote_is_weth: false },
+    PoolConfig { address: "c7bbec68d12a0d1830360f8ec58fa599ba1b0e9b", asset_symbol: "ETH", is_base_token0: true,  base_decimals: 18, quote_decimals: 6, fee_ppm: 100, quote_is_weth: false },
+    PoolConfig { address: "11b815efb8f581194ae79006d24e0d814b7697f6", asset_symbol: "ETH", is_base_token0: true,  base_decimals: 18, quote_decimals: 6, fee_ppm: 500, quote_is_weth: false },
+    PoolConfig { address: "4585fe77225b41b697c938b018e2ac67ac5a20c0", asset_symbol: "BTC", is_base_token0: true,  base_decimals: 8,  quote_decimals: 18, fee_ppm: 500, quote_is_weth: true },
+    PoolConfig { address: "cbcdf9626bc03e24f779434178a73a0b4bad62ed", asset_symbol: "BTC", is_base_token0: true,  base_decimals: 8,  quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
+    PoolConfig { address: "99ac8ca7087fa4a2a1fb6357269965a2014abc35", asset_symbol: "BTC", is_base_token0: true,  base_decimals: 8,  quote_decimals: 6,  fee_ppm: 3000, quote_is_weth: false },
+    PoolConfig { address: "4674abc5796e1334b5075326b39b748bee9eaa34", asset_symbol: "AAVE", is_base_token0: true, base_decimals: 18, quote_decimals: 18, fee_ppm: 500, quote_is_weth: true },
+    PoolConfig { address: "5ab53ee1d50eef2c1dd3d5402789cd27bb52c1bb", asset_symbol: "AAVE", is_base_token0: true, base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
+    PoolConfig { address: "dceaf5d0e5e0db9596a47c0c4120654e80b1d706", asset_symbol: "AAVE", is_base_token0: true, base_decimals: 18, quote_decimals: 6,  fee_ppm: 3000, quote_is_weth: false },
+    PoolConfig { address: "faa318479b7755b2dbfdd34dc306cb28b420ad12", asset_symbol: "UNI", is_base_token0: true, base_decimals: 18, quote_decimals: 18, fee_ppm: 500, quote_is_weth: true },
+    PoolConfig { address: "1d42064fc4beb5f8aaf85f4617ae8b3b5b8bd801", asset_symbol: "UNI", is_base_token0: true, base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
+    PoolConfig { address: "5d4f3c6fa16908609bac31ff148bd002aa6b8c83", asset_symbol: "LINK", is_base_token0: true, base_decimals: 18, quote_decimals: 18, fee_ppm: 500, quote_is_weth: true },
+    PoolConfig { address: "a6cc3c2531fdaa6ae1a3ca84c2855806728693e8", asset_symbol: "LINK", is_base_token0: true, base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
+    PoolConfig { address: "fad57d2039c21811c8f2b5d5b65308aa99d31559", asset_symbol: "LINK", is_base_token0: true, base_decimals: 18, quote_decimals: 6,  fee_ppm: 3000, quote_is_weth: false },
+    PoolConfig { address: "ae4045ffeddf61d570e6d1fe2d71ded1a2e85a88", asset_symbol: "ENA", is_base_token0: true, base_decimals: 18, quote_decimals: 18, fee_ppm: 500, quote_is_weth: true },
+    PoolConfig { address: "c3db44adc1fcdfd5671f555236eae49f4a8eea18", asset_symbol: "ENA", is_base_token0: true, base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
+    PoolConfig { address: "a3f558aebaecaf0e11ca4b2199cc5ed341edfd74", asset_symbol: "LDO",    is_base_token0: true,  base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
+    PoolConfig { address: "57af956d3e2cca3b86f3d8c6772c03ddca3eaacb", asset_symbol: "PENDLE", is_base_token0: true,  base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
+    PoolConfig { address: "919fa96e88d67499339577fa202345436bcdaf79", asset_symbol: "CRV",    is_base_token0: false, base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
+    PoolConfig { address: "4c83a7f819a5c37d64b4c5a2f8238ea082fa1f4e", asset_symbol: "CRV",    is_base_token0: false, base_decimals: 18, quote_decimals: 18, fee_ppm: 10000, quote_is_weth: true },
+    PoolConfig { address: "7b1e5d984a43ee732de195628d20d05cfabc3cc7", asset_symbol: "ONDO",   is_base_token0: false, base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
+    PoolConfig { address: "a8e8c91faa15149f5f6e4a37846dcd58b88b3ec7", asset_symbol: "ONDO",   is_base_token0: false, base_decimals: 18, quote_decimals: 6,  fee_ppm: 3000, quote_is_weth: false },
+    PoolConfig { address: "92560c178ce069cc014138ed3c2f5221ba71f58a", asset_symbol: "ENS",    is_base_token0: false, base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
+    PoolConfig { address: "ea4ba4ce14fdd287f380b55419b1c5b6c3f22ab6", asset_symbol: "COMP",   is_base_token0: true,  base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
+    PoolConfig { address: "ede8dd046586d22625ae7ff2708f879ef7bdb8cf", asset_symbol: "SNX",    is_base_token0: true,  base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
+    PoolConfig { address: "e8c6c9227491c0a8156a0106a0204d881bb7e531", asset_symbol: "MKR",    is_base_token0: true,  base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
+    PoolConfig { address: "c8219b876753a85025156b22176c2edea17aac53", asset_symbol: "MORPHO", is_base_token0: true,  base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
+    PoolConfig { address: "c2c390c6cd3c4e6c2b70727d35a45e8a072f18ca", asset_symbol: "EIGEN",  is_base_token0: false, base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
+    PoolConfig { address: "7c706586679af2ba6d1a9fc2da9c6af59883fdd3", asset_symbol: "SPX",    is_base_token0: false, base_decimals: 8,  quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
+    PoolConfig { address: "3150b450f8325ac4afbfa52f33ecf00232f1294e", asset_symbol: "SYRUP",  is_base_token0: true,  base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
+    PoolConfig { address: "5ae13baaef0620fdae1d355495dc51a17adb4082", asset_symbol: "PAXG",   is_base_token0: true,  base_decimals: 18, quote_decimals: 6,  fee_ppm: 500,  quote_is_weth: false },
+    PoolConfig { address: "8a7e585048bda875e64024118c506b14f78166dd", asset_symbol: "PAXG",   is_base_token0: true,  base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
+    PoolConfig { address: "59354356ec5d56306791873f567d61ebf11dfbd5", asset_symbol: "ARB",    is_base_token0: true,  base_decimals: 18, quote_decimals: 18, fee_ppm: 3000, quote_is_weth: true },
 ];
 
-pub static HL_PERP_COINS: &[&str] = &["ETH", "BTC", "AAVE", "UNI", "LINK", "ENA", "LDO", "PENDLE", "CRV"];
+pub static HL_PERP_COINS: &[&str] = &[
+    "ETH", "BTC", "AAVE", "UNI", "LINK", "ENA", "LDO", "PENDLE", "CRV",
+    "ONDO", "ENS", "COMP", "SNX", "MKR", "MORPHO", "EIGEN", "SPX", "SYRUP", "PAXG", "ARB",
+];
 
-const SLOT0_SELECTOR: &str = "3850c7bd";
-const LIQUIDITY_SELECTOR: &str = "1a686502";
+const SLOT0_BYTES: [u8; 4] = [0x38, 0x50, 0xc7, 0xbd];
+const LIQUIDITY_BYTES: [u8; 4] = [0x1a, 0x68, 0x65, 0x02];
 
 #[derive(Clone, Debug)]
 pub struct ShadowTickReport {
@@ -80,198 +85,218 @@ pub struct ShadowTickReport {
     pub hl_perps_live: u16,
 }
 
-async fn eth_call(rpc: &str, to: &str, data: &str) -> Result<Vec<u8>, String> {
-    let body = serde_json::json!({"jsonrpc": "2.0", "method": "eth_call",
-        "params": [{"to": format!("0x{to}"), "data": format!("0x{data}")}, "latest"], "id": 1});
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10))
-        .build().map_err(|e| format!("client: {e}"))?;
-    let resp = client.post(rpc).json(&body).send().await.map_err(|e| format!("rpc: {e}"))?;
-    let json: serde_json::Value = resp.json().await.map_err(|e| format!("parse: {e}"))?;
-    let result = json.get("result").and_then(|v| v.as_str()).ok_or_else(|| "no result".to_string())?;
-    let hex = result.trim_start_matches("0x");
-    alloy_primitives::hex::decode(hex).map_err(|e| format!("hex: {e}"))
-}
-
-async fn fetch_pool_state(rpc: &str, cfg: &PoolConfig, eth_price_usd: f64) -> EthPool {
-    let mut pool = EthPool { fee_ppm: cfg.fee_ppm, base_decimals: cfg.base_decimals,
-        quote_decimals: cfg.quote_decimals, is_base_token0: cfg.is_base_token0,
-        quote_usd_price: if cfg.quote_is_weth { eth_price_usd } else { 1.0 },
-        active: false, ..EthPool::default() };
-    let slot0_data = match eth_call(rpc, cfg.address, SLOT0_SELECTOR).await {
-        Ok(d) if d.len() >= 64 => d, _ => return pool, };
-    let sqrt_price_x96 = U256::from_be_slice(&slot0_data[0..32]);
-    pool.sqrt_price_x96_f64 = crate::venues::univ3::u256_to_f64(sqrt_price_x96);
-    let liq_data = match eth_call(rpc, cfg.address, LIQUIDITY_SELECTOR).await {
-        Ok(d) if d.len() >= 32 => d, _ => return pool, };
-    let liq = U256::from_be_slice(&liq_data[0..32]);
-    pool.liquidity = crate::venues::univ3::u256_to_f64(liq);
-    if pool.sqrt_price_x96_f64 > 0.0 && pool.liquidity > 0.0 { pool.active = true; }
-    pool
-}
-
-async fn fetch_hl_meta() -> Result<serde_json::Value, String> {
-    let body = serde_json::json!({"type": "metaAndAssetCtxs"});
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10))
-        .build().map_err(|e| format!("client: {e}"))?;
-    let resp = client.post("https://api.hyperliquid.xyz/info")
-        .json(&body).send().await.map_err(|e| format!("hl meta: {e}"))?;
-    resp.json().await.map_err(|e| format!("parse: {e}"))
-}
-
-async fn fetch_hl_l2(coin: &str) -> Result<serde_json::Value, String> {
-    let body = serde_json::json!({"type": "l2Book", "coin": coin});
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10))
-        .build().map_err(|e| format!("client: {e}"))?;
-    let resp = client.post("https://api.hyperliquid.xyz/info")
-        .json(&body).send().await.map_err(|e| format!("hl l2: {e}"))?;
-    resp.json().await.map_err(|e| format!("parse: {e}"))
+pub struct LiveCrossSnapshot {
+    pub state: Box<CrossChainState>,
+    pub hl_asset_indices: HashMap<String, u32>,
+    pub eth_pools_live: u16,
+    pub hl_perps_live: u16,
+    pub fetch_ms: u64,
 }
 
 fn parse_l2_levels(book: &serde_json::Value, side_idx: usize) -> ([XLevel; MAX_L2_LEVELS], u8) {
     let mut levels = [XLevel::default(); MAX_L2_LEVELS];
     let mut count = 0u8;
-    if let Some(sides) = book.get("levels").and_then(|v| v.as_array()) {
-        if let Some(side) = sides.get(side_idx).and_then(|v| v.as_array()) {
-            for (i, entry) in side.iter().enumerate() {
-                if i >= MAX_L2_LEVELS { break; }
-                let px = entry.get("px").and_then(|v| v.as_str())
-                    .and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-                let sz = entry.get("sz").and_then(|v| v.as_str())
-                    .and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-                if px > 0.0 && sz > 0.0 { levels[i] = XLevel { px, sz }; count = (i + 1) as u8; }
-            }
+    if let Some(side) = book.get("levels").and_then(|v| v.as_array()).and_then(|s| s.get(side_idx)).and_then(|v| v.as_array()) {
+        for (i, entry) in side.iter().enumerate() {
+            if i >= MAX_L2_LEVELS { break; }
+            let px = entry.get("px").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let sz = entry.get("sz").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            if px > 0.0 && sz > 0.0 { levels[i] = XLevel { px, sz }; count = (i + 1) as u8; }
         }
     }
     (levels, count)
 }
 
 fn find_hl_asset_index(meta: &serde_json::Value, coin: &str) -> Option<usize> {
-    meta.as_array().and_then(|arr| arr.first()).and_then(|m| m.get("universe"))
-        .and_then(|u| u.as_array()).and_then(|universe| {
-            universe.iter().position(|entry| entry.get("name").and_then(|n| n.as_str()) == Some(coin))
-        })
+    meta.as_array()?.first()?.get("universe")?.as_array()?.iter()
+        .position(|e| e.get("name").and_then(|n| n.as_str()) == Some(coin))
 }
 
 fn extract_asset_ctx(meta: &serde_json::Value, idx: usize) -> (f64, f64, f64) {
-    let ctxs = meta.as_array().and_then(|arr| arr.get(1)).and_then(|v| v.as_array());
-    if let Some(ctxs) = ctxs {
-        if let Some(ctx) = ctxs.get(idx) {
-            let mark = ctx.get("markPx").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-            let oracle = ctx.get("oraclePx").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-            let funding = ctx.get("funding").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-            return (mark, oracle, funding * 8.0 * BPS_DENOM);
-        }
+    if let Some(ctx) = meta.as_array().and_then(|a| a.get(1)).and_then(|v| v.as_array()).and_then(|c| c.get(idx)) {
+        let mark = ctx.get("markPx").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        let oracle = ctx.get("oraclePx").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        let funding = ctx.get("funding").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        return (mark, oracle, funding * 8.0 * BPS_DENOM);
     }
     (0.0, 0.0, 0.0)
 }
 
+async fn fetch_eth_pools_multicall3(client: &reqwest::Client, eth_rpc: &str, eth_price_usd: f64) -> Result<(Vec<EthPool>, f64), String> {
+    let mut calls = Vec::with_capacity(SHADOW_POOLS.len() * 2);
+    for cfg in SHADOW_POOLS {
+        let addr: Address = format!("0x{}", cfg.address).parse().map_err(|e| format!("pool addr: {e}"))?;
+        calls.push(EthCall3 { target: addr, allowFailure: true, callData: Bytes::copy_from_slice(&SLOT0_BYTES) });
+        calls.push(EthCall3 { target: addr, allowFailure: true, callData: Bytes::copy_from_slice(&LIQUIDITY_BYTES) });
+    }
+    let mc_cd = aggregate3Call { calls }.abi_encode();
+    let mc_body = serde_json::json!({"jsonrpc": "2.0", "method": "eth_call", "params": [{"to": format!("{ETH_MULTICALL3:#x}"), "data": format!("0x{}", alloy_primitives::hex::encode(&mc_cd))}, "latest"], "id": 1});
+    let gp_body = serde_json::json!({"jsonrpc": "2.0", "method": "eth_gasPrice", "params": [], "id": 2});
+
+    let (mc_resp, gp_resp) = tokio::join!(client.post(eth_rpc).json(&mc_body).send(), client.post(eth_rpc).json(&gp_body).send());
+    let gas_gwei = match gp_resp {
+        Ok(r) => r.json::<serde_json::Value>().await.ok().and_then(|v| v.get("result")?.as_str().map(String::from))
+            .and_then(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok())
+            .map(|w| (w as f64 / 1e9).max(0.05)).unwrap_or(1.0),
+        Err(_) => 1.0,
+    };
+
+    let mc_val: serde_json::Value = mc_resp.map_err(|e| format!("mc net: {e}"))?.json().await.map_err(|e| format!("mc json: {e}"))?;
+    let hex_str = mc_val.get("result").and_then(|v| v.as_str()).ok_or("mc missing result")?;
+    let raw = alloy_primitives::hex::decode(hex_str.trim_start_matches("0x")).map_err(|e| format!("mc hex: {e}"))?;
+    let results = aggregate3Call::abi_decode_returns(&raw).map_err(|e| format!("mc decode: {e}"))?;
+
+    let mut pools = Vec::with_capacity(SHADOW_POOLS.len());
+    for (i, cfg) in SHADOW_POOLS.iter().enumerate() {
+        let mut pool = EthPool {
+            fee_ppm: cfg.fee_ppm, base_decimals: cfg.base_decimals, quote_decimals: cfg.quote_decimals,
+            is_base_token0: cfg.is_base_token0, quote_usd_price: if cfg.quote_is_weth { eth_price_usd } else { 1.0 },
+            active: false, ..EthPool::default()
+        };
+        if let (Some(r0), Some(r1)) = (results.get(i * 2), results.get(i * 2 + 1)) {
+            if r0.success && r0.returnData.len() >= 64 && r1.success && r1.returnData.len() >= 32 {
+                pool.sqrt_price_x96_f64 = crate::venues::univ3::u256_to_f64(U256::from_be_slice(&r0.returnData[0..32]));
+                pool.liquidity = crate::venues::univ3::u256_to_f64(U256::from_be_slice(&r1.returnData[0..32]));
+                if pool.sqrt_price_x96_f64 > 0.0 && pool.liquidity > 0.0 { pool.active = true; }
+            }
+        }
+        pools.push(pool);
+    }
+    Ok((pools, gas_gwei))
+}
+
+pub async fn fetch_live_cross_state(client: &reqwest::Client, eth_rpc: &str) -> Result<LiveCrossSnapshot, String> {
+    let t0 = std::time::Instant::now();
+    let meta: serde_json::Value = client.post("https://api.hyperliquid.xyz/info")
+        .json(&serde_json::json!({"type": "metaAndAssetCtxs"}))
+        .send().await.map_err(|e| format!("hl meta: {e}"))?
+        .json().await.map_err(|e| format!("hl meta json: {e}"))?;
+
+    let eth_price_usd = find_hl_asset_index(&meta, "ETH")
+        .map(|i| { let (m,_,_) = extract_asset_ctx(&meta, i); if m > 0.0 { m } else { 2000.0 } })
+        .unwrap_or(2000.0);
+
+    let mut js = tokio::task::JoinSet::new();
+    for &coin in HL_PERP_COINS {
+        let c = client.clone();
+        js.spawn(async move {
+            let r = c.post("https://api.hyperliquid.xyz/info").json(&serde_json::json!({"type": "l2Book", "coin": coin})).send().await;
+            let book = match r { Ok(resp) => resp.json::<serde_json::Value>().await.ok(), Err(_) => None };
+            (coin, book)
+        });
+    }
+
+    let eth_fut = fetch_eth_pools_multicall3(client, eth_rpc, eth_price_usd);
+    let (eth_res, books) = tokio::join!(eth_fut, async {
+        let mut map = HashMap::new();
+        while let Some(Ok((coin, Some(b)))) = js.join_next().await { map.insert(coin, b); }
+        map
+    });
+    let (eth_pools_all, gas_gwei) = eth_res?;
+
+    let mut state = CrossChainState::new_boxed();
+    state.params.eth_price_usd = eth_price_usd;
+    state.params.eth_gas_price_gwei = gas_gwei;
+    state.params.now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+
+    let mut hl_asset_indices = HashMap::new();
+    let (mut hl_perps_live, mut eth_pools_live) = (0u16, 0u16);
+
+    for &coin in HL_PERP_COINS {
+        let Some(hl_idx) = find_hl_asset_index(&meta, coin) else { continue };
+        let (mark, oracle, funding) = extract_asset_ctx(&meta, hl_idx);
+        if mark <= 0.0 { continue; }
+        let Some(book) = books.get(coin) else { continue };
+        let (bids, bid_count) = parse_l2_levels(book, 0);
+        let (asks, ask_count) = parse_l2_levels(book, 1);
+        if bid_count == 0 || ask_count == 0 { continue; }
+
+        hl_asset_indices.insert(coin.to_string(), hl_idx as u32);
+        let mut asset = CrossAsset::default();
+        asset.set_symbol(coin.as_bytes());
+        asset.active = true; asset.has_perp = true;
+        asset.perp_taker_fee_bps = HYPERCORE_TAKER_FEE_BPS;
+        asset.perp_mark_px = mark; asset.perp_oracle_px = oracle; asset.perp_funding_rate_8h_bps = funding;
+        asset.perp_bids = bids; asset.perp_bid_count = bid_count;
+        asset.perp_asks = asks; asset.perp_ask_count = ask_count;
+        asset.perp_update_ms = state.params.now_ms;
+        hl_perps_live += 1;
+
+        let mut pool_idx = 0u8;
+        for (i, cfg) in SHADOW_POOLS.iter().enumerate() {
+            if cfg.asset_symbol != coin || pool_idx as usize >= MAX_ETH_POOLS_PER_ASSET { continue; }
+            let pool = eth_pools_all[i];
+            if pool.active { eth_pools_live += 1; }
+            asset.eth_pools[pool_idx as usize] = pool;
+            pool_idx += 1;
+        }
+        asset.eth_pool_count = pool_idx;
+        state.add_asset(asset);
+    }
+
+    Ok(LiveCrossSnapshot { state, hl_asset_indices, eth_pools_live, hl_perps_live, fetch_ms: t0.elapsed().as_millis() as u64 })
+}
+
 pub async fn run_hl_eth_shadow(eth_rpc: &str, ticks: usize) -> Vec<ShadowTickReport> {
+    let client = match reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).user_agent("hl-mev/0.1").build() {
+        Ok(c) => c, Err(e) => { eprintln!("client err: {e}"); return Vec::new(); }
+    };
     let mut reports = Vec::new();
     for tick_idx in 0..ticks {
-        eprintln!("--- Cross-chain shadow tick {}/{} ---", tick_idx + 1, ticks);
-        let meta = match fetch_hl_meta().await { Ok(m) => m, Err(e) => { eprintln!("  HL meta: {e}"); continue; } };
-        let eth_price_usd = find_hl_asset_index(&meta, "ETH")
-            .map(|i| { let (m,_,_) = extract_asset_ctx(&meta, i); if m > 0.0 { m } else { 3500.0 } })
-            .unwrap_or(3500.0);
-        let mut state = CrossChainState::new_boxed();
-        state.params.eth_price_usd = eth_price_usd;
-        state.params.eth_gas_price_gwei = 20.0;
-        state.params.now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-        let (mut hl_perps_live, mut eth_pools_live) = (0u16, 0u16);
-        for &coin in HL_PERP_COINS {
-            let hl_idx = match find_hl_asset_index(&meta, coin) { Some(i) => i, None => { eprintln!("  {coin}: not found"); continue; } };
-            let (mark, oracle, funding) = extract_asset_ctx(&meta, hl_idx);
-            if mark <= 0.0 { continue; }
-            let book = match fetch_hl_l2(coin).await { Ok(b) => b, Err(e) => { eprintln!("  {coin} l2: {e}"); continue; } };
-            let (bids, bid_count) = parse_l2_levels(&book, 0);
-            let (asks, ask_count) = parse_l2_levels(&book, 1);
-            let mut asset = CrossAsset::default();
-            asset.set_symbol(coin.as_bytes()); asset.active = true; asset.has_perp = true;
-            asset.perp_taker_fee_bps = HYPERCORE_TAKER_FEE_BPS;
-            asset.perp_mark_px = mark; asset.perp_oracle_px = oracle; asset.perp_funding_rate_8h_bps = funding;
-            asset.perp_bids = bids; asset.perp_bid_count = bid_count;
-            asset.perp_asks = asks; asset.perp_ask_count = ask_count;
-            asset.perp_update_ms = state.params.now_ms; hl_perps_live += 1;
-            let mut pool_idx = 0u8;
-            for cfg in SHADOW_POOLS {
-                if cfg.asset_symbol != coin || pool_idx as usize >= MAX_ETH_POOLS_PER_ASSET { continue; }
-                let pool = fetch_pool_state(eth_rpc, cfg, eth_price_usd).await;
-                if pool.active { eth_pools_live += 1; }
-                asset.eth_pools[pool_idx as usize] = pool; pool_idx += 1;
-            }
-            asset.eth_pool_count = pool_idx; state.add_asset(asset);
-        }
+        let snap = match fetch_live_cross_state(&client, eth_rpc).await {
+            Ok(s) => s, Err(e) => { eprintln!("tick {} err: {e}", tick_idx + 1); continue; }
+        };
         let mut output = CrossChainOutput::default();
-        planner::scan_all(&state, &mut output);
+        planner::scan_all(&snap.state, &mut output);
         let mut best = CrossPlan::default();
         for pi in 0..output.plan_count {
             if output.plans[pi].net_profit_usd > best.net_profit_usd { best = output.plans[pi]; }
         }
-        let best_sym = if (best.asset_idx as usize) < state.asset_count as usize {
-            state.assets[best.asset_idx as usize].symbol } else { [0u8; 8] };
-        let best_dir_str = match best.direction {
-            CrossDirection::BuyEthSellHl => "buy_eth_sell_hl",
-            CrossDirection::SellEthBuyHl => "sell_eth_buy_hl",
-        };
-        println!("tick={} assets={} eth_pools={} hl_perps={} opps={} scan_us={}",
-            tick_idx+1, output.assets_scanned, eth_pools_live, hl_perps_live, output.plan_count, output.scan_time_us);
+        let best_sym = if (best.asset_idx as usize) < snap.state.asset_count as usize {
+            snap.state.assets[best.asset_idx as usize].symbol } else { [0u8; 8] };
+        let best_dir_str = match best.direction { CrossDirection::BuyEthSellHl => "buy_eth_sell_hl", CrossDirection::SellEthBuyHl => "sell_eth_buy_hl" };
+        println!("tick={} assets={} eth_pools={} hl_perps={} opps={} gas={:.2}gwei fetch={}ms scan={}us",
+            tick_idx + 1, output.assets_scanned, snap.eth_pools_live, snap.hl_perps_live, output.plan_count,
+            snap.state.params.eth_gas_price_gwei, snap.fetch_ms, output.scan_time_us);
 
-        // Collect ALL spreads (even when net profit <= 0) for top-3 closest display
-        let mut all_spreads: Vec<(f64, String, &str)> = Vec::new();
-        for ai in 0..state.asset_count as usize {
-            let asset = &state.assets[ai];
-            if !asset.active || !asset.has_perp || asset.perp_bid_count == 0 || asset.perp_ask_count == 0 {
-                continue;
-            }
-            let hl_mid = (asset.perp_bids[0].px + asset.perp_asks[0].px) / 2.0;
+        let mut all_spreads: Vec<(f64, f64, String, &str)> = Vec::new();
+        for ai in 0..snap.state.asset_count as usize {
+            let a = &snap.state.assets[ai];
+            if !a.active || !a.has_perp || a.perp_bid_count == 0 || a.perp_ask_count == 0 { continue; }
+            let hl_mid = (a.perp_bids[0].px + a.perp_asks[0].px) * 0.5;
             if hl_mid <= 0.0 { continue; }
-            for pi in 0..asset.eth_pool_count as usize {
-                let pool = &asset.eth_pools[pi];
-                if !pool.active { continue; }
-                let eth_mid = planner::eth_pool_mid_price(pool);
+            for pi in 0..a.eth_pool_count as usize {
+                let p = &a.eth_pools[pi];
+                if !p.active { continue; }
+                let eth_mid = planner::eth_pool_mid_price(p);
                 if eth_mid <= 0.0 { continue; }
-                let spread_bps = ((hl_mid - eth_mid) / eth_mid).abs() * 10_000.0;
-                let fee_label = match pool.fee_ppm {
-                    100 => "1bps", 500 => "5bps", 3000 => "30bps", 10000 => "100bps", _ => "?bps",
-                };
-                all_spreads.push((spread_bps, asset.symbol_str().to_string(), fee_label));
+                let gross_bps = ((hl_mid - eth_mid) / eth_mid).abs() * 10_000.0;
+                let fee_bps = p.fee_ppm as f64 / 100.0 + a.perp_taker_fee_bps;
+                let net_edge_bps = gross_bps - fee_bps;
+                let fl = match p.fee_ppm { 100 => "1bps", 500 => "5bps", 3000 => "30bps", 10000 => "100bps", _ => "?bps" };
+                all_spreads.push((net_edge_bps, gross_bps, a.symbol_str().to_string(), fl));
             }
         }
-        // Sort by absolute spread ascending (tightest first)
-        all_spreads.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let top_n = all_spreads.len().min(3);
-        if top_n > 0 {
-            println!("  top-{} closest spreads:", top_n);
-            for i in 0..top_n {
-                let (bps, sym, fee_tier) = &all_spreads[i];
-                println!("    {}: {:.2}bps (pool fee={})", sym, bps, fee_tier);
-            }
+        all_spreads.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        println!("  top-5 net spreads (gross - pool_fee - hl_taker):");
+        for (net_bps, gross_bps, sym, fl) in all_spreads.iter().take(5) {
+            println!("    {sym:7}: net={net_bps:+.2}bps (gross={gross_bps:.2}bps, pool={fl})");
         }
-
         for pi in 0..output.plan_count {
             let p = &output.plans[pi];
-            let ai = p.asset_idx as usize;
-            let sym = if ai < state.asset_count as usize { state.assets[ai].symbol_str() } else { "?" };
+            let sym = if (p.asset_idx as usize) < snap.state.asset_count as usize { snap.state.assets[p.asset_idx as usize].symbol_str() } else { "?" };
             let dir = match p.direction { CrossDirection::BuyEthSellHl => "buy_eth->sell_hl", CrossDirection::SellEthBuyHl => "sell_eth->buy_hl" };
             let mode = match p.mode { CrossMode::DeltaNeutral => "delta_neutral", CrossMode::BridgeSpot => "bridge_spot" };
-            println!("  {} {} {} spread={:.1}bps size={:.4} net=${:.2} gas=${:.2} hl_fee=${:.2} titan=${:.2}",
-                sym, mode, dir, p.gross_spread_bps, p.optimal_size_base, p.net_profit_usd, p.eth_gas_usd, p.hl_fee_usd, p.titan_bid_usd);
+            println!("  OPP {sym} {mode} {dir} spread={:.1}bps size={:.4} net=${:.2} gas=${:.2} hl_fee=${:.2}",
+                p.gross_spread_bps, p.optimal_size_base, p.net_profit_usd, p.eth_gas_usd, p.hl_fee_usd);
         }
-        reports.push(ShadowTickReport { tick: tick_idx, assets_scanned: output.assets_scanned,
-            opportunities_found: output.plan_count, best_spread_bps: best.gross_spread_bps,
-            best_net_profit_usd: best.net_profit_usd, best_asset: best_sym, best_direction: best_dir_str,
-            scan_time_us: output.scan_time_us, eth_pools_live, hl_perps_live });
-        if tick_idx + 1 < ticks { tokio::time::sleep(std::time::Duration::from_millis(1000)).await; }
+        reports.push(ShadowTickReport {
+            tick: tick_idx, assets_scanned: output.assets_scanned, opportunities_found: output.plan_count,
+            best_spread_bps: best.gross_spread_bps, best_net_profit_usd: best.net_profit_usd,
+            best_asset: best_sym, best_direction: best_dir_str, scan_time_us: output.scan_time_us,
+            eth_pools_live: snap.eth_pools_live, hl_perps_live: snap.hl_perps_live,
+        });
+        if tick_idx + 1 < ticks { tokio::time::sleep(std::time::Duration::from_millis(800)).await; }
     }
-    let total_opps: usize = reports.iter().map(|r| r.opportunities_found).sum();
-    let hit_rate = if reports.is_empty() { 0.0 } else { reports.iter().filter(|r| r.opportunities_found > 0).count() as f64 / reports.len() as f64 * 100.0 };
-    let best_overall = reports.iter().map(|r| r.best_net_profit_usd).fold(0.0f64, f64::max);
-    let avg_scan = if reports.is_empty() { 0 } else { reports.iter().map(|r| r.scan_time_us).sum::<u64>() / reports.len() as u64 };
-    println!("\n=== Cross-Chain Shadow Summary ===");
-    println!("ticks: {}", reports.len());
-    println!("total_opportunities: {total_opps}");
-    println!("hit_rate: {hit_rate:.1}%");
-    println!("best_net_profit_usd: ${best_overall:.2}");
-    println!("avg_scan_us: {avg_scan}");
     reports
 }

@@ -27,6 +27,7 @@ const L1READ_BLOCK_NUM: Address = address!("0x0000000000000000000000000000000000
 const L1READ_BBO: Address = address!("0x000000000000000000000000000000000000080e");
 const CORE_WRITER: Address = address!("0x3333333333333333333333333333333333333333");
 const WHYPE: Address = address!("0x5555555555555555555555555555555555555555");
+const USDC: Address = address!("0xb88339cb7199b77e23db6e890353e22632ba630f");
 
 const ARB_JSON: &str = include_str!("../../../contracts/out/FlashArbHL.json");
 const MOCKS_JSON: &str = include_str!("../../../contracts/out/MocksHL.json");
@@ -86,7 +87,8 @@ impl Sim {
 
         let whype_code = code_of(&mocks["MockToken"], "deployedBytecode");
         assert!(!whype_code.is_empty(), "MockToken has no runtime code");
-        db.insert_account_info(&WHYPE, AccountInfo::default().with_code(Bytecode::new_legacy(whype_code)));
+        db.insert_account_info(&WHYPE, AccountInfo::default().with_code(Bytecode::new_legacy(whype_code.clone())));
+        db.insert_account_info(&USDC, AccountInfo::default().with_code(Bytecode::new_legacy(whype_code)));
 
         if let Some(_l1_code) = mocks.get("MockL1Read").and_then(|v| v.get("deployedBytecode")) {
             let code = code_of(&mocks["MockL1Read"], "deployedBytecode");
@@ -207,6 +209,46 @@ impl Sim {
         self.ok(SEARCHER, t0, mintCall { to: pool, amount: e18(100_000) }.abi_encode(), U256::ZERO);
         self.ok(SEARCHER, t1, mintCall { to: pool, amount: e18(100_000) }.abi_encode(), U256::ZERO);
         pool
+    }
+
+    pub fn deploy_algebra_pool(&mut self, t0: Address, t1: Address, rate: i128) -> Address {
+        let mocks: serde_json::Value = serde_json::from_str(MOCKS_JSON).expect("mocks json");
+        let code = code_of(&mocks["MockAlgebraPool"], "bytecode");
+        let mut initcode = code.to_vec();
+        let args = Self::encode_args(&[
+            U256::from_be_slice(t0.as_slice()),
+            U256::from_be_slice(t1.as_slice()),
+            U256::from(rate as u128),
+        ]);
+        initcode.extend_from_slice(&args);
+        let pool = self.deploy_code(SEARCHER, Bytes::from(initcode));
+        self.ok(SEARCHER, t0, mintCall { to: pool, amount: e18(100_000) }.abi_encode(), U256::ZERO);
+        self.ok(SEARCHER, t1, mintCall { to: pool, amount: e18(100_000) }.abi_encode(), U256::ZERO);
+        pool
+    }
+
+    pub fn deploy_morpho(&mut self, token: Address, liquidity: U256) -> Address {
+        let mocks: serde_json::Value = serde_json::from_str(MOCKS_JSON).expect("mocks json");
+        let code = code_of(&mocks["MockMorphoBlue"], "bytecode");
+        let lender = self.deploy_code(SEARCHER, code);
+        self.ok(SEARCHER, token, mintCall { to: lender, amount: liquidity }.abi_encode(), U256::ZERO);
+        lender
+    }
+
+    pub fn deploy_hyperlend(&mut self, token: Address, liquidity: U256) -> Address {
+        let mocks: serde_json::Value = serde_json::from_str(MOCKS_JSON).expect("mocks json");
+        let code = code_of(&mocks["MockHyperLend"], "bytecode");
+        let lender = self.deploy_code(SEARCHER, code);
+        self.ok(SEARCHER, token, mintCall { to: lender, amount: liquidity }.abi_encode(), U256::ZERO);
+        lender
+    }
+
+    pub fn drain_arb(&mut self, token: Address) {
+        let bal = self.balance(token, self.arb);
+        if !bal.is_zero() {
+            let cd = crate::venues::encode::encode_rescue(token, SEARCHER, bal);
+            self.ok(SEARCHER, self.arb, cd, U256::ZERO);
+        }
     }
 
     pub fn balance(&mut self, token: Address, who: Address) -> U256 {
@@ -447,4 +489,171 @@ mod tests {
         assert!(!r_bad.status, "non-system target must revert");
         assert_eq!(&r_bad.output[..4], &BadSystemAddress::SELECTOR);
     }
+
+    #[test]
+    fn flash_morpho_zero_upfront_balance_profits() {
+        let mut sim = Sim::new();
+        sim.drain_arb(WHYPE);
+        assert_eq!(sim.balance(WHYPE, sim.arb), U256::ZERO, "must start with 0 WHYPE");
+
+        let morpho = sim.deploy_morpho(WHYPE, e18(50_000));
+        let p_a = sim.deploy_v3_pool(WHYPE, USDC, 500, 1_050_000_000_000_000_000);
+        let p_b = sim.deploy_v3_pool(WHYPE, USDC, 500, 1_000_000_000_000_000_000);
+
+        let steps = vec![
+            (1u8, p_a, WHYPE, USDC, true, 500u32, U256::ZERO, vec![]),
+            (1u8, p_b, USDC, WHYPE, false, 500u32, U256::ZERO, vec![]),
+        ];
+        let cd = encode::encode_execute_flash(
+            encode::FlashSource::MorphoBlue,
+            morpho,
+            WHYPE,
+            e18(100),
+            e18(4),
+            encode::FullL1Guard::default(),
+            &steps,
+        );
+        let r = sim.run(&cd);
+        assert!(r.status, "Morpho flash arb failed: 0x{}", alloy_primitives::hex::encode(&r.output));
+        assert_eq!(sim.balance(WHYPE, sim.arb), e18(5), "exact 5 WHYPE net profit with 0 bps fee");
+        assert_eq!(sim.balance(WHYPE, morpho), e18(50_000), "Morpho fully repaid");
+    }
+
+    #[test]
+    fn flash_hyperlend_4bps_fee_profits_and_reverts_when_under_fee() {
+        let mut sim = Sim::new();
+        sim.drain_arb(WHYPE);
+        assert_eq!(sim.balance(WHYPE, sim.arb), U256::ZERO);
+
+        let hl = sim.deploy_hyperlend(WHYPE, e18(50_000));
+        let p_a = sim.deploy_v3_pool(WHYPE, USDC, 500, 1_010_000_000_000_000_000);
+        let p_b = sim.deploy_v3_pool(WHYPE, USDC, 500, 1_000_000_000_000_000_000);
+        let steps = vec![
+            (1u8, p_a, WHYPE, USDC, true, 500u32, U256::ZERO, vec![]),
+            (1u8, p_b, USDC, WHYPE, false, 500u32, U256::ZERO, vec![]),
+        ];
+        let cd = encode::encode_execute_flash(
+            encode::FlashSource::HyperLend,
+            hl,
+            WHYPE,
+            e18(100),
+            U256::from(900_000_000_000_000_000u128),
+            encode::FullL1Guard::default(),
+            &steps,
+        );
+        let r = sim.run(&cd);
+        assert!(r.status, "HyperLend flash arb failed: 0x{}", alloy_primitives::hex::encode(&r.output));
+        let expected_profit = e18(1) - encode::flash_fee_wei(encode::FlashSource::HyperLend, e18(100));
+        assert_eq!(sim.balance(WHYPE, sim.arb), expected_profit);
+        assert_eq!(sim.balance(WHYPE, hl), e18(50_000) + encode::flash_fee_wei(encode::FlashSource::HyperLend, e18(100)));
+
+        let p_tiny = sim.deploy_v3_pool(WHYPE, USDC, 500, 1_000_200_000_000_000_000);
+        let steps_tiny = vec![
+            (1u8, p_tiny, WHYPE, USDC, true, 500u32, U256::ZERO, vec![]),
+            (1u8, p_b, USDC, WHYPE, false, 500u32, U256::ZERO, vec![]),
+        ];
+        let cd_tiny = encode::encode_execute_flash(
+            encode::FlashSource::HyperLend,
+            hl,
+            WHYPE,
+            e18(100),
+            U256::from(1u64),
+            encode::FullL1Guard::default(),
+            &steps_tiny,
+        );
+        let r_tiny = sim.run(&cd_tiny);
+        assert!(!r_tiny.status, "arb smaller than HyperLend 4bps fee must revert");
+    }
+
+    #[test]
+    fn flash_callback_v3_and_algebra_zero_upfront_balance() {
+        let mut sim = Sim::new();
+        sim.drain_arb(WHYPE);
+        assert_eq!(sim.balance(WHYPE, sim.arb), U256::ZERO);
+
+        let p_a = sim.deploy_v3_pool(WHYPE, USDC, 500, 1_040_000_000_000_000_000);
+        let p_b = sim.deploy_v3_pool(WHYPE, USDC, 500, 1_000_000_000_000_000_000);
+        let steps = vec![
+            (1u8, p_a, WHYPE, USDC, true, 500u32, U256::ZERO, vec![]),
+            (1u8, p_b, USDC, WHYPE, false, 500u32, U256::ZERO, vec![]),
+        ];
+        let cd = encode::encode_execute_flash(
+            encode::FlashSource::CallbackV3,
+            Address::ZERO,
+            WHYPE,
+            e18(50),
+            e18(1),
+            encode::FullL1Guard::default(),
+            &steps,
+        );
+        let r = sim.run(&cd);
+        assert!(r.status, "CallbackV3 flash swap failed: 0x{}", alloy_primitives::hex::encode(&r.output));
+        assert_eq!(sim.balance(WHYPE, sim.arb), e18(2));
+
+        sim.drain_arb(WHYPE);
+        let alg = sim.deploy_algebra_pool(WHYPE, USDC, 1_030_000_000_000_000_000);
+        let steps_alg = vec![
+            (2u8, alg, WHYPE, USDC, true, 0u32, U256::ZERO, vec![]),
+            (1u8, p_b, USDC, WHYPE, false, 500u32, U256::ZERO, vec![]),
+        ];
+        let cd_alg = encode::encode_execute_flash(
+            encode::FlashSource::CallbackV3,
+            Address::ZERO,
+            WHYPE,
+            e18(100),
+            e18(2),
+            encode::FullL1Guard::default(),
+            &steps_alg,
+        );
+        let r_alg = sim.run(&cd_alg);
+        assert!(r_alg.status, "Algebra CallbackV3 flash swap failed: 0x{}", alloy_primitives::hex::encode(&r_alg.output));
+        assert_eq!(sim.balance(WHYPE, sim.arb), e18(3));
+    }
+
+    #[test]
+    fn flash_callback_v2_zero_upfront_balance() {
+        let mut sim = Sim::new();
+        sim.drain_arb(WHYPE);
+        assert_eq!(sim.balance(WHYPE, sim.arb), U256::ZERO);
+
+        let pair_a = sim.deploy_v2_pair(WHYPE, USDC, 1_000_000_000_000_000_000_000u128, 1_200_000_000_000_000_000_000u128);
+        let pair_b = sim.deploy_v2_pair(WHYPE, USDC, 1_000_000_000_000_000_000_000u128, 1_000_000_000_000_000_000_000u128);
+        let steps = vec![
+            (0u8, pair_a, WHYPE, USDC, true, 3000u32, U256::ZERO, vec![]),
+            (0u8, pair_b, USDC, WHYPE, false, 3000u32, U256::ZERO, vec![]),
+        ];
+        let cd = encode::encode_execute_flash(
+            encode::FlashSource::CallbackV2,
+            Address::ZERO,
+            WHYPE,
+            e18(10),
+            U256::from(1u64),
+            encode::FullL1Guard::default(),
+            &steps,
+        );
+        let r = sim.run(&cd);
+        assert!(r.status, "CallbackV2 flash swap failed: 0x{}", alloy_primitives::hex::encode(&r.output));
+        let profit = sim.balance(WHYPE, sim.arb);
+        assert!(profit > e18(1), "expected >1 WHYPE profit from 20% V2 spread, got {profit}");
+    }
+
+    #[test]
+    fn spoofed_flash_callbacks_all_revert_bad_caller() {
+        let mut sim = Sim::new();
+        let bad_selector = encode::BadCaller::SELECTOR;
+
+        let calls = vec![
+            encode::onMorphoFlashLoanCall { assets: e18(1), data: Bytes::new() }.abi_encode(),
+            encode::executeOperationCall { asset: WHYPE, amount: e18(1), premium: U256::ZERO, initiator: sim.arb, params: Bytes::new() }.abi_encode(),
+            encode::uniswapV3SwapCallbackCall { amount0Delta: alloy_primitives::I256::ZERO, amount1Delta: alloy_primitives::I256::ZERO, data: Bytes::new() }.abi_encode(),
+            encode::algebraSwapCallbackCall { amount0Delta: alloy_primitives::I256::ZERO, amount1Delta: alloy_primitives::I256::ZERO, data: Bytes::new() }.abi_encode(),
+            encode::uniswapV2CallCall { sender: sim.arb, amount0: e18(1), amount1: U256::ZERO, data: Bytes::new() }.abi_encode(),
+        ];
+        for cd in calls {
+            let r = sim.send(SEARCHER, sim.arb, cd, U256::ZERO);
+            assert!(!r.status, "spoofed callback must revert");
+            assert_eq!(&r.output[..4], &bad_selector, "must revert with BadCaller");
+        }
+    }
+
 }

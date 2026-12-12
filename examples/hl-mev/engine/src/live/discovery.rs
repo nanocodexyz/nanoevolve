@@ -1,0 +1,376 @@
+//! Live HyperEVM (chain 999) pool discovery & Morpho Blue / HyperLend flash-loan liquidity hydration
+//! using batched Multicall3 (0xcA11bde05977b3631167028862bE2a173976CA11) calls.
+
+use crate::graph::PoolGraph;
+use crate::limits::{MAX_POOLS, MAX_TICKS_PER_POOL, addrs};
+use crate::types::*;
+use crate::venues::encode::{FlashLiquidity, HYPERLEND_POOL_ADDR, MORPHO_BLUE_ADDR};
+use alloy_primitives::{Address, Bytes, U256, address};
+use alloy_sol_types::{SolCall, sol};
+use std::collections::HashMap;
+
+pub const MULTICALL3_ADDR: Address = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
+
+pub const CORE_FLASH_TOKENS: &[(&str, Address, u8)] = &[
+    ("WHYPE", addrs::WHYPE, 18),
+    ("USDC", addrs::USDC, 6),
+    ("USDT0", addrs::USDT0, 6),
+    ("UBTC", addrs::UBTC, 8),
+    ("UETH", addrs::UETH, 18),
+];
+
+const V3_SWAP_TOPIC_HEX: &str = "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67";
+const V2_SYNC_TOPIC_HEX: &str = "0x1c411e9a96e071241c2f21f7726b17ae89e3cab4c78be50e06c903a9fb9bc176";
+const V2_SWAP_TOPIC_HEX: &str = "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822";
+
+sol! {
+    struct Call3 {
+        address target;
+        bool allowFailure;
+        bytes callData;
+    }
+    struct Result3 {
+        bool success;
+        bytes returnData;
+    }
+    function aggregate3(Call3[] calldata calls) external payable returns (Result3[] memory returnData);
+    function token0() external view returns (address);
+    function token1() external view returns (address);
+    function fee() external view returns (uint24);
+    function slot0() external view returns (uint160 sqrtPriceX96, int24 tick, uint16 observationIndex, uint16 observationCardinality, uint16 observationCardinalityNext, uint8 feeProtocol, bool unlocked);
+    function globalState() external view returns (uint160 price, int24 tick, uint16 fee, uint16 timepointIndex, uint8 communityFeeToken0, uint8 communityFeeToken1, bool unlocked);
+    function liquidity() external view returns (uint128);
+    function tickSpacing() external view returns (int24);
+    function getReserves() external view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast);
+    function decimals() external view returns (uint8);
+    function symbol() external view returns (string);
+    function balanceOf(address who) external view returns (uint256);
+    function getReserveData(address asset) external view returns (
+        uint256 configuration, uint128 liquidityIndex, uint128 currentLiquidityRate,
+        uint128 variableBorrowIndex, uint128 currentVariableBorrowRate, uint128 currentStableBorrowRate,
+        uint40 lastUpdateTimestamp, uint16 id, address aTokenAddress,
+        address stableDebtTokenAddress, address variableDebtTokenAddress,
+        address interestRateStrategyAddress, uint128 accruedToTreasury,
+        uint128 unbacked, uint128 isolationModeTotalDebt
+    );
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LiveFlashLiquidity {
+    pub block_number: u64,
+    pub entries: Vec<(String, Address, u8, FlashLiquidity)>,
+}
+
+impl LiveFlashLiquidity {
+    pub fn for_token(&self, token: Address) -> FlashLiquidity {
+        for (_, addr, _, liq) in &self.entries {
+            if *addr == token { return *liq; }
+        }
+        FlashLiquidity::default()
+    }
+
+    pub fn summary_line(&self) -> String {
+        let mut parts = Vec::new();
+        for (sym, _, dec, liq) in &self.entries {
+            let scale = 10f64.powi(*dec as i32);
+            let m = crate::venues::univ3::u256_to_f64(liq.morpho_available) / scale;
+            let h = crate::venues::univ3::u256_to_f64(liq.hyperlend_available) / scale;
+            if m > 0.0 || h > 0.0 {
+                parts.push(format!("{sym}(M:{m:.1},HL:{h:.1})"));
+            }
+        }
+        parts.join(" ")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DiscoveryStats {
+    pub head_block: u64,
+    pub candidate_pools: usize,
+    pub univ3_pools: usize,
+    pub algebra_pools: usize,
+    pub univ2_pools: usize,
+    pub tokens: usize,
+}
+
+pub fn build_rpc_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .user_agent("hl-mev/0.1")
+        .build()
+        .map_err(|e| format!("http client: {e}"))
+}
+
+pub async fn rpc_call(
+    client: &reqwest::Client,
+    rpc: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let body = serde_json::json!({"jsonrpc": "2.0", "method": method, "params": params, "id": 1});
+    for attempt in 0..4u64 {
+        let resp = client.post(rpc).json(&body).send().await.map_err(|e| format!("{method} net: {e}"))?;
+        let val: serde_json::Value = resp.json().await.map_err(|e| format!("{method} json: {e}"))?;
+        if let Some(err) = val.get("error") {
+            let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+            if code == -32005 && attempt < 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt + 1))).await;
+                continue;
+            }
+            return Err(format!("{method} rpc error: {err}"));
+        }
+        return val.get("result").cloned().ok_or_else(|| format!("{method}: missing result"));
+    }
+    Err(format!("{method}: exhausted rate-limit retries"))
+}
+
+pub async fn multicall3(
+    client: &reqwest::Client,
+    rpc: &str,
+    calls: Vec<Call3>,
+) -> Result<Vec<Result3>, String> {
+    if calls.is_empty() { return Ok(Vec::new()); }
+    let mut all_results = Vec::with_capacity(calls.len());
+    for chunk in calls.chunks(120) {
+        let cd = aggregate3Call { calls: chunk.to_vec() }.abi_encode();
+        let res = rpc_call(client, rpc, "eth_call", serde_json::json!([{
+            "to": format!("{MULTICALL3_ADDR:#x}"),
+            "data": format!("0x{}", alloy_primitives::hex::encode(&cd))
+        }, "latest"])).await?;
+        let hex_str = res.as_str().ok_or("multicall3: non-string result")?;
+        let raw = alloy_primitives::hex::decode(hex_str.trim_start_matches("0x"))
+            .map_err(|e| format!("multicall3 hex: {e}"))?;
+        let decoded = aggregate3Call::abi_decode_returns(&raw)
+            .map_err(|e| format!("multicall3 decode: {e}"))?;
+        all_results.extend(decoded);
+    }
+    Ok(all_results)
+}
+
+pub async fn fetch_flash_liquidity(
+    client: &reqwest::Client,
+    rpc: &str,
+    block_number: u64,
+) -> Result<LiveFlashLiquidity, String> {
+    let mut batch1 = Vec::with_capacity(CORE_FLASH_TOKENS.len() * 2);
+    for &(_, tok, _) in CORE_FLASH_TOKENS {
+        batch1.push(Call3 { target: tok, allowFailure: true, callData: Bytes::from(balanceOfCall { who: MORPHO_BLUE_ADDR }.abi_encode()) });
+        batch1.push(Call3 { target: HYPERLEND_POOL_ADDR, allowFailure: true, callData: Bytes::from(getReserveDataCall { asset: tok }.abi_encode()) });
+    }
+    let res1 = multicall3(client, rpc, batch1).await?;
+
+    let mut morpho_bals = vec![U256::ZERO; CORE_FLASH_TOKENS.len()];
+    let mut batch2 = Vec::new();
+    let mut batch2_idx = Vec::new();
+
+    for i in 0..CORE_FLASH_TOKENS.len() {
+        let r_m = &res1[i * 2];
+        if r_m.success && r_m.returnData.len() >= 32 {
+            morpho_bals[i] = U256::from_be_slice(&r_m.returnData[..32]);
+        }
+        let r_h = &res1[i * 2 + 1];
+        if r_h.success && r_h.returnData.len() >= 9 * 32 {
+            let atok = Address::from_slice(&r_h.returnData[8 * 32 + 12..9 * 32]);
+            if atok != Address::ZERO {
+                batch2.push(Call3 { target: CORE_FLASH_TOKENS[i].1, allowFailure: true, callData: Bytes::from(balanceOfCall { who: atok }.abi_encode()) });
+                batch2_idx.push(i);
+            }
+        }
+    }
+
+    let mut hl_bals = vec![U256::ZERO; CORE_FLASH_TOKENS.len()];
+    if !batch2.is_empty() {
+        let res2 = multicall3(client, rpc, batch2).await?;
+        for (j, r) in res2.iter().enumerate() {
+            if r.success && r.returnData.len() >= 32 {
+                hl_bals[batch2_idx[j]] = U256::from_be_slice(&r.returnData[..32]);
+            }
+        }
+    }
+
+    let mut entries = Vec::with_capacity(CORE_FLASH_TOKENS.len());
+    for (i, &(sym, tok, dec)) in CORE_FLASH_TOKENS.iter().enumerate() {
+        entries.push((sym.to_string(), tok, dec, FlashLiquidity { morpho_available: morpho_bals[i], hyperlend_available: hl_bals[i] }));
+    }
+    Ok(LiveFlashLiquidity { block_number, entries })
+}
+
+fn parse_symbol(data: &[u8]) -> String {
+    if let Ok(s) = symbolCall::abi_decode_returns(data) {
+        let clean: String = s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-').take(8).collect();
+        if !clean.is_empty() { return clean; }
+    }
+    if data.len() >= 32 {
+        let raw: String = data[..32].iter().copied().take_while(|&b| b != 0).map(|b| b as char).filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+        if !raw.is_empty() { return raw; }
+    }
+    "UNK".to_string()
+}
+
+fn parse_i24_word(word: &[u8]) -> i32 {
+    if word.len() < 32 { return 0; }
+    let mut b = [0u8; 4];
+    b.copy_from_slice(&word[28..32]);
+    i32::from_be_bytes(b)
+}
+
+pub async fn discover_live_graph(
+    client: &reqwest::Client,
+    rpc: &str,
+    lookback_blocks: u64,
+    max_pools: usize,
+) -> Result<(Box<PoolGraph>, LiveFlashLiquidity, DiscoveryStats), String> {
+    let head_val = rpc_call(client, rpc, "eth_blockNumber", serde_json::json!([])).await?;
+    let head_hex = head_val.as_str().ok_or("eth_blockNumber: non-string")?;
+    let head = u64::from_str_radix(head_hex.trim_start_matches("0x"), 16).map_err(|e| format!("block hex: {e}"))?;
+
+    let start = head.saturating_sub(lookback_blocks.max(1));
+    let mut activity: HashMap<Address, u32> = HashMap::new();
+    let chunk_size = 35u64;
+    let mut from = start;
+    while from <= head {
+        let to = (from + chunk_size - 1).min(head);
+        let filter = serde_json::json!([{"fromBlock": format!("0x{from:x}"), "toBlock": format!("0x{to:x}"), "topics": [[V3_SWAP_TOPIC_HEX, V2_SYNC_TOPIC_HEX, V2_SWAP_TOPIC_HEX]]}]);
+        if let Ok(logs_val) = rpc_call(client, rpc, "eth_getLogs", filter).await {
+            if let Some(arr) = logs_val.as_array() {
+                for l in arr {
+                    if let Some(a) = l.get("address").and_then(|v| v.as_str()) {
+                        if let Ok(addr) = a.parse::<Address>() {
+                            *activity.entry(addr).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+        from = to + 1; if from <= head { tokio::time::sleep(std::time::Duration::from_millis(250)).await; }
+    }
+
+    let mut ranked: Vec<(Address, u32)> = activity.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.truncate(max_pools.min(MAX_POOLS));
+
+    let flash_liq = fetch_flash_liquidity(client, rpc, head).await.unwrap_or_default();
+    let mut graph = PoolGraph::new_boxed();
+    for &(sym, tok, dec) in CORE_FLASH_TOKENS {
+        graph.add_token(tok, dec, sym.as_bytes());
+    }
+    let mut stats = DiscoveryStats { head_block: head, candidate_pools: ranked.len(), ..DiscoveryStats::default() };
+    if ranked.is_empty() { stats.tokens = graph.token_count; return Ok((graph, flash_liq, stats)); }
+
+    let t0_cd = Bytes::from(token0Call {}.abi_encode());
+    let t1_cd = Bytes::from(token1Call {}.abi_encode());
+    let fee_cd = Bytes::from(feeCall {}.abi_encode());
+    let slot0_cd = Bytes::from(slot0Call {}.abi_encode());
+    let gs_cd = Bytes::from(globalStateCall {}.abi_encode());
+    let liq_cd = Bytes::from(liquidityCall {}.abi_encode());
+    let ts_cd = Bytes::from(tickSpacingCall {}.abi_encode());
+    let res_cd = Bytes::from(getReservesCall {}.abi_encode());
+
+    let mut pool_calls = Vec::with_capacity(ranked.len() * 8);
+    for &(pool, _) in &ranked {
+        for cd in [&t0_cd, &t1_cd, &fee_cd, &slot0_cd, &gs_cd, &liq_cd, &ts_cd, &res_cd] {
+            pool_calls.push(Call3 { target: pool, allowFailure: true, callData: cd.clone() });
+        }
+    }
+    let pool_res = multicall3(client, rpc, pool_calls).await?;
+
+    struct RawPool { addr: Address, t0: Address, t1: Address, data: PoolData }
+    let mut raw_pools = Vec::new();
+    let mut unknown_tokens = Vec::new();
+    let mut seen_tok: HashMap<Address, bool> = HashMap::new();
+    for &(_, tok, _) in CORE_FLASH_TOKENS { seen_tok.insert(tok, true); }
+
+    for (i, &(pool_addr, _)) in ranked.iter().enumerate() {
+        let base = i * 8;
+        let r_t0 = &pool_res[base];
+        let r_t1 = &pool_res[base + 1];
+        if !r_t0.success || r_t0.returnData.len() < 32 || !r_t1.success || r_t1.returnData.len() < 32 { continue; }
+        let t0 = Address::from_slice(&r_t0.returnData[12..32]);
+        let t1 = Address::from_slice(&r_t1.returnData[12..32]);
+        if t0 == Address::ZERO || t1 == Address::ZERO || t0 == t1 { continue; }
+        let (r_fee, r_slot0, r_gs, r_liq, r_ts, r_res) = (&pool_res[base+2], &pool_res[base+3], &pool_res[base+4], &pool_res[base+5], &pool_res[base+6], &pool_res[base+7]);
+
+        let parsed = if r_slot0.success && r_slot0.returnData.len() >= 64 && r_liq.success && r_liq.returnData.len() >= 32 {
+            let sqrt_px = U256::from_be_slice(&r_slot0.returnData[0..32]);
+            let tick = parse_i24_word(&r_slot0.returnData[32..64]);
+            let liq = U256::from_be_slice(&r_liq.returnData[0..32]).to::<u128>();
+            let fee = if r_fee.success && r_fee.returnData.len() >= 32 { U256::from_be_slice(&r_fee.returnData[0..32]).to::<u32>() } else { 3000 };
+            let ts = if r_ts.success && r_ts.returnData.len() >= 32 { parse_i24_word(&r_ts.returnData[0..32]).max(1) } else { 60 };
+            if !sqrt_px.is_zero() && liq > 0 && fee < 1_000_000 {
+                stats.univ3_pools += 1;
+                Some(PoolData::UniV3(UniV3State { sqrt_price_x96: sqrt_px, liquidity: liq, tick, fee_ppm: fee, tick_spacing: ts, tick_count: 0, ticks: [TickEntry::default(); MAX_TICKS_PER_POOL] }))
+            } else { None }
+        } else if r_gs.success && r_gs.returnData.len() >= 96 && r_liq.success && r_liq.returnData.len() >= 32 {
+            let sqrt_px = U256::from_be_slice(&r_gs.returnData[0..32]);
+            let tick = parse_i24_word(&r_gs.returnData[32..64]);
+            let dyn_fee = U256::from_be_slice(&r_gs.returnData[64..96]).to::<u32>();
+            let liq = U256::from_be_slice(&r_liq.returnData[0..32]).to::<u128>();
+            let ts = if r_ts.success && r_ts.returnData.len() >= 32 { parse_i24_word(&r_ts.returnData[0..32]).max(1) } else { 60 };
+            if !sqrt_px.is_zero() && liq > 0 && dyn_fee < 1_000_000 {
+                stats.algebra_pools += 1;
+                Some(PoolData::AlgebraV3(AlgebraV3State { v3: UniV3State { sqrt_price_x96: sqrt_px, liquidity: liq, tick, fee_ppm: dyn_fee, tick_spacing: ts, tick_count: 0, ticks: [TickEntry::default(); MAX_TICKS_PER_POOL] }, dynamic_fee_ppm: dyn_fee }))
+            } else { None }
+        } else if r_res.success && r_res.returnData.len() >= 64 {
+            let r0 = U256::from_be_slice(&r_res.returnData[0..32]).to::<u128>();
+            let r1 = U256::from_be_slice(&r_res.returnData[32..64]).to::<u128>();
+            if r0 > 0 && r1 > 0 {
+                stats.univ2_pools += 1;
+                Some(PoolData::UniV2(UniV2State { reserve0: r0, reserve1: r1, fee_ppm: 3000 }))
+            } else { None }
+        } else { None };
+
+        if let Some(data) = parsed {
+            for tok in [t0, t1] {
+                if seen_tok.insert(tok, true).is_none() { unknown_tokens.push(tok); }
+            }
+            raw_pools.push(RawPool { addr: pool_addr, t0, t1, data });
+        }
+    }
+
+    if !unknown_tokens.is_empty() {
+        let dec_cd = Bytes::from(decimalsCall {}.abi_encode());
+        let sym_cd = Bytes::from(symbolCall {}.abi_encode());
+        let mut tcalls = Vec::with_capacity(unknown_tokens.len() * 2);
+        for &tok in &unknown_tokens {
+            tcalls.push(Call3 { target: tok, allowFailure: true, callData: dec_cd.clone() });
+            tcalls.push(Call3 { target: tok, allowFailure: true, callData: sym_cd.clone() });
+        }
+        if let Ok(tres) = multicall3(client, rpc, tcalls).await {
+            for (i, &tok) in unknown_tokens.iter().enumerate() {
+                if graph.token_count >= crate::limits::MAX_TOKENS { break; }
+                let dec = if tres[i * 2].success && tres[i * 2].returnData.len() >= 32 { U256::from_be_slice(&tres[i * 2].returnData[..32]).to::<u8>().min(36) } else { 18 };
+                let sym = if tres[i * 2 + 1].success { parse_symbol(&tres[i * 2 + 1].returnData) } else { "UNK".to_string() };
+                graph.add_token(tok, dec, sym.as_bytes());
+            }
+        }
+    }
+
+    for rp in raw_pools {
+        if graph.pool_count >= MAX_POOLS { break; }
+        let Some(tid0) = graph.find_token(rp.t0) else { continue };
+        let Some(tid1) = graph.find_token(rp.t1) else { continue };
+        graph.add_pool(PoolEntry { address: rp.addr, token0: tid0, token1: tid1, data: rp.data });
+    }
+    stats.tokens = graph.token_count;
+    Ok((graph, flash_liq, stats))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn flash_liquidity_lookup_and_summary() {
+        let fl = LiveFlashLiquidity {
+            block_number: 53_657_000,
+            entries: vec![("WHYPE".into(), addrs::WHYPE, 18, FlashLiquidity { morpho_available: U256::from(100_000_000_000_000_000_000u128), hyperlend_available: U256::from(200_000_000_000_000_000_000u128) })],
+        };
+        assert_eq!(fl.for_token(addrs::WHYPE).morpho_available, U256::from(100_000_000_000_000_000_000u128));
+        assert!(fl.summary_line().contains("WHYPE(M:100.0,HL:200.0)"));
+        assert_eq!(fl.for_token(Address::ZERO).morpho_available, U256::ZERO);
+    }
+    #[test]
+    fn multicall3_encodes_cleanly() {
+        let cd = aggregate3Call { calls: vec![Call3 { target: addrs::WHYPE, allowFailure: true, callData: Bytes::from(balanceOfCall { who: MORPHO_BLUE_ADDR }.abi_encode()) }] }.abi_encode();
+        assert!(cd.len() > 64);
+    }
+}

@@ -2,6 +2,9 @@
 //! Fetches real live blocks, real HyperCore L2 orderbooks, applies real Swap/Sync logs,
 //! runs HybridMath planning, and writes real ShadowBlockMetric JSONL.
 
+pub mod discovery;
+pub mod executor;
+
 use crate::graph::PoolGraph;
 use crate::limits::*;
 use crate::strategy::{SearchArena, StrategyParams, fast_math::HybridMath};
@@ -89,7 +92,7 @@ async fn fetch_l2_book(coin: &str) -> Result<serde_json::Value, String> {
 }
 
 /// Apply receipt logs (Swap/Sync) to the pool graph.
-fn apply_receipt_logs(graph: &mut PoolGraph, receipts: &serde_json::Value) {
+pub(crate) fn apply_receipt_logs(graph: &mut PoolGraph, receipts: &serde_json::Value) {
     let receipts_arr = match receipts.as_array() {
         Some(a) => a,
         None => return,

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-/// @title FlashArbHL — HyperEVM (chain 999) atomic arbitrage executor
-/// @notice Supports UniV2/Solidly, UniV3/AlgebraV3, ERC-4626, HIP-1 system-address bridge,
-///         HIP-3 CoreWriter v1 (perp orders + USD class transfer + spot send), and full
-///         L1Read precompile guards (0x0807 oraclePx, 0x0808 spotPx, 0x0809 blockNum, 0x080e bbo).
+/// @title FlashArbHL — HyperEVM (chain 999) atomic arbitrage executor with multi-source FlashLoans
+/// @notice Supports Morpho Blue (0 bps), HyperLend Aave V3 (4 bps), UniV3/AlgebraV3 callback flash swaps (0 bps),
+///         UniV2 callback flash swaps (0 bps), and self-funded execution across UniV2/Solidly, UniV3/AlgebraV3,
+///         ERC-4626, HIP-1 bridge, HIP-3 CoreWriter v1, and full L1Read precompile guards (0x0807-0x080e).
 ///         Owner-only, strict profit guard, Solar-compiled.
 
 interface IERC20 {
@@ -36,6 +36,20 @@ interface ICoreWriter {
     function sendRawAction(bytes calldata data) external;
 }
 
+interface IMorphoBlue {
+    function flashLoan(address token, uint256 assets, bytes calldata data) external;
+}
+
+interface IHyperLendPool {
+    function flashLoanSimple(
+        address receiverAddress,
+        address asset,
+        uint256 amount,
+        bytes calldata params,
+        uint16 referralCode
+    ) external;
+}
+
 /// @dev L1Read precompile addresses on HyperEVM (chain 999).
 address constant L1READ_ORACLE_PX  = address(0x0807);
 address constant L1READ_SPOT_PX    = address(0x0808);
@@ -48,42 +62,52 @@ address constant CORE_WRITER = 0x3333333333333333333333333333333333333333;
 /// @dev Native HYPE HyperCore bridge system address.
 address constant HYPE_SYSTEM_ADDR = 0x2222222222222222222222222222222222222222;
 
+/// @dev Verified HyperEVM (chain 999) flash-loan lender addresses.
+address constant MORPHO_BLUE    = 0x68e37dE8d93d3496ae143F2E900490f6280C57cD;
+address constant HYPERLEND_POOL = 0x00A89d7a5A02160f20150EbEA7a2b5E4879A1A8b;
+
+/// @dev Flash-loan source identifiers.
+uint8 constant FLASH_SELF        = 0;
+uint8 constant FLASH_MORPHO      = 1;
+uint8 constant FLASH_HYPERLEND   = 2;
+uint8 constant FLASH_CALLBACK_V3 = 3;
+uint8 constant FLASH_CALLBACK_V2 = 4;
+
 /// @dev CoreWriter v1 encoding version and action IDs.
 uint8  constant CORE_WRITER_VERSION       = 1;
-uint24 constant ACTION_LIMIT_ORDER        = 1; // Spot, HIP-2, native perp, HIP-3 perp (asset >= 100000), HIP-4
-uint24 constant ACTION_SPOT_SEND          = 6; // HyperCore spot token transfer
-uint24 constant ACTION_USD_CLASS_TRANSFER = 7; // USDC transfer between Spot <-> Perp / HIP-3 DEX margin
+uint24 constant ACTION_LIMIT_ORDER        = 1;
+uint24 constant ACTION_SPOT_SEND          = 6;
+uint24 constant ACTION_USD_CLASS_TRANSFER = 7;
 
-uint160 constant MIN_SQRT_RATIO_PLUS_ONE = 4295128740;
+uint160 constant MIN_SQRT_RATIO_PLUS_ONE  = 4295128740;
 uint160 constant MAX_SQRT_RATIO_MINUS_ONE = 1461446703485210103287273052203988822378723970341;
 
 uint256 constant MAX_STEPS = 12;
 
 struct Step {
     uint8   kind;        // 0=V2, 1=V3, 2=AlgebraV3, 3=Solidly, 4=ERC4626, 5=CoreWriter, 6=Hip1Bridge
-    address pool;        // Pool address, or 0x2000...{tokenIdx} / 0x2222...2222 for kind 6
+    address pool;
     address tokenIn;
     address tokenOut;
     bool    zeroForOne;
     uint24  fee;
     uint256 amountOverride;
-    bytes   extra;       // Venue-specific payload (e.g. CoreWriter actionId + ABI params)
+    bytes   extra;
 }
 
-/// @notice Full L1Read precompile slippage & freshness guard (0x0807, 0x0808, 0x0809, 0x080e).
 struct L1Guard {
     bool    enabled;
-    uint64  maxStalenessBlocks;  // 0x0809: max allowed lag behind minExpectedL1Block
-    uint64  minExpectedL1Block;  // 0x0809: baseline L1 block (0 = skip staleness check)
-    uint32  spotAssetId;         // 0x0808: spot pair index (e.g. 107 for HYPE/USDC)
-    uint64  minSpotRaw;          // 0x0808: revert if spotPx < minSpotRaw (0 = skip)
-    uint64  maxSpotRaw;          // 0x0808: revert if spotPx > maxSpotRaw (0 = skip)
-    uint32  oracleAssetId;       // 0x0807: native or HIP-3 perp asset index
-    uint64  minOracleRaw;        // 0x0807: revert if oraclePx < minOracleRaw (0 = skip)
-    uint64  maxOracleRaw;        // 0x0807: revert if oraclePx > maxOracleRaw (0 = skip)
-    uint32  bboAssetId;          // 0x080e: spot/perp/HIP-3 asset index for BBO check
-    uint64  minBboBidRaw;        // 0x080e: revert if best bid < minBboBidRaw (0 = skip)
-    uint64  maxBboAskRaw;        // 0x080e: revert if best ask > maxBboAskRaw (0 = skip)
+    uint64  maxStalenessBlocks;
+    uint64  minExpectedL1Block;
+    uint32  spotAssetId;
+    uint64  minSpotRaw;
+    uint64  maxSpotRaw;
+    uint32  oracleAssetId;
+    uint64  minOracleRaw;
+    uint64  maxOracleRaw;
+    uint32  bboAssetId;
+    uint64  minBboBidRaw;
+    uint64  maxBboAskRaw;
 }
 
 contract FlashArbHL {
@@ -92,6 +116,8 @@ contract FlashArbHL {
 
     uint256 private _locked;
     address private _expectedPool;
+    address private _expectedFlashLender;
+    uint8   private _flashMode;
 
     error NotOwner();
     error Reentrant();
@@ -107,6 +133,7 @@ contract FlashArbHL {
     error BadSystemAddress(address target);
     error CoreWriterFailed();
     error UnknownKind(uint8 kind);
+    error UnknownFlashSource(uint8 source);
 
     constructor() {
         owner = msg.sender;
@@ -126,14 +153,9 @@ contract FlashArbHL {
 
     receive() external payable {}
 
-    // ---- Main entry point ----
+    // ---- Main entry points ----
 
-    /// @notice Execute a multi-step arbitrage route with strict L1Read & profit guards.
-    /// @param token The profit token (typically WHYPE or USDC).
-    /// @param amountIn Starting amount (must already be in this contract).
-    /// @param minProfit Minimum profit in `token` wei; reverts if unmet.
-    /// @param l1Guard Optional L1Read staleness/oracle/spot/BBO guard.
-    /// @param steps Ordered swap / CoreWriter / HIP-1 bridge steps.
+    /// @notice Execute a self-funded multi-step arbitrage route (backwards-compatible).
     function execute(
         address token,
         uint256 amountIn,
@@ -144,15 +166,52 @@ contract FlashArbHL {
         if (l1Guard.enabled) {
             _checkL1(l1Guard);
         }
-
         uint256 preBalance = IERC20(token).balanceOf(address(this));
+        _runStepsMem(steps, amountIn);
+        uint256 postBalance = IERC20(token).balanceOf(address(this));
+        if (postBalance < preBalance + minProfit) {
+            revert InsufficientProfit(postBalance, preBalance + minProfit);
+        }
+    }
 
-        uint256 carry = amountIn;
+    /// @notice Execute a flash-loan-funded arbitrage route with zero upfront token balance.
+    /// @param flashSource 0=SelfFunded, 1=MorphoBlue (0 bps), 2=HyperLend (4 bps), 3=CallbackV3 (0 bps), 4=CallbackV2 (0 bps).
+    /// @param flashLender Lender address override (address(0) uses verified mainnet default for source 1/2).
+    function executeFlash(
+        uint8 flashSource,
+        address flashLender,
+        address token,
+        uint256 amountIn,
+        uint256 minProfit,
+        L1Guard calldata l1Guard,
+        Step[] calldata steps
+    ) external onlyOwner nonReentrant {
+        if (l1Guard.enabled) {
+            _checkL1(l1Guard);
+        }
         uint256 n = steps.length;
         if (n == 0 || n > MAX_STEPS) revert BadRoute();
 
-        for (uint256 i = 0; i < n; i++) {
-            carry = _swap(steps[i], carry, i);
+        uint256 preBalance = IERC20(token).balanceOf(address(this));
+
+        if (flashSource == FLASH_SELF) {
+            _runStepsMem(steps, amountIn);
+        } else if (flashSource == FLASH_MORPHO) {
+            address lender = flashLender == address(0) ? MORPHO_BLUE : flashLender;
+            _expectedFlashLender = lender;
+            IMorphoBlue(lender).flashLoan(token, amountIn, abi.encode(token, steps));
+            if (_expectedFlashLender != address(0)) revert BadCaller();
+        } else if (flashSource == FLASH_HYPERLEND) {
+            address lender = flashLender == address(0) ? HYPERLEND_POOL : flashLender;
+            _expectedFlashLender = lender;
+            IHyperLendPool(lender).flashLoanSimple(address(this), token, amountIn, abi.encode(steps), 0);
+            if (_expectedFlashLender != address(0)) revert BadCaller();
+        } else if (flashSource == FLASH_CALLBACK_V3) {
+            _executeCallbackV3(steps, amountIn);
+        } else if (flashSource == FLASH_CALLBACK_V2) {
+            _executeCallbackV2(steps, amountIn);
+        } else {
+            revert UnknownFlashSource(flashSource);
         }
 
         uint256 postBalance = IERC20(token).balanceOf(address(this));
@@ -161,7 +220,94 @@ contract FlashArbHL {
         }
     }
 
-    /// @notice Direct owner-gated CoreWriter v1 dispatch with L1Read pre-check (e.g. HIP-3 perp order + USD class transfer).
+    function _sliceTail(Step[] calldata steps) internal pure returns (Step[] memory tail) {
+        uint256 m = steps.length - 1;
+        tail = new Step[](m);
+        for (uint256 i = 0; i < m; i++) {
+            tail[i] = steps[i + 1];
+        }
+    }
+
+    function _executeCallbackV3(Step[] calldata steps, uint256 amountIn) internal {
+        if (steps.length < 2) revert BadRoute();
+        Step calldata s0 = steps[0];
+        if (s0.kind != 1 && s0.kind != 2) revert BadRoute();
+        Step[] memory tail = _sliceTail(steps);
+        _expectedPool = s0.pool;
+        _flashMode = 1;
+        IUniswapV3Pool(s0.pool).swap(
+            address(this),
+            s0.zeroForOne,
+            int256(amountIn),
+            s0.zeroForOne ? MIN_SQRT_RATIO_PLUS_ONE : MAX_SQRT_RATIO_MINUS_ONE,
+            abi.encode(s0.tokenIn, tail)
+        );
+        if (_expectedPool != address(0) || _flashMode != 0) revert BadCaller();
+    }
+
+    function _executeCallbackV2(Step[] calldata steps, uint256 amountIn) internal {
+        if (steps.length < 2) revert BadRoute();
+        Step calldata s0 = steps[0];
+        if (s0.kind != 0) revert BadRoute();
+        (uint112 r0, uint112 r1,) = IUniswapV2Pair(s0.pool).getReserves();
+        (uint256 reserveIn, uint256 reserveOut) = s0.zeroForOne
+            ? (uint256(r0), uint256(r1))
+            : (uint256(r1), uint256(r0));
+        uint256 amountInWithFee = amountIn * (1_000_000 - uint256(s0.fee));
+        uint256 amountOut = (amountInWithFee * reserveOut) / (reserveIn * 1_000_000 + amountInWithFee);
+        (uint256 out0, uint256 out1) = s0.zeroForOne
+            ? (uint256(0), amountOut)
+            : (amountOut, uint256(0));
+        Step[] memory tail = _sliceTail(steps);
+        _expectedPool = s0.pool;
+        _flashMode = 1;
+        IUniswapV2Pair(s0.pool).swap(out0, out1, address(this), abi.encode(s0.tokenIn, amountIn, tail));
+        if (_expectedPool != address(0) || _flashMode != 0) revert BadCaller();
+    }
+
+    // ---- Flash-loan callbacks ----
+
+    /// @notice Morpho Blue flashLoan callback (0 bps fee).
+    function onMorphoFlashLoan(uint256 assets, bytes calldata data) external {
+        if (msg.sender != _expectedFlashLender || msg.sender == address(0)) revert BadCaller();
+        _expectedFlashLender = address(0);
+        (address token, Step[] memory steps) = abi.decode(data, (address, Step[]));
+        _runStepsMem(steps, assets);
+        _approve(token, msg.sender, assets);
+    }
+
+    /// @notice HyperLend (Aave V3) flashLoanSimple callback (4 bps fee).
+    function executeOperation(
+        address asset,
+        uint256 amount,
+        uint256 premium,
+        address initiator,
+        bytes calldata params
+    ) external returns (bool) {
+        if (msg.sender != _expectedFlashLender || msg.sender == address(0) || initiator != address(this)) {
+            revert BadCaller();
+        }
+        _expectedFlashLender = address(0);
+        Step[] memory steps = abi.decode(params, (Step[]));
+        _runStepsMem(steps, amount);
+        _approve(asset, msg.sender, amount + premium);
+        return true;
+    }
+
+    /// @notice UniV2 / HyperSwap V2 flash-swap callback (0 bps extra fee).
+    function uniswapV2Call(address sender, uint256 amount0, uint256 amount1, bytes calldata data) external {
+        if (msg.sender != _expectedPool || msg.sender == address(0) || sender != address(this) || _flashMode != 1) {
+            revert BadCaller();
+        }
+        _expectedPool = address(0);
+        _flashMode = 0;
+        (address tokenIn, uint256 owed, Step[] memory tail) = abi.decode(data, (address, uint256, Step[]));
+        uint256 received = amount0 > 0 ? amount0 : amount1;
+        _runStepsMem(tail, received);
+        _transfer(tokenIn, msg.sender, owed);
+    }
+
+    /// @notice Direct owner-gated CoreWriter v1 dispatch with L1Read pre-check.
     function executeCoreWriter(
         L1Guard calldata l1Guard,
         bytes[] calldata rawActions
@@ -183,7 +329,6 @@ contract FlashArbHL {
     // ---- L1Read precompile checks ----
 
     function _checkL1(L1Guard calldata g) internal view {
-        // 1. L1 block freshness via 0x0809
         if (g.minExpectedL1Block > 0) {
             (bool okBlk, bytes memory dataBlk) = L1READ_BLOCK_NUM.staticcall("");
             if (!okBlk || dataBlk.length < 32) {
@@ -194,8 +339,6 @@ contract FlashArbHL {
                 revert L1Stale(l1Block, g.maxStalenessBlocks);
             }
         }
-
-        // 2. Spot price guard via 0x0808
         if (g.minSpotRaw > 0 || g.maxSpotRaw > 0) {
             uint32 spotId = g.spotAssetId == 0 ? 107 : g.spotAssetId;
             (bool okSpot, bytes memory dataSpot) = L1READ_SPOT_PX.staticcall(abi.encode(spotId));
@@ -210,8 +353,6 @@ contract FlashArbHL {
                 revert L1PriceOutOfRange(spotPx, g.minSpotRaw, g.maxSpotRaw);
             }
         }
-
-        // 3. Oracle price guard via 0x0807 (native perps & HIP-3 builder perps)
         if (g.minOracleRaw > 0 || g.maxOracleRaw > 0) {
             (bool okOra, bytes memory dataOra) = L1READ_ORACLE_PX.staticcall(abi.encode(g.oracleAssetId));
             if (!okOra || dataOra.length < 32) {
@@ -225,8 +366,6 @@ contract FlashArbHL {
                 revert L1OracleOutOfRange(oraclePx, g.minOracleRaw, g.maxOracleRaw);
             }
         }
-
-        // 4. BBO guard via 0x080e (best bid / best ask slippage & crossed-book check)
         if (g.minBboBidRaw > 0 || g.maxBboAskRaw > 0) {
             (bool okBbo, bytes memory dataBbo) = L1READ_BBO.staticcall(abi.encode(g.bboAssetId));
             if (!okBbo || dataBbo.length < 64) {
@@ -247,7 +386,16 @@ contract FlashArbHL {
 
     // ---- Swap dispatch ----
 
-    function _swap(Step calldata s, uint256 amountIn, uint256 idx) internal returns (uint256) {
+    function _runStepsMem(Step[] memory steps, uint256 amountIn) internal returns (uint256 carry) {
+        uint256 n = steps.length;
+        if (n == 0 || n > MAX_STEPS) revert BadRoute();
+        carry = amountIn;
+        for (uint256 i = 0; i < n; i++) {
+            carry = _swapMem(steps[i], carry, i);
+        }
+    }
+
+    function _swapMem(Step memory s, uint256 amountIn, uint256 idx) internal returns (uint256) {
         if (s.amountOverride != 0) {
             amountIn = s.amountOverride;
         }
@@ -263,13 +411,12 @@ contract FlashArbHL {
 
     // ---- kind 0: Uniswap V2 / HyperSwap V2 ----
 
-    function _swapV2(Step calldata s, uint256 amountIn) internal returns (uint256 amountOut) {
+    function _swapV2(Step memory s, uint256 amountIn) internal returns (uint256 amountOut) {
         (uint112 r0, uint112 r1,) = IUniswapV2Pair(s.pool).getReserves();
         (uint256 reserveIn, uint256 reserveOut) = s.zeroForOne
             ? (uint256(r0), uint256(r1))
             : (uint256(r1), uint256(r0));
-        uint256 fee = uint256(s.fee);
-        uint256 amountInWithFee = amountIn * (1_000_000 - fee);
+        uint256 amountInWithFee = amountIn * (1_000_000 - uint256(s.fee));
         amountOut = (amountInWithFee * reserveOut) / (reserveIn * 1_000_000 + amountInWithFee);
         _transfer(s.tokenIn, s.pool, amountIn);
         (uint256 out0, uint256 out1) = s.zeroForOne
@@ -278,9 +425,9 @@ contract FlashArbHL {
         IUniswapV2Pair(s.pool).swap(out0, out1, address(this), "");
     }
 
-    // ---- kind 1: Uniswap V3 / HyperSwap V3 / PRJX V3 / Laminar V3 ----
+    // ---- kind 1 & 2: Uniswap V3 / AlgebraV3 (normal & callback flash-swap) ----
 
-    function _swapV3(Step calldata s, uint256 amountIn) internal returns (uint256 amountOut) {
+    function _swapV3(Step memory s, uint256 amountIn) internal returns (uint256 amountOut) {
         _expectedPool = s.pool;
         (int256 a0, int256 a1) = IUniswapV3Pool(s.pool).swap(
             address(this),
@@ -291,48 +438,54 @@ contract FlashArbHL {
         );
         if (_expectedPool != address(0)) revert BadCaller();
         amountOut = uint256(-(s.zeroForOne ? a1 : a0));
+    }
+
+    function _swapAlgebra(Step memory s, uint256 amountIn) internal returns (uint256 amountOut) {
+        _expectedPool = s.pool;
+        (int256 a0, int256 a1) = IUniswapV3Pool(s.pool).swap(
+            address(this),
+            s.zeroForOne,
+            int256(amountIn),
+            s.zeroForOne ? MIN_SQRT_RATIO_PLUS_ONE : MAX_SQRT_RATIO_MINUS_ONE,
+            abi.encode(s.tokenIn)
+        );
+        if (_expectedPool != address(0)) revert BadCaller();
+        amountOut = uint256(-(s.zeroForOne ? a1 : a0));
+    }
+
+    function _handleV3Callback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) internal {
+        if (msg.sender != _expectedPool || msg.sender == address(0)) revert BadCaller();
+        uint8 mode = _flashMode;
+        _expectedPool = address(0);
+        _flashMode = 0;
+        uint256 owed = uint256(amount0Delta > 0 ? amount0Delta : amount1Delta);
+        if (mode == 1) {
+            (address tokenIn, Step[] memory tail) = abi.decode(data, (address, Step[]));
+            uint256 received = uint256(-(amount0Delta < 0 ? amount0Delta : amount1Delta));
+            _runStepsMem(tail, received);
+            _transfer(tokenIn, msg.sender, owed);
+        } else {
+            address tokenIn = abi.decode(data, (address));
+            _transfer(tokenIn, msg.sender, owed);
+        }
     }
 
     function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
-        if (msg.sender != _expectedPool || msg.sender == address(0)) revert BadCaller();
-        _expectedPool = address(0);
-        address tokenIn = abi.decode(data, (address));
-        uint256 owed = uint256(amount0Delta > 0 ? amount0Delta : amount1Delta);
-        _transfer(tokenIn, msg.sender, owed);
-    }
-
-    // ---- kind 2: AlgebraV3 / KittenSwap ----
-
-    function _swapAlgebra(Step calldata s, uint256 amountIn) internal returns (uint256 amountOut) {
-        _expectedPool = s.pool;
-        (int256 a0, int256 a1) = IUniswapV3Pool(s.pool).swap(
-            address(this),
-            s.zeroForOne,
-            int256(amountIn),
-            s.zeroForOne ? MIN_SQRT_RATIO_PLUS_ONE : MAX_SQRT_RATIO_MINUS_ONE,
-            abi.encode(s.tokenIn)
-        );
-        if (_expectedPool != address(0)) revert BadCaller();
-        amountOut = uint256(-(s.zeroForOne ? a1 : a0));
+        _handleV3Callback(amount0Delta, amount1Delta, data);
     }
 
     function algebraSwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
-        if (msg.sender != _expectedPool || msg.sender == address(0)) revert BadCaller();
-        _expectedPool = address(0);
-        address tokenIn = abi.decode(data, (address));
-        uint256 owed = uint256(amount0Delta > 0 ? amount0Delta : amount1Delta);
-        _transfer(tokenIn, msg.sender, owed);
+        _handleV3Callback(amount0Delta, amount1Delta, data);
     }
 
-    // ---- kind 3: Solidly (stable x^3*y + x*y^3 = k, volatile x*y = k) ----
+    // ---- kind 3: Solidly ----
 
-    function _swapSolidly(Step calldata s, uint256 amountIn) internal returns (uint256 amountOut) {
+    function _swapSolidly(Step memory s, uint256 amountIn) internal returns (uint256 amountOut) {
         (uint112 r0, uint112 r1,) = IUniswapV2Pair(s.pool).getReserves();
         (uint256 reserveIn, uint256 reserveOut) = s.zeroForOne
             ? (uint256(r0), uint256(r1))
             : (uint256(r1), uint256(r0));
-        uint256 fee = uint256(s.fee);
-        uint256 netIn = amountIn * (1_000_000 - fee) / 1_000_000;
+        uint256 netIn = amountIn * (1_000_000 - uint256(s.fee)) / 1_000_000;
         bool isStable = s.extra.length > 0 && uint8(s.extra[0]) == 1;
         if (isStable) {
             amountOut = _solidlyStableOut(reserveIn, reserveOut, netIn);
@@ -368,7 +521,7 @@ contract FlashArbHL {
 
     // ---- kind 4: ERC-4626 vault ----
 
-    function _swap4626(Step calldata s, uint256 amountIn) internal returns (uint256 amountOut) {
+    function _swap4626(Step memory s, uint256 amountIn) internal returns (uint256 amountOut) {
         if (s.zeroForOne) {
             _approve(s.tokenIn, s.pool, amountIn);
             amountOut = IERC4626(s.pool).deposit(amountIn, address(this));
@@ -377,26 +530,27 @@ contract FlashArbHL {
         }
     }
 
-    // ---- kind 5: CoreWriter v1 (HyperCore Spot / HIP-3 Perp Order / USD Class Transfer) ----
+    // ---- kind 5: CoreWriter v1 ----
 
-    function _swapCoreWriter(Step calldata s, uint256 amountIn, uint256 idx) internal returns (uint256) {
+    function _swapCoreWriter(Step memory s, uint256 amountIn, uint256 idx) internal returns (uint256) {
         if (s.extra.length == 0) revert BadStep(idx);
         uint8 actionId = uint8(s.extra[0]);
+        uint256 payloadLen = s.extra.length - 1;
+        bytes memory payload = new bytes(payloadLen);
+        for (uint256 k = 0; k < payloadLen; k++) {
+            payload[k] = s.extra[k + 1];
+        }
 
         bytes memory rawAction;
         if (actionId == uint8(ACTION_LIMIT_ORDER)) {
-            // s.extra[1:] is ABI-encoded (uint32 asset, bool isBuy, uint64 limitPx, uint64 sz, bool reduceOnly, uint8 tif, uint128 cloid)
-            // Supports native spot, HIP-2, native perp, HIP-3 builder perp (asset >= 100000), and HIP-4 outcomes.
-            if (s.extra.length < 1 + 7 * 32) revert BadStep(idx);
-            rawAction = abi.encodePacked(CORE_WRITER_VERSION, ACTION_LIMIT_ORDER, s.extra[1:]);
+            if (payloadLen < 7 * 32) revert BadStep(idx);
+            rawAction = abi.encodePacked(CORE_WRITER_VERSION, ACTION_LIMIT_ORDER, payload);
         } else if (actionId == uint8(ACTION_SPOT_SEND)) {
-            // s.extra[1:] is ABI-encoded (address destination, uint64 tokenIndex, uint64 coreWei)
-            if (s.extra.length < 1 + 3 * 32) revert BadStep(idx);
-            rawAction = abi.encodePacked(CORE_WRITER_VERSION, ACTION_SPOT_SEND, s.extra[1:]);
+            if (payloadLen < 3 * 32) revert BadStep(idx);
+            rawAction = abi.encodePacked(CORE_WRITER_VERSION, ACTION_SPOT_SEND, payload);
         } else if (actionId == uint8(ACTION_USD_CLASS_TRANSFER)) {
-            // s.extra[1:] is ABI-encoded (uint64 ntl, bool toPerp) for Spot <-> Perp / HIP-3 DEX margin
-            if (s.extra.length < 1 + 2 * 32) revert BadStep(idx);
-            rawAction = abi.encodePacked(CORE_WRITER_VERSION, ACTION_USD_CLASS_TRANSFER, s.extra[1:]);
+            if (payloadLen < 2 * 32) revert BadStep(idx);
+            rawAction = abi.encodePacked(CORE_WRITER_VERSION, ACTION_USD_CLASS_TRANSFER, payload);
         } else {
             revert BadStep(idx);
         }
@@ -408,9 +562,9 @@ contract FlashArbHL {
         return amountIn;
     }
 
-    // ---- kind 6: HIP-1 ERC-20 -> HyperCore System Address Bridge (0x2000...{tokenIndex}) ----
+    // ---- kind 6: HIP-1 Bridge ----
 
-    function _swapHip1Bridge(Step calldata s, uint256 amountIn) internal returns (uint256) {
+    function _swapHip1Bridge(Step memory s, uint256 amountIn) internal returns (uint256) {
         address sysAddr = s.pool;
         if (!_isValidSystemAddress(sysAddr)) revert BadSystemAddress(sysAddr);
         _transfer(s.tokenIn, sysAddr, amountIn);
@@ -420,7 +574,6 @@ contract FlashArbHL {
     function _isValidSystemAddress(address target) internal pure returns (bool) {
         if (target == HYPE_SYSTEM_ADDR) return true;
         uint160 raw = uint160(target);
-        // Must be 0x20 followed by 15 zero bytes and 4-byte tokenIndex
         uint160 prefix = raw >> 152;
         uint160 middle = (raw >> 32) & ((uint160(1) << 120) - 1);
         return prefix == 0x20 && middle == 0;

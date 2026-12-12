@@ -152,7 +152,7 @@ pub fn eth_pool_mid_price(pool: &EthPool) -> f64 {
     } else {
         // base is token1, so price in token0 per token1 = 1/p_raw
         // adjusted for decimals
-        (1.0 / p_raw) * 10f64.powi(pool.quote_decimals as i32 - pool.base_decimals as i32)
+        (1.0 / p_raw) * 10f64.powi(pool.base_decimals as i32 - pool.quote_decimals as i32)
     };
     // This gives quote_token per base_token; convert to USD
     p_human * pool.quote_usd_price
@@ -625,4 +625,24 @@ mod tests {
         assert!(output.plan_count > 0, "should find opportunities");
         assert!(output.assets_scanned == 1);
     }
+
+    #[test]
+    fn eth_pool_mid_price_handles_token1_base_different_decimals() {
+        // Real USDC(token0, 6 dec) / WETH(token1, 18 dec) pool at ETH=$2000:
+        // raw token1/token0 = 1e18 / (2000 * 1e6) = 5e8 => sqrt_p = sqrt(5e8)
+        let sqrt_p = (5e8_f64).sqrt();
+        let pool = EthPool {
+            sqrt_price_x96_f64: sqrt_p * P96_F64,
+            liquidity: 1e18,
+            fee_ppm: 500,
+            base_decimals: 18,
+            quote_decimals: 6,
+            is_base_token0: false,
+            quote_usd_price: 1.0,
+            active: true,
+        };
+        let mid = eth_pool_mid_price(&pool);
+        assert!((mid - 2000.0).abs() < 1e-6, "expected $2000, got {mid}");
+    }
+
 }

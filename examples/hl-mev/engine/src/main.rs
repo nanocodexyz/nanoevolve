@@ -7,7 +7,7 @@ use std::process;
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: hl-mev <backtest|dst|shadow|hip-shadow|pack|hl-eth-dst|hl-eth-shadow> [options]");
+        eprintln!("Usage: hl-mev <backtest|dst|shadow|hip-shadow|pack|wallet|deploy-executor|live|hl-eth-dst|hl-eth-shadow|hl-eth-live> [options]");
         process::exit(1);
     }
     match args[1].as_str() {
@@ -17,7 +17,11 @@ fn main() {
         "hip-shadow" => cmd_hip_shadow(&args[2..]),
         "pack" => cmd_pack(&args[2..]),
         "hl-eth-dst" => cmd_hl_eth_dst(&args[2..]),
+        "wallet" => cmd_wallet(&args[2..]),
+        "deploy-executor" => cmd_deploy_executor(&args[2..]),
+        "live" => cmd_live(&args[2..]),
         "hl-eth-shadow" => cmd_hl_eth_shadow(&args[2..]),
+        "hl-eth-live" => cmd_hl_eth_live(&args[2..]),
         other => { eprintln!("Unknown command: {other}"); process::exit(1); }
     }
 }
@@ -238,3 +242,75 @@ fn cmd_hip_shadow(args: &[String]) {
     }
 }
 
+
+fn arg_val(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn cmd_wallet(args: &[String]) {
+    let rpc = arg_val(args, "--rpc").unwrap_or_else(|| "https://rpc.hyperliquid.xyz/evm".to_string());
+    let addr_str = arg_val(args, "--address")
+        .or_else(|| env::var("MEV_WALLET_ADDR").ok())
+        .unwrap_or_else(|| "0x285198c1dbDF35C13415Ad55e979FC56437e7B0E".to_string());
+    let addr: alloy_primitives::Address = addr_str.parse().expect("valid --address");
+    let rt = tokio::runtime::Runtime::new().expect("tokio");
+    if let Err(e) = rt.block_on(hl_mev::live::executor::inspect_wallet(&rpc, addr)) {
+        eprintln!("wallet error: {e}"); process::exit(1);
+    }
+}
+
+fn cmd_deploy_executor(args: &[String]) {
+    let rpc = arg_val(args, "--rpc").unwrap_or_else(|| "https://rpc.hyperliquid.xyz/evm".to_string());
+    let send = args.iter().any(|a| a == "--send");
+    let key = arg_val(args, "--key-hex").or_else(|| env::var("MEV_PRIVATE_KEY").ok());
+    let rt = tokio::runtime::Runtime::new().expect("tokio");
+    if let Err(e) = rt.block_on(hl_mev::live::executor::deploy_executor(&rpc, key.as_deref(), send)) {
+        eprintln!("deploy-executor error: {e}"); process::exit(1);
+    }
+}
+
+fn cmd_live(args: &[String]) {
+    let cfg = hl_mev::live::executor::LiveConfig {
+        rpc: arg_val(args, "--rpc").unwrap_or_else(|| "https://rpc.hyperliquid.xyz/evm".to_string()),
+        executor: arg_val(args, "--executor").and_then(|s| s.parse().ok()),
+        key_hex: arg_val(args, "--key-hex").or_else(|| env::var("MEV_PRIVATE_KEY").ok()),
+        data_dir: arg_val(args, "--data-dir").unwrap_or_else(|| "/tmp/hl_live".to_string()),
+        lookback_blocks: arg_val(args, "--lookback").and_then(|s| s.parse().ok()).unwrap_or(35),
+        max_blocks: arg_val(args, "--blocks").and_then(|s| s.parse().ok()).unwrap_or(10),
+        max_pools: arg_val(args, "--max-pools").and_then(|s| s.parse().ok()).unwrap_or(48),
+        send: args.iter().any(|a| a == "--send"),
+        max_daily_loss_hype: arg_val(args, "--max-daily-loss-hype").and_then(|s| s.parse().ok()).unwrap_or(0.5),
+        max_priority_gwei: arg_val(args, "--max-priority-gwei").and_then(|s| s.parse().ok()).unwrap_or(50.0),
+    };
+    let _ = fs::create_dir_all(&cfg.data_dir);
+    let params = hl_mev::strategy::StrategyParams::default();
+    let rt = tokio::runtime::Runtime::new().expect("tokio");
+    match rt.block_on(hl_mev::live::executor::run_live(&cfg, &params)) {
+        Ok(sum) => println!("[hl-mev live] done: blocks={} pools={} opps={} verified_ok={} verified_revert={} sent={}",
+            sum.blocks_seen, sum.pools_discovered, sum.opportunities, sum.verified_ok, sum.verified_revert, sum.txs_sent),
+        Err(e) => { eprintln!("live error: {e}"); process::exit(1); }
+    }
+}
+
+fn cmd_hl_eth_live(args: &[String]) {
+    let cfg = hl_mev::cross_chain::coordinator::CrossLiveConfig {
+        eth_rpc: arg_val(args, "--eth-rpc").unwrap_or_else(|| "http://100.98.161.1:8545".to_string()),
+        hl_key_hex: arg_val(args, "--key-hex").or_else(|| env::var("HL_PRIVATE_KEY").or_else(|_| env::var("MEV_PRIVATE_KEY")).ok()),
+        data_dir: arg_val(args, "--data-dir").unwrap_or_else(|| "/tmp/hl_eth_live".to_string()),
+        ticks: arg_val(args, "--ticks").and_then(|s| s.parse().ok()).unwrap_or(5),
+        poll_ms: arg_val(args, "--poll-ms").and_then(|s| s.parse().ok()).unwrap_or(1000),
+        send: args.iter().any(|a| a == "--send"),
+        leg_order: hl_mev::cross_chain::coordinator::LegOrder::EthFirst,
+        max_notional_usd: arg_val(args, "--max-notional-usd").and_then(|s| s.parse().ok()).unwrap_or(5_000.0),
+        max_net_delta_usd: arg_val(args, "--max-delta-usd").and_then(|s| s.parse().ok()).unwrap_or(10_000.0),
+        max_daily_loss_usd: arg_val(args, "--max-daily-loss-usd").and_then(|s| s.parse().ok()).unwrap_or(250.0),
+        min_net_profit_usd: arg_val(args, "--min-profit-usd").and_then(|s| s.parse().ok()).unwrap_or(2.0),
+    };
+    let _ = fs::create_dir_all(&cfg.data_dir);
+    let rt = tokio::runtime::Runtime::new().expect("tokio");
+    match rt.block_on(hl_mev::cross_chain::coordinator::run_hl_eth_live(&cfg)) {
+        Ok(sum) => println!("[hl-eth-live] done: ticks={} opps={} hl_orders={} best_net=${:.2}",
+            sum.ticks, sum.opportunities, sum.hl_orders_sent, sum.best_net_profit_usd),
+        Err(e) => { eprintln!("hl-eth-live error: {e}"); process::exit(1); }
+    }
+}
