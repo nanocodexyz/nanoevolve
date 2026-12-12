@@ -7,3 +7,4 @@ pub mod shadow;
 pub mod hl_exec;
 pub mod coordinator;
 pub mod eth_exec;
+pub mod quote;

@@ -77,6 +77,8 @@ sol! {
     function onMorphoFlashLoan(uint256 assets, bytes data) external;
     function executeOperation(address asset, uint256 amount, uint256 premium, address initiator, bytes params) external returns (bool);
     function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes data) external;
+    function hyperswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes data) external;
+    function pancakeV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes data) external;
     function algebraSwapCallback(int256 amount0Delta, int256 amount1Delta, bytes data) external;
     function uniswapV2Call(address sender, uint256 amount0, uint256 amount1, bytes data) external;
 }
@@ -186,6 +188,7 @@ pub fn encode_rescue(token: Address, to: Address, amount: U256) -> Bytes {
 /// Gas estimate per step kind.
 pub fn step_gas(kind: VenueKind) -> u32 {
     match kind {
+        VenueKind::Quoted => 170_000,
         VenueKind::UniV2 => 100_000,
         VenueKind::UniV3 => 140_000,
         VenueKind::AlgebraV3 => 145_000,

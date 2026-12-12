@@ -4,7 +4,7 @@
 pub const MAX_TOKENS: usize = 128;
 pub const MAX_POOLS: usize = 512;
 pub const MAX_EDGES: usize = 1024;
-pub const MAX_ADJ_PER_TOKEN: usize = 64;
+pub const MAX_ADJ_PER_TOKEN: usize = 256;
 pub const MAX_HOPS: usize = 6;
 pub const MAX_CYCLES_PER_PLAN: usize = 16;
 pub const MAX_STEPS_PER_TX: usize = 12;

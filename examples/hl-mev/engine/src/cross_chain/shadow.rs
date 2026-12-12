@@ -88,12 +88,13 @@ pub struct ShadowTickReport {
 pub struct LiveCrossSnapshot {
     pub state: Box<CrossChainState>,
     pub hl_asset_indices: HashMap<String, u32>,
+    pub lot_decimals: HashMap<String,u8>,
     pub eth_pools_live: u16,
     pub hl_perps_live: u16,
     pub fetch_ms: u64,
 }
 
-fn parse_l2_levels(book: &serde_json::Value, side_idx: usize) -> ([XLevel; MAX_L2_LEVELS], u8) {
+pub(super) fn parse_l2_levels(book: &serde_json::Value, side_idx: usize) -> ([XLevel; MAX_L2_LEVELS], u8) {
     let mut levels = [XLevel::default(); MAX_L2_LEVELS];
     let mut count = 0u8;
     if let Some(side) = book.get("levels").and_then(|v| v.as_array()).and_then(|s| s.get(side_idx)).and_then(|v| v.as_array()) {
@@ -101,7 +102,9 @@ fn parse_l2_levels(book: &serde_json::Value, side_idx: usize) -> ([XLevel; MAX_L
             if i >= MAX_L2_LEVELS { break; }
             let px = entry.get("px").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
             let sz = entry.get("sz").and_then(|v| v.as_str()).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-            if px > 0.0 && sz > 0.0 { levels[i] = XLevel { px, sz }; count = (i + 1) as u8; }
+            if !px.is_finite() || !sz.is_finite() || px <= 0.0 || sz <= 0.0 { break; }
+            levels[i] = XLevel { px, sz };
+            count = (i + 1) as u8;
         }
     }
     (levels, count)
@@ -189,7 +192,11 @@ pub async fn fetch_live_cross_state(client: &reqwest::Client, eth_rpc: &str) -> 
     let eth_fut = fetch_eth_pools_multicall3(client, eth_rpc, eth_price_usd);
     let (eth_res, books) = tokio::join!(eth_fut, async {
         let mut map = HashMap::new();
-        while let Some(Ok((coin, Some(b)))) = js.join_next().await { map.insert(coin, b); }
+        while let Some(result) = js.join_next().await {
+            if let Ok((coin, Some(b))) = result && b["coin"] == coin {
+                map.insert(coin, b);
+            }
+        }
         map
     });
     let (eth_pools_all, gas_gwei) = eth_res?;
@@ -200,6 +207,7 @@ pub async fn fetch_live_cross_state(client: &reqwest::Client, eth_rpc: &str) -> 
     state.params.now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
 
     let mut hl_asset_indices = HashMap::new();
+    let mut lot_decimals = HashMap::new();
     let (mut hl_perps_live, mut eth_pools_live) = (0u16, 0u16);
 
     for &coin in HL_PERP_COINS {
@@ -211,15 +219,20 @@ pub async fn fetch_live_cross_state(client: &reqwest::Client, eth_rpc: &str) -> 
         let (asks, ask_count) = parse_l2_levels(book, 1);
         if bid_count == 0 || ask_count == 0 { continue; }
 
+        let m = &meta[0]["universe"][hl_idx];
+        if m["isDelisted"] == true { continue; }
+        let Some(precision) = m["szDecimals"].as_u64().filter(|&d|d<=6) else { continue };
+        let Some(updated) = book["time"].as_u64() else { continue };
+        lot_decimals.insert(coin.to_string(), precision as u8);
         hl_asset_indices.insert(coin.to_string(), hl_idx as u32);
         let mut asset = CrossAsset::default();
         asset.set_symbol(coin.as_bytes());
         asset.active = true; asset.has_perp = true;
-        asset.perp_taker_fee_bps = HYPERCORE_TAKER_FEE_BPS;
+        asset.perp_taker_fee_bps = super::quote::LIVE_TAKER_BPS;
         asset.perp_mark_px = mark; asset.perp_oracle_px = oracle; asset.perp_funding_rate_8h_bps = funding;
         asset.perp_bids = bids; asset.perp_bid_count = bid_count;
         asset.perp_asks = asks; asset.perp_ask_count = ask_count;
-        asset.perp_update_ms = state.params.now_ms;
+        asset.perp_update_ms = updated;
         hl_perps_live += 1;
 
         let mut pool_idx = 0u8;
@@ -234,7 +247,7 @@ pub async fn fetch_live_cross_state(client: &reqwest::Client, eth_rpc: &str) -> 
         state.add_asset(asset);
     }
 
-    Ok(LiveCrossSnapshot { state, hl_asset_indices, eth_pools_live, hl_perps_live, fetch_ms: t0.elapsed().as_millis() as u64 })
+    Ok(LiveCrossSnapshot { state, hl_asset_indices, lot_decimals, eth_pools_live, hl_perps_live, fetch_ms: t0.elapsed().as_millis() as u64 })
 }
 
 pub async fn run_hl_eth_shadow(eth_rpc: &str, ticks: usize) -> Vec<ShadowTickReport> {

@@ -16,6 +16,14 @@ interface IWHYPE {
     function withdraw(uint256 amount) external;
 }
 
+interface ILadderPool {
+    function swapExactIn(address token, uint256 amount, uint256 minimum, address to, uint256 deadline) external;
+}
+
+interface IWooPP {
+    function swap(address tokenIn, address tokenOut, uint256 amount, uint256 minimum, address to, address rebateTo) external;
+}
+
 interface IUniswapV2Pair {
     function getReserves() external view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast);
     function swap(uint256 amount0Out, uint256 amount1Out, address to, bytes calldata data) external;
@@ -85,7 +93,7 @@ uint160 constant MAX_SQRT_RATIO_MINUS_ONE = 146144670348521010328727305220398882
 uint256 constant MAX_STEPS = 12;
 
 struct Step {
-    uint8   kind;        // 0=V2, 1=V3, 2=AlgebraV3, 3=Solidly, 4=ERC4626, 5=CoreWriter, 6=Hip1Bridge
+    uint8   kind;        // 0=V2, 1=V3, 2=AlgebraV3, 3=Solidly, 4=ERC4626, 5=CoreWriter, 6=Hip1Bridge, 7=Quoted, 8=WooPP
     address pool;
     address tokenIn;
     address tokenOut;
@@ -406,7 +414,34 @@ contract FlashArbHL {
         if (s.kind == 4) return _swap4626(s, amountIn);
         if (s.kind == 5) return _swapCoreWriter(s, amountIn, idx);
         if (s.kind == 6) return _swapHip1Bridge(s, amountIn);
+        if (s.kind == 7 || s.kind == 8) return _swapQuoted(s, amountIn, idx);
         revert UnknownKind(s.kind);
+    }
+
+    // ---- kinds 7 & 8: on-chain oracle quotes ----
+    function _swapQuoted(Step memory s, uint256 amount, uint256 idx) internal returns (uint256 received) {
+        if (s.tokenIn == s.tokenOut || amount == 0) revert BadStep(idx);
+        uint256 beforeBalance = IERC20(s.tokenOut).balanceOf(address(this));
+        if (s.kind == 7) {
+            address quote;
+            if (s.pool == 0xeD2EF1b02f2d82D238d6AF17e6404A4977b0feFA) {
+                quote = address(bytes20(hex"b88339cb7199b77e23db6e890353e22632ba630f"));
+            } else if (s.pool == 0xB9fA3BdfA88dA2dC78C20ca03472E043992C6671) {
+                quote = address(bytes20(hex"b8ce59fc3717ada4c02eadf9682a9e934f625ebb"));
+            } else revert BadStep(idx);
+            if (!((s.tokenIn == WHYPE && s.tokenOut == quote) || (s.tokenIn == quote && s.tokenOut == WHYPE))) {
+                revert BadStep(idx);
+            }
+            _approve(s.tokenIn, s.pool, amount);
+            ILadderPool(s.pool).swapExactIn(s.tokenIn, amount, 1, address(this), block.timestamp);
+            _approve(s.tokenIn, s.pool, 0);
+        } else {
+            if (s.pool != 0x5520385bFcf07Ec87C4c53A7d8d65595Dff69FA4) revert BadStep(idx);
+            _transfer(s.tokenIn, s.pool, amount);
+            IWooPP(s.pool).swap(s.tokenIn, s.tokenOut, amount, 1, address(this), address(0));
+        }
+        received = IERC20(s.tokenOut).balanceOf(address(this)) - beforeBalance;
+        if (received == 0) revert BadStep(idx);
     }
 
     // ---- kind 0: Uniswap V2 / HyperSwap V2 ----
@@ -471,6 +506,14 @@ contract FlashArbHL {
     }
 
     function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
+        _handleV3Callback(amount0Delta, amount1Delta, data);
+    }
+
+    function hyperswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
+        _handleV3Callback(amount0Delta, amount1Delta, data);
+    }
+
+    function pancakeV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
         _handleV3Callback(amount0Delta, amount1Delta, data);
     }
 

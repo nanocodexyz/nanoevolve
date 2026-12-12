@@ -2893,6 +2893,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                 })
                 .collect();
             let _ = liq_engine.apply_block_logs(&block_logs_raw);
+            liq_engine.refresh_comet_live(&rpc, head);
             if count % 10 == 0 {
                 liq_engine.refresh_from_rpc(&rpc, head);
             }
@@ -3209,13 +3210,37 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                 if liq_sched.max_bid_bps > 0 {
                     if let Some(liq_exec) = liquidator_addr {
                         let liq_bid_wei = AuctionModel::bid_wei_for_bps(top_liq.estimated_gross_weth, liq_sched.max_bid_bps);
-                        let liq_net_wei = top_liq.estimated_gross_weth.saturating_sub(liq_gas_cost).saturating_sub(liq_bid_wei);
-                        if liq_net_wei > 0 {
+                        let max_fee_liq = next_bf.saturating_mul(120) / 100 + priority_fee_wei;
+                        // Mandatory live eth_call + eth_estimateGas verification against deployed FlashLiquidator (never fake sim_ok=true!)
+                        let verify_cd = top_liq.encode_calldata(U256::from(liq_gas_cost), liq_sched.max_bid_bps);
+                        let call_obj = serde_json::json!({
+                            "from": format!("{signer_addr:#x}"),
+                            "to": format!("{liq_exec:#x}"),
+                            "data": format!("0x{}", alloy_primitives::hex::encode(&verify_cd)),
+                        });
+                        let tag_hex = format!("0x{head:x}");
+                        let vres = rpc.batch(vec![
+                            ("eth_call", serde_json::json!([call_obj.clone(), tag_hex])),
+                            ("eth_estimateGas", serde_json::json!([call_obj, tag_hex])),
+                        ]);
+                        let call_ok = vres.first().and_then(|o| o.as_ref()).is_some();
+                        let est_gas_real = vres.get(1).and_then(|o| o.as_ref()).and_then(|v| v.as_str())
+                            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                            .unwrap_or(0);
+                        let real_gas_limit = est_gas_real.saturating_mul(125) / 100;
+                        let real_gas_cost = next_gp.saturating_mul(est_gas_real as u128);
+                        let wallet_upfront = max_fee_liq.saturating_mul(real_gas_limit as u128);
+                        let liq_net_wei = top_liq.estimated_gross_weth.saturating_sub(real_gas_cost).saturating_sub(liq_bid_wei);
+                        if !call_ok || est_gas_real == 0 {
+                            eprintln!("liq_revert blk {head}: proto={:?} est_gross={:.6} ETH skipped (eth_call failed)", top_liq.protocol, top_liq.estimated_gross_weth as f64 / 1e18);
+                        } else if U256::from(wallet_upfront) > live_eth_bal {
+                            eprintln!("liq_budget_skip blk {head}: proto={:?} gas_limit={real_gas_limit} upfront={:.5} ETH > wallet", top_liq.protocol, wallet_upfront as f64 / 1e18);
+                        } else if liq_net_wei > 0 {
                             let liq_sim = SimVerification {
                                 target_block: head + 1,
                                 sim_ok: true,
                                 net_profit_wei: liq_net_wei.min(i128::MAX as u128) as i128,
-                                gas_used: top_liq.estimated_gas,
+                                gas_used: est_gas_real,
                                 bid_wei: liq_bid_wei,
                                 executor_has_profit_guard: true,
                             };
@@ -3223,15 +3248,15 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                 target_block: head + 1,
                                 current_head: head,
                                 base_fee_wei: next_bf,
-                                max_fee_per_gas_wei: next_bf.saturating_mul(120) / 100 + priority_fee_wei,
-                                gas_limit: (top_liq.estimated_gas * 13 / 10).min(MAX_TX_GAS),
+                                max_fee_per_gas_wei: max_fee_liq,
+                                gas_limit: real_gas_limit.min(MAX_TX_GAS),
                             };
                             if let Ok(permit) = guard.authorize_send(now_ms() / 1_000, &liq_intent, &liq_sim) {
                                 let repl = make_replacement_uuid(head + 1, OpportunityKind::Liquidation, top_liq.primary_pool, B256::ZERO);
                                 if let Ok(diff) = build_differential_bundles(
                                     &guard, &signer, &liq_sched, head + 1, live_nonce, liq_intent.gas_limit,
                                     liq_intent.max_fee_per_gas_wei, priority_fee_wei, liq_exec, None, Some(&repl),
-                                    |bps| top_liq.encode_calldata(U256::from(liq_gas_cost), bps),
+                                    |bps| top_liq.encode_calldata(U256::from(real_gas_cost), bps),
                                 ) {
                                     match rpc.rt.block_on(client.send_differential_bundles(&guard, &permit, &diff.per_builder, &diff.fallback)) {
                                         Ok(rep) => {

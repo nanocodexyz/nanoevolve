@@ -1,21 +1,27 @@
 //! Dual-leg non-atomic HyperCore <-> Ethereum CEX-DEX execution coordinator + CrossSafetyGuard.
 
-use crate::cross_chain::eth_exec::{ETH_USDC, ETH_USDT, ETH_WETH, FLASHBOTS_PROTECT_RPC, encode_swap_router_single, eth_token_address, quote_eth_univ3_exact, submit_eth_swap_private};
-use crate::cross_chain::hl_exec::{HlOrderSpec, normalize_wire_decimal, place_ioc_order};
-use crate::cross_chain::shadow::SHADOW_POOLS;
-use alloy_primitives::U256;
-use crate::cross_chain::planner;
-use crate::cross_chain::shadow::fetch_live_cross_state;
-use crate::cross_chain::types::*;
+use super::eth_exec::{FLASHBOTS_PROTECT_RPC, encode_swap_router_single, submit_eth_swap_private};
+use super::hl_exec::{HlOrderSpec, fetch_account_state, normalize_wire_decimal, place_ioc_order};
+use super::planner;
+use super::quote::{self, Basis, Request, StableQuote, now_ms};
+use super::shadow::{SHADOW_POOLS, fetch_live_cross_state};
+use super::types::*;
+use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_signer_local::PrivateKeySigner;
-use serde::Serialize;
-use std::fs::OpenOptions;
-use std::io::Write;
+use serde_json::{Value, json};
+use std::{
+    fs::{File, OpenOptions},
+    io::Write,
+    path::Path,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LegOrder { EthFirst, HlFirst }
+pub enum LegOrder {
+    EthFirst,
+    HlFirst,
+}
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CrossLiveConfig {
     pub eth_rpc: String,
     pub hl_key_hex: Option<String>,
@@ -45,29 +51,74 @@ pub struct CrossSafetyGuard {
 
 impl CrossSafetyGuard {
     pub fn new(max_notional_usd: f64, max_net_delta_usd: f64, max_daily_loss_usd: f64, min_net_profit_usd: f64) -> Self {
-        Self { max_notional_usd, max_net_delta_usd, max_daily_loss_usd, min_net_profit_usd, net_delta_usd: 0.0, daily_pnl_usd: 0.0, consecutive_failures: 0, max_consecutive_failures: 3, killed: false }
+        Self {
+            max_notional_usd,
+            max_net_delta_usd,
+            max_daily_loss_usd,
+            min_net_profit_usd,
+            net_delta_usd: 0.0,
+            daily_pnl_usd: 0.0,
+            consecutive_failures: 0,
+            max_consecutive_failures: 3,
+            killed: false,
+        }
     }
     pub fn check(&self, send_enabled: bool, notional_usd: f64, net_profit_usd: f64, quote_age_ms: u64) -> Option<&'static str> {
-        if !send_enabled { return Some("dry_run"); }
-        if self.killed { return Some("kill_switch_active"); }
-        if self.consecutive_failures >= self.max_consecutive_failures { return Some("consecutive_failures_halt"); }
-        if self.daily_pnl_usd <= -self.max_daily_loss_usd { return Some("daily_loss_cap_exceeded"); }
-        if quote_age_ms > STALE_QUOTE_MS { return Some("stale_quote"); }
-        if notional_usd <= 0.0 || notional_usd > self.max_notional_usd { return Some("notional_exceeds_cap"); }
-        if net_profit_usd < self.min_net_profit_usd { return Some("below_min_profit"); }
-        if self.net_delta_usd.abs() + notional_usd > self.max_net_delta_usd { return Some("delta_cap_exceeded"); }
+        if !send_enabled {
+            return Some("dry_run");
+        }
+        if ![
+            notional_usd,
+            net_profit_usd,
+            self.net_delta_usd,
+            self.daily_pnl_usd,
+            self.max_notional_usd,
+            self.max_net_delta_usd,
+            self.max_daily_loss_usd,
+            self.min_net_profit_usd,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+        {
+            return Some("invalid_amount");
+        }
+        if self.killed {
+            return Some("kill_switch_active");
+        }
+        if self.consecutive_failures >= self.max_consecutive_failures {
+            return Some("consecutive_failures_halt");
+        }
+        if self.daily_pnl_usd <= -self.max_daily_loss_usd {
+            return Some("daily_loss_cap_exceeded");
+        }
+        if quote_age_ms > STALE_QUOTE_MS {
+            return Some("stale_quote");
+        }
+        if notional_usd <= 0.0 || notional_usd > self.max_notional_usd {
+            return Some("notional_exceeds_cap");
+        }
+        if net_profit_usd < self.min_net_profit_usd {
+            return Some("below_min_profit");
+        }
+        if self.net_delta_usd.abs() + notional_usd > self.max_net_delta_usd {
+            return Some("delta_cap_exceeded");
+        }
         None
     }
     pub fn record_fill(&mut self, delta_change_usd: f64, realized_pnl_usd: f64) {
         self.net_delta_usd += delta_change_usd;
         self.daily_pnl_usd += realized_pnl_usd;
         self.consecutive_failures = 0;
-        if self.daily_pnl_usd <= -self.max_daily_loss_usd || self.net_delta_usd.abs() > self.max_net_delta_usd { self.killed = true; }
+        if self.daily_pnl_usd <= -self.max_daily_loss_usd || self.net_delta_usd.abs() > self.max_net_delta_usd {
+            self.killed = true;
+        }
     }
     pub fn record_failure(&mut self, unhedged_delta_usd: f64) {
         self.net_delta_usd += unhedged_delta_usd;
         self.consecutive_failures += 1;
-        if self.consecutive_failures >= self.max_consecutive_failures || self.net_delta_usd.abs() > self.max_net_delta_usd { self.killed = true; }
+        if self.consecutive_failures >= self.max_consecutive_failures || self.net_delta_usd.abs() > self.max_net_delta_usd {
+            self.killed = true;
+        }
     }
 }
 
@@ -79,130 +130,239 @@ pub struct CrossLiveSummary {
     pub best_net_profit_usd: f64,
 }
 
-#[derive(Serialize)]
-struct CrossLedgerRow {
-    ts_ms: u64, coin: String, direction: String, notional_usd: f64, spread_bps: f64, est_net_usd: f64, mode: String, status: String,
+fn record(f: &mut File, row: Value) -> Result<(), String> {
+    writeln!(f, "{row}").and_then(|()| f.sync_data()).map_err(|e| e.to_string())
 }
 
-fn append_cross_ledger(path: &str, row: &CrossLedgerRow) {
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = serde_json::to_writer(&mut f, row);
-        let _ = f.write_all(b"\n");
+/// Top-level "ok" can contain an error, a resting order or a partial fill.
+fn filled_lots(response: &Value, precision: u8) -> Result<u64, String> {
+    let statuses = response["response"]["data"]["statuses"].as_array().ok_or("missing order status")?;
+    if response["status"] != "ok" || statuses.len() != 1 {
+        return Err("unknown order response".into());
     }
+    let filled = &statuses[0]["filled"];
+    let amount = filled["totalSz"].as_str().ok_or("IOC did not fill")?;
+    let price: f64 = filled["avgPx"].as_str().ok_or("missing fill price")?.parse().map_err(|_| "invalid fill price")?;
+    let lots = amount.parse::<f64>().map_err(|_| "invalid fill size")? * 10f64.powi(precision.into());
+    if !price.is_finite() || price <= 0.0 || !lots.is_finite() || lots < 1.0 || lots > 9_007_199_254_740_991.0 || (lots - lots.round()).abs() > 1e-6 {
+        return Err("invalid IOC fill".into());
+    }
+    Ok(lots.round() as u64)
+}
+
+/// Require the actual spot leg before any hedge. No IOC on an ACK, reorg,
+/// reverted swap, unknown output or receipt for a different account.
+fn check_swap(receipt: &Value, canonical: &Value, hash: B256, sender: Address, req: &Request, q: StableQuote) -> Result<(), String> {
+    use super::eth_exec::UNIV3_SWAP_ROUTER_02;
+    use crate::landing::settle::quantity;
+    if receipt["transactionHash"] != json!(hash)
+        || receipt["from"] != json!(sender)
+        || receipt["to"] != json!(UNIV3_SWAP_ROUTER_02)
+        || quantity(&receipt["status"])? != 1
+        || receipt["blockHash"].as_str().is_none_or(|h| canonical["hash"] != h)
+        || quantity(&canonical["number"])? != quantity(&receipt["blockNumber"])?
+    {
+        return Err("unconfirmed spot leg".into());
+    }
+    let owner = sender.into_word();
+    let transfer = keccak256("Transfer(address,address,uint256)");
+    let (mut base, mut cash) = (U256::ZERO, U256::ZERO);
+    for l in receipt["logs"].as_array().ok_or("missing swap logs")? {
+        if l["topics"][0] != json!(transfer) {
+            continue;
+        }
+        let token: Address = serde_json::from_value(l["address"].clone()).map_err(|_| "bad transfer token")?;
+        if token != req.base && token != req.stable {
+            continue;
+        }
+        let incoming = l["topics"][2] == json!(owner);
+        let outgoing = l["topics"][1] == json!(owner);
+        if !incoming && !outgoing {
+            continue;
+        }
+        if incoming == outgoing || incoming != ((token == req.base) != req.sell_base()) || l["removed"] == true {
+            return Err("unexpected token movement".into());
+        }
+        let raw: B256 = serde_json::from_value(l["data"].clone()).map_err(|_| "invalid transfer")?;
+        let sum = if token == req.base { &mut base } else { &mut cash };
+        *sum = sum.checked_add(U256::from_be_slice(raw.as_slice())).ok_or("transfer overflow")?;
+    }
+    if base < req.units || cash.is_zero() || (req.sell_base() && (cash < q.amount || base != req.units)) || (!req.sell_base() && cash != q.amount) {
+        return Err("spot amounts did not match quote".into());
+    }
+    // An exact-input buy can deliver extra base; never leave a hedgeable lot
+    // unaccounted for or round up into a short position.
+    if base - req.units >= req.units / U256::from(req.lots) {
+        return Err("unexpected extra base lots".into());
+    }
+    Ok(())
+}
+
+async fn confirm_swap(client: &reqwest::Client, rpc: &str, hash: B256, sender: Address, req: &Request, q: StableQuote) -> Result<Value, String> {
+    use crate::{landing::settle::quantity, live::discovery::rpc_call};
+    for _ in 0..30 {
+        let receipt = rpc_call(client, rpc, "eth_getTransactionReceipt", json!([hash])).await?;
+        if !receipt.is_null() {
+            let height = quantity(&receipt["blockNumber"])?;
+            let head = quantity(&rpc_call(client, rpc, "eth_blockNumber", json!([])).await?)?;
+            if head > height {
+                let header = rpc_call(client, rpc, "eth_getBlockByNumber", json!([receipt["blockNumber"], false])).await?;
+                check_swap(&receipt, &header, hash, sender, req, q)?;
+                return Ok(receipt);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    Err(format!("unconfirmed ETH leg {hash}; do not resubmit"))
+}
+
+fn killed(dir: &Path) -> bool {
+    ["KILL", "KILL_SWITCH"].iter().any(|name| dir.join(name).try_exists().unwrap_or(true))
+}
+
+struct Candidate {
+    symbol: String,
+    asset_idx: u32,
+    request: Request,
+    price: Basis,
+    quote: StableQuote,
+    fee: u32,
 }
 
 pub async fn run_hl_eth_live(cfg: &CrossLiveConfig) -> Result<CrossLiveSummary, String> {
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).user_agent("hl-mev/0.1").build().map_err(|e| format!("http: {e}"))?;
-    let signer = match cfg.hl_key_hex.as_deref() {
-        Some(k) if !k.is_empty() => Some(k.trim().parse::<PrivateKeySigner>().map_err(|e| format!("hl key: {e}"))?),
-        _ => None,
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).user_agent("hl-mev/0.1").build().map_err(|e| e.to_string())?;
+    let dir = Path::new(&cfg.data_dir);
+    let mut out = OpenOptions::new().append(true).create(true).open(dir.join("basis_observations.jsonl")).map_err(|e| e.to_string())?;
+    let lock = dir.join("cross_unreconciled.jsonl");
+    let signer = if cfg.send {
+        if cfg.leg_order != LegOrder::EthFirst || lock.try_exists().unwrap_or(true) || killed(dir) {
+            return Err("unsupported order, kill switch or unresolved pair".into());
+        }
+        let key = cfg.hl_key_hex.as_deref().ok_or("missing cross-chain signer")?;
+        let s = key.trim().parse::<PrivateKeySigner>().map_err(|_| "invalid cross-chain signer")?;
+        let acct = fetch_account_state(&client, s.address()).await?;
+        if !acct.open_positions.is_empty() || acct.total_ntl_pos_usd != 0.0 || !acct.withdrawable_usd.is_finite() || acct.withdrawable_usd <= 0.0 {
+            return Err("non-flat or unfunded HyperCore account".into());
+        }
+        Some(s)
+    } else {
+        None
     };
-    let mut guard = CrossSafetyGuard::new(cfg.max_notional_usd, cfg.max_net_delta_usd, cfg.max_daily_loss_usd, cfg.min_net_profit_usd);
-    let ledger_path = format!("{}/hl_eth_cross_ledger.jsonl", cfg.data_dir);
+    let guard = CrossSafetyGuard::new(cfg.max_notional_usd, cfg.max_net_delta_usd, cfg.max_daily_loss_usd, cfg.min_net_profit_usd);
     let mut summary = CrossLiveSummary::default();
-
-    let mut tick: usize = 0;
-    while cfg.ticks == 0 || tick < cfg.ticks {
-        let snap = fetch_live_cross_state(&client, &cfg.eth_rpc).await?;
+    while cfg.ticks == 0 || summary.ticks < cfg.ticks {
+        if killed(dir) {
+            break;
+        }
+        let mut snap = fetch_live_cross_state(&client, &cfg.eth_rpc).await?;
+        snap.state.params.max_inventory_usd = cfg.max_notional_usd.min(cfg.max_net_delta_usd);
+        snap.state.params.daily_loss_cap_usd = cfg.max_daily_loss_usd;
         let mut output = CrossChainOutput::default();
-        planner::scan_all(&snap.state, &mut output);
+        planner::candidates(&snap.state, &mut output);
         summary.ticks += 1;
-        summary.opportunities += output.plan_count;
-
-        println!("[hl-eth-live] tick={}/{} pools={} perps={} opps={} gas={:.2}gwei fetch={}ms scan={}us",
-            tick + 1, cfg.ticks, snap.eth_pools_live, snap.hl_perps_live, output.plan_count,
-            snap.state.params.eth_gas_price_gwei, snap.fetch_ms, output.scan_time_us);
-
-        for pi in 0..output.plan_count {
-            let p = &output.plans[pi];
-            let asset = &snap.state.assets[p.asset_idx as usize];
-            let coin = asset.symbol_str().to_string();
-            let notional = p.optimal_size_base * asset.perp_mark_px;
-            let dir = match p.direction { CrossDirection::BuyEthSellHl => "buy_eth->sell_hl", CrossDirection::SellEthBuyHl => "sell_eth->buy_hl" };
-            // Mandatory multi-tick QuoterV2 verification on Ethereum mainnet (eliminates thin-tick phantoms!)
-            let Some(base_tok) = eth_token_address(&coin) else { continue };
-            let eth_pool = &asset.eth_pools[p.eth_pool_idx as usize];
-            let pool_cfg = SHADOW_POOLS.iter().filter(|c| c.asset_symbol == coin).nth(p.eth_pool_idx as usize);
-            let quote_tok = match pool_cfg {
-                Some(c) if c.quote_is_weth => ETH_WETH,
-                Some(c) if c.address == "c7bbec68d12a0d1830360f8ec58fa599ba1b0e9b" || c.address == "11b815efb8f581194ae79006d24e0d814b7697f6" => ETH_USDT,
-                _ => ETH_USDC,
-            };
-            let (tin, tout, amt_in_raw, quote_dec, base_dec) = match p.direction {
-                CrossDirection::SellEthBuyHl => (base_tok, quote_tok, U256::from((p.optimal_size_base * 10f64.powi(eth_pool.base_decimals as i32)).max(1.0) as u128), eth_pool.quote_decimals, eth_pool.base_decimals),
-                CrossDirection::BuyEthSellHl => {
-                    let q_human = (p.optimal_size_base * asset.perp_mark_px) / eth_pool.quote_usd_price.max(1e-9);
-                    (quote_tok, base_tok, U256::from((q_human * 10f64.powi(eth_pool.quote_decimals as i32)).max(1.0) as u128), eth_pool.quote_decimals, eth_pool.base_decimals)
+        let mut best: Option<Candidate> = None;
+        for plan in &output.plans[..output.plan_count] {
+            let asset = &snap.state.assets[plan.asset_idx as usize];
+            let coin = asset.symbol_str();
+            let direction = if plan.direction == CrossDirection::BuyEthSellHl { "buy_base" } else { "sell_base" };
+            let check = async {
+                let pool = SHADOW_POOLS.iter().filter(|c| c.asset_symbol == coin).nth(plan.eth_pool_idx as usize).ok_or("unknown pool")?;
+                let precision = *snap.lot_decimals.get(coin).ok_or("unknown lot")?;
+                let asset_idx = *snap.hl_asset_indices.get(coin).ok_or("unknown asset")?;
+                let req = Request::new(pool, plan, precision)?;
+                let q = quote::stable_quote(&client, &cfg.eth_rpc, &req).await?;
+                let book = quote::fresh_book(&client, coin).await?;
+                let basis = quote::price(&req, q, &book, asset, &snap.state.params, now_ms())?;
+                Ok::<_, String>(Candidate { symbol: coin.into(), asset_idx, request: req, price: basis, quote: q, fee: pool.fee_ppm })
+            }
+            .await;
+            let c = match check {
+                Ok(c) => c,
+                Err(e) => {
+                    record(
+                        &mut out,
+                        json!({"time_ms":now_ms(),"event":"quote_skip","symbol":coin,"direction":direction,"reason":e.chars().take(100).collect::<String>()}),
+                    )?;
+                    continue;
                 }
             };
-            let qv = match quote_eth_univ3_exact(&client, &cfg.eth_rpc, tin, tout, eth_pool.fee_ppm, amt_in_raw).await {
-                Ok(q) if !q.amount_out_raw.is_zero() => q,
-                Ok(_) => { println!("[hl-eth-live] QUOTER_ZERO_SKIP {coin} {dir} est_net=${:.2} (thin single-tick phantom)", p.net_profit_usd); continue; }
-                Err(e) => { println!("[hl-eth-live] QUOTER_REVERT_SKIP {coin} {dir} err={}", &e[..e.len().min(90)]); continue; }
-            };
-            let out_f = crate::venues::univ3::u256_to_f64(qv.amount_out_raw);
-            let verified_net_usd = match p.direction {
-                CrossDirection::SellEthBuyHl => {
-                    let eth_usd_received = (out_f / 10f64.powi(quote_dec as i32)) * eth_pool.quote_usd_price;
-                    let (hl_buy_vwap, filled) = planner::l2_vwap_sell(&asset.perp_asks, asset.perp_ask_count, p.optimal_size_base);
-                    if filled < p.optimal_size_base * 0.99 { continue; }
-                    eth_usd_received - (p.optimal_size_base * hl_buy_vwap) - p.hl_fee_usd - p.eth_gas_usd
-                }
-                CrossDirection::BuyEthSellHl => {
-                    let base_received = out_f / 10f64.powi(base_dec as i32);
-                    let eth_usd_spent = p.optimal_size_base * asset.perp_mark_px;
-                    let (hl_sell_vwap, filled) = planner::l2_vwap_sell(&asset.perp_bids, asset.perp_bid_count, base_received);
-                    if filled < base_received * 0.99 { continue; }
-                    (base_received * hl_sell_vwap) - eth_usd_spent - p.hl_fee_usd - p.eth_gas_usd
-                }
-            };
-            if verified_net_usd <= 0.0 {
-                println!("[hl-eth-live] QUOTER_NEG_SKIP {coin} {dir} est=${:.2} -> real_quoter_net=${:.2} (ticks_crossed={})", p.net_profit_usd, verified_net_usd, qv.ticks_crossed);
+            let b = c.price;
+            let status = guard.check(true, b.notional, b.entry_net, now_ms().saturating_sub(b.book_ms));
+            record(
+                &mut out,
+                json!({"time_ms":now_ms(),"event":"basis_quote","symbol":coin,"direction":direction,
+                "stable":c.request.stable,"direct":c.request.direct(),"price":b,"status":status.unwrap_or("paper_only")}),
+            )?;
+            if status.is_some() || b.entry_net <= 0.0 {
                 continue;
             }
-            println!("[hl-eth-live] VERIFIED_OPP {coin} {dir} size={:.4} real_net=${:.2} ticks={} gas={}", p.optimal_size_base, verified_net_usd, qv.ticks_crossed, qv.gas_estimate);
-            if verified_net_usd > summary.best_net_profit_usd { summary.best_net_profit_usd = verified_net_usd; }
-            let min_out = qv.amount_out_raw.saturating_mul(U256::from(995u64)) / U256::from(1000u64);
-
-            if let Some(reason) = guard.check(cfg.send, notional, verified_net_usd, 0) {
-                append_cross_ledger(&ledger_path, &CrossLedgerRow { ts_ms: snap.state.params.now_ms, coin, direction: dir.into(), notional_usd: notional, spread_bps: p.gross_spread_bps, est_net_usd: verified_net_usd, mode: if cfg.send { "live".into() } else { "dry_run".into() }, status: reason.into() });
-                continue;
-            }
-
-            if let (Some(s), Some(&hl_idx)) = (signer.as_ref(), snap.hl_asset_indices.get(&coin)) {
-                // Leg 1 (EthFirst): execute verified Ethereum SwapRouter02 tx via Flashbots Protect first!
-                if cfg.leg_order == LegOrder::EthFirst {
-                    let eth_cd = encode_swap_router_single(tin, tout, eth_pool.fee_ppm, s.address(), amt_in_raw, min_out);
-                    let gas_lim = qv.gas_estimate.max(180_000).saturating_mul(130) / 100;
-                    if let Err(e) = submit_eth_swap_private(&client, &cfg.eth_rpc, FLASHBOTS_PROTECT_RPC, s, eth_cd, gas_lim, 100_000_000).await {
-                        println!("[hl-eth-live] ETH_LEG_ABORT {coin}: {e}");
-                        guard.record_failure(0.0);
-                        continue;
-                    }
-                }
-                let is_buy_hl = matches!(p.direction, CrossDirection::SellEthBuyHl);
-                let base_px = if is_buy_hl { asset.perp_asks[0].px } else { asset.perp_bids[0].px };
-                for (attempt, slip_bps) in [5.0f64, 15.0, 30.0].iter().enumerate() {
-                    let px = if is_buy_hl { base_px * (1.0 + slip_bps / 10_000.0) } else { base_px * (1.0 - slip_bps / 10_000.0) };
-                    let order = HlOrderSpec { asset_idx: hl_idx, is_buy: is_buy_hl, limit_px: normalize_wire_decimal(px, 4), sz: normalize_wire_decimal(p.optimal_size_base, 4), reduce_only: false, tif: "Ioc".into() };
-                    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-                    match place_ioc_order(&client, s, &order, nonce, true).await {
-                        Ok(resp) => {
-                            summary.hl_orders_sent += 1;
-                            if resp.get("status").and_then(|v| v.as_str()) == Some("ok") {
-                                guard.record_fill(0.0, p.net_profit_usd);
-                                append_cross_ledger(&ledger_path, &CrossLedgerRow { ts_ms: nonce, coin: coin.clone(), direction: dir.into(), notional_usd: notional, spread_bps: p.gross_spread_bps, est_net_usd: verified_net_usd, mode: "live".into(), status: format!("hl_ioc_ok_try{}", attempt + 1) });
-                                break;
-                            }
-                        }
-                        Err(_) if attempt == 2 => { guard.record_failure(if is_buy_hl { -notional } else { notional }); }
-                        Err(_) => {}
-                    }
-                }
+            summary.opportunities += 1;
+            summary.best_net_profit_usd = summary.best_net_profit_usd.max(b.entry_net);
+            println!("BASIS_QUOTE {coin} {direction} block={} entry_after_reserves={:.4} (not PnL)", b.eth_block, b.entry_net);
+            if c.request.direct() && best.as_ref().is_none_or(|prev| b.entry_net > prev.price.entry_net) {
+                best = Some(c);
             }
         }
-        tick += 1;
-        if cfg.ticks == 0 || tick < cfg.ticks { tokio::time::sleep(std::time::Duration::from_millis(cfg.poll_ms)).await; }
+        println!("hl-eth tick={} candidates={} fee_and_age_passes={} read_only={}", summary.ticks, output.plan_count, summary.opportunities, !cfg.send);
+        if let (Some(s), Some(c)) = (&signer, best) {
+            let b = c.price;
+            let req = &c.request;
+            // This adapter can only execute a direct stable/base pool. It
+            // cannot settle a synthetic WETH mark or an unquoted second hop.
+            let acct = fetch_account_state(&client, s.address()).await?;
+            if !acct.open_positions.is_empty()
+                || acct.total_ntl_pos_usd != 0.0
+                || !acct.withdrawable_usd.is_finite()
+                || acct.withdrawable_usd < 2.0 * b.notional
+            {
+                return Err("insufficient free margin or existing exposure".into());
+            }
+            if killed(dir) || guard.check(true, b.notional, b.entry_net, now_ms().saturating_sub(b.book_ms)).is_some() {
+                return Err("quote expired or stopped ahead of ETH leg".into());
+            }
+            // Single invocation, no automatic replacement. The lock stays
+            // until a human reconciles both positions, including after restart.
+            let mut pending = OpenOptions::new().create_new(true).write(true).open(&lock).map_err(|e| e.to_string())?;
+            record(
+                &mut pending,
+                json!({"event":"intent","time_ms":now_ms(),"address":s.address(),"coin":c.symbol,"lots":req.lots,
+                "precision":req.precision,"buy_perp":req.sell_base(),"quote":b}),
+            )?;
+            let (tin, tout, amount_in, min_out) =
+                if req.sell_base() { (req.base, req.stable, req.units, c.quote.amount) } else { (req.stable, req.base, c.quote.amount, req.units) };
+            let eth_cd = encode_swap_router_single(tin, tout, c.fee, s.address(), amount_in, min_out);
+            let hash = submit_eth_swap_private(&client, &cfg.eth_rpc, FLASHBOTS_PROTECT_RPC, s, eth_cd, b.gas_limit, &b).await?;
+            let hash: B256 = hash.parse().map_err(|_| "unrecognized ETH submission; check positions")?;
+            record(&mut pending, json!({"event":"eth_submitted","time_ms":now_ms(),"hash":hash}))?;
+            let receipt = confirm_swap(&client, &cfg.eth_rpc, hash, s.address(), req, c.quote).await?;
+            record(&mut pending, json!({"event":"eth_confirmed","time_ms":now_ms(),"receipt":receipt}))?;
+            if killed(dir) {
+                return Err("stop active with spot exposure; reconcile ETH transaction".into());
+            }
+            // Use an actual price level, not a fixed-decimal synthetic limit.
+            let order = HlOrderSpec {
+                asset_idx: c.asset_idx,
+                is_buy: req.sell_base(),
+                limit_px: normalize_wire_decimal(b.hedge_limit, 8),
+                sz: normalize_wire_decimal(b.size, usize::from(req.precision)),
+                reduce_only: false,
+                tif: "Ioc".into(),
+            };
+            let nonce = now_ms();
+            let response = place_ioc_order(&client, s, &order, nonce, true).await?;
+            summary.hl_orders_sent += 1;
+            record(&mut pending, json!({"event":"ioc_response","nonce":nonce,"response":response}))?;
+            let filled = filled_lots(&response, req.precision)?;
+            if filled != req.lots {
+                return Err(format!("unhedged exposure: {filled}/{} lots; stopped", req.lots));
+            }
+            record(&mut pending, json!({"event":"paired_open","time_ms":now_ms(),"lots":filled}))?;
+            // Opening a trade, even with both fills, realizes no round-trip profit.
+            return Ok(summary);
+        }
+        if cfg.ticks == 0 || summary.ticks < cfg.ticks {
+            tokio::time::sleep(std::time::Duration::from_millis(cfg.poll_ms.max(3000))).await;
+        }
     }
     Ok(summary)
 }
@@ -210,6 +370,34 @@ pub async fn run_hl_eth_live(cfg: &CrossLiveConfig) -> Result<CrossLiveSummary, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ack_and_partial_fill_are_not_full_fills() {
+        for r in [json!({"status":"ok"}), json!({"status":"ok","response":{"data":{"statuses":[{"error":"no match"}]}}})] {
+            assert!(filled_lots(&r, 2).is_err());
+        }
+        let r = json!({"status":"ok","response":{"data":{"statuses":[{"filled":{"totalSz":"0.31","avgPx":"87.23"}}]}}});
+        assert_eq!(filled_lots(&r, 2).unwrap(), 31);
+        assert!(filled_lots(&r, 1).is_err());
+    }
+
+    #[test]
+    fn receipt_must_match_the_sender_direction_and_canonical_block() {
+        let sender = Address::with_last_byte(11);
+        let hash = B256::with_last_byte(12);
+        let plan = CrossPlan { direction: CrossDirection::SellEthBuyHl, optimal_size_base: 1.0, ..Default::default() };
+        let req = Request::new(&SHADOW_POOLS[0], &plan, 4).unwrap();
+        let q = StableQuote { amount: U256::from(1_500_000_000), gas: 120000, block: 100, block_time: 10, base_fee: 1 };
+        let log = |asset: Address, from: Address, to: Address, qty: U256| json!({"address":asset,"topics":[keccak256("Transfer(address,address,uint256)"),from.into_word(),to.into_word()],"data":B256::from(qty.to_be_bytes::<32>())});
+        let header = json!({"number":"0x65","hash":B256::with_last_byte(18)});
+        let mut receipt = json!({"to":super::super::eth_exec::UNIV3_SWAP_ROUTER_02,"from":sender,"status":"0x1","transactionHash":hash,
+            "blockNumber":"0x65","blockHash":header["hash"],"logs":[log(req.base,sender,Address::ZERO,req.units),log(req.stable,Address::ZERO,sender,q.amount)]});
+        assert!(check_swap(&receipt, &header, hash, sender, &req, q).is_ok());
+        assert!(check_swap(&receipt, &header, hash, Address::ZERO, &req, q).is_err());
+        assert!(check_swap(&receipt, &Value::Null, hash, sender, &req, q).is_err());
+        receipt["status"] = json!("0x0");
+        assert!(check_swap(&receipt, &header, hash, sender, &req, q).is_err());
+    }
+
     #[test]
     fn cross_safety_guard_enforces_all_invariants() {
         let mut g = CrossSafetyGuard::new(10_000.0, 15_000.0, 500.0, 5.0);

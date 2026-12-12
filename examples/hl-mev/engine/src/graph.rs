@@ -14,6 +14,8 @@ pub struct Edge {
     /// Cached negative log marginal spot rate for Bellman-Ford / SPFA.
     pub neg_log_rate: f64,
     pub active: bool,
+    /// Raw input until the first unmodelled liquidity change.
+    pub input_limit: f64,
 }
 
 /// Fixed-capacity pool graph. Allocate on the heap ONCE at startup.
@@ -110,6 +112,7 @@ impl PoolGraph {
             zero_for_one: zfo,
             neg_log_rate: 0.0,
             active: true,
+            input_limit: f64::INFINITY,
         };
         self.edge_count += 1;
 

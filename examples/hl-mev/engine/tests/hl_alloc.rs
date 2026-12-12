@@ -455,3 +455,60 @@ fn cross_chain_hot_path_allocates_nothing() {
         assert!(output.plan_count <= MAX_CROSS_PLANS, "plan count bounded");
     });
 }
+
+#[test]
+fn flash_shortlist_with_oracle_depth_is_allocation_free() {
+    on_big_stack(|| {
+        use alloy_primitives::Address;
+        use hl_mev::graph::PoolGraph;
+        use hl_mev::limits::addrs;
+        use hl_mev::live::cycles::Cycles;
+        use hl_mev::types::*;
+        use hl_mev::venues::oracle::{HYPE_USDC, QuotedPool};
+        let mut g = PoolGraph::new_boxed();
+        let w = g.add_token(addrs::WHYPE, 18, b"WHYPE");
+        let u = g.add_token(addrs::USDC, 6, b"USDC");
+        let mut quotes = QuotedPool::default();
+        quotes.forward.inputs[..2].copy_from_slice(&[10u128.pow(18), 100 * 10u128.pow(18)]);
+        quotes.forward.outputs[..2].copy_from_slice(&[61_000_000, 6_100_000_000]);
+        g.add_pool(PoolEntry { address: HYPE_USDC, token0: w, token1: u, data: PoolData::Quoted(quotes) });
+        g.add_pool(PoolEntry {
+            address: Address::with_last_byte(42), token0: w, token1: u,
+            data: PoolData::UniV2(UniV2State { reserve0: 1_000 * 10u128.pow(18), reserve1: 60_000_000_000, fee_ppm: 500 }),
+        });
+        let paths = Cycles::new(&g).unwrap();
+        let before = probe();
+        let plan = std::hint::black_box(paths.rank(&g, 100_000_000));
+        let after = probe();
+        assert_eq!(after - before, 0);
+        assert_eq!(plan.count, 1);
+        assert!(plan.fees[0].min_profit > 1);
+    });
+}
+
+#[test]
+fn liquidation_split_allocates_nothing_after_setup() {
+    use hl_mev::oev::route::{Curve, Point, Solver, POOLS, SLICES};
+    let curves: [Curve; POOLS] = std::array::from_fn(|i| Curve {
+        pool: alloy_primitives::Address::with_last_byte(i as u8 + 1),
+        points: std::array::from_fn(|j| Point {
+            cost: (j as u128 + 1).pow(2) * (i as u128 + 2),
+            gas: 70_000 + j as u32 * 12_000,
+        }),
+    });
+    let mut solver = Solver::default();
+    let sales: [Curve; POOLS] = std::array::from_fn(|i| Curve {
+        pool: alloy_primitives::Address::with_last_byte(i as u8 + 20),
+        points: std::array::from_fn(|j| Point {cost: (j as u128+1)*100,gas: 100_000}),
+    });
+    let before = probe();
+    for _ in 0..64 {
+        let s = solver.solve(std::hint::black_box(&curves))[0].unwrap();
+        assert_eq!(s.slices.iter().map(|v| *v as usize).sum::<usize>(), SLICES);
+        assert!(s.offer(1000, 50).is_some());
+        let trade=solver.allocate(&sales,&curves,100)[0].unwrap();
+        assert_eq!(trade.wrapped,2000);
+        assert!(solver.partial(&sales,&curves,2000,None)[0].is_some());
+    }
+    assert_eq!(probe() - before, 0);
+}

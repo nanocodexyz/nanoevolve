@@ -7,8 +7,14 @@ use std::process;
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: hl-mev <backtest|dst|shadow|hip-shadow|pack|wallet|deploy-executor|live|hl-eth-dst|hl-eth-shadow|hl-eth-live> [options]");
+        eprintln!("Usage: hl-mev <backtest|dst|shadow|flash-shadow|lend-replay|hip-shadow|pack|wallet|deploy-executor|live|hl-eth-dst|hl-eth-shadow|hl-eth-live> [options]");
         process::exit(1);
+    }
+    // A custom RPC URL does not establish protected, ordered inclusion.
+    // Keep this public example read-only until a bundle transport is configured.
+    if args[2..].iter().any(|s| matches!(s.split('=').next(), Some("--send" | "--key-hex"))) {
+        eprintln!("Read-only CLI: no private bundle transport is configured. Do not supply signing keys.");
+        process::exit(2);
     }
     match args[1].as_str() {
         "backtest" => cmd_backtest(&args[2..]),
@@ -19,6 +25,8 @@ fn main() {
         "hl-eth-dst" => cmd_hl_eth_dst(&args[2..]),
         "wallet" => cmd_wallet(&args[2..]),
         "deploy-executor" => cmd_deploy_executor(&args[2..]),
+        "flash-shadow" => cmd_flash_shadow(&args[2..]),
+        "lend-replay" => cmd_lend_replay(&args[2..]),
         "live" => cmd_live(&args[2..]),
         "hl-eth-shadow" => cmd_hl_eth_shadow(&args[2..]),
         "hl-eth-live" => cmd_hl_eth_live(&args[2..]),
@@ -212,36 +220,18 @@ fn cmd_hl_eth_shadow(args: &[String]) {
 }
 
 fn cmd_hip_shadow(args: &[String]) {
-    let mut rpc = "https://rpc.hyperliquid.xyz/evm".to_string();
-    let mut blocks = 5usize;
-    let mut params_path = String::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--rpc" => { i += 1; if i < args.len() { rpc = args[i].clone(); } }
-            "--blocks" => { i += 1; if i < args.len() { blocks = args[i].parse().unwrap_or(5); } }
-            "--params" => { i += 1; if i < args.len() { params_path = args[i].clone(); } }
-            _ => {}
-        }
-        i += 1;
+    if !args.chunks(2).all(|kv| kv.len()==2 && matches!(kv[0].as_str(),"--rpc"|"--blocks")) {
+        eprintln!("Usage: hl-mev hip-shadow [--rpc URL] [--blocks samples]");
+        process::exit(2);
     }
-    let params = if params_path.is_empty() {
-        hl_mev::strategy::StrategyParams::default()
-    } else {
-        serde_json::from_str(&fs::read_to_string(&params_path).expect("read params")).expect("parse params")
-    };
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let reports = rt.block_on(hl_mev::live::run_hip_shadow(&rpc, blocks, &params));
-    println!("hip-shadow: {} reports", reports.len());
-    for r in &reports {
-        println!(
-            "  block={} hip3_dexs={} hip3_markets={} hip4_outcomes={} hip2_grids={} opps={} latency={}us",
-            r.block_number, r.hip3_dex_count, r.hip3_market_count,
-            r.hip4_outcome_count, r.hip2_grid_count, r.opportunities_found, r.plan_latency_us
-        );
+    let rpc = arg_val(args, "--rpc").unwrap_or_else(|| "https://rpc.hyperliquid.xyz/evm".into());
+    let blocks = arg_val(args, "--blocks").map_or(5, |v| v.parse().unwrap_or(0));
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    match rt.block_on(hl_mev::live::run_hip_shadow(&rpc, blocks)) {
+        Ok(reports) => for r in reports { println!("{r}"); },
+        Err(e) => { eprintln!("hip-shadow: {e}"); process::exit(1); }
     }
 }
-
 
 fn arg_val(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
@@ -261,10 +251,8 @@ fn cmd_wallet(args: &[String]) {
 
 fn cmd_deploy_executor(args: &[String]) {
     let rpc = arg_val(args, "--rpc").unwrap_or_else(|| "https://rpc.hyperliquid.xyz/evm".to_string());
-    let send = args.iter().any(|a| a == "--send");
-    let key = arg_val(args, "--key-hex").or_else(|| env::var("MEV_PRIVATE_KEY").ok());
     let rt = tokio::runtime::Runtime::new().expect("tokio");
-    if let Err(e) = rt.block_on(hl_mev::live::executor::deploy_executor(&rpc, key.as_deref(), send)) {
+    if let Err(e) = rt.block_on(hl_mev::live::executor::deploy_executor(&rpc, None, false)) {
         eprintln!("deploy-executor error: {e}"); process::exit(1);
     }
 }
@@ -273,14 +261,14 @@ fn cmd_live(args: &[String]) {
     let cfg = hl_mev::live::executor::LiveConfig {
         rpc: arg_val(args, "--rpc").unwrap_or_else(|| "https://rpc.hyperliquid.xyz/evm".to_string()),
         executor: arg_val(args, "--executor").and_then(|s| s.parse().ok()),
-        key_hex: arg_val(args, "--key-hex").or_else(|| env::var("MEV_PRIVATE_KEY").ok()),
+        key_hex: None,
         data_dir: arg_val(args, "--data-dir").unwrap_or_else(|| "/tmp/hl_live".to_string()),
         lookback_blocks: arg_val(args, "--lookback").and_then(|s| s.parse().ok()).unwrap_or(35),
         max_blocks: arg_val(args, "--blocks").and_then(|s| s.parse().ok()).unwrap_or(10),
         max_pools: arg_val(args, "--max-pools").and_then(|s| s.parse().ok()).unwrap_or(48),
-        send: args.iter().any(|a| a == "--send"),
-        max_daily_loss_hype: arg_val(args, "--max-daily-loss-hype").and_then(|s| s.parse().ok()).unwrap_or(0.5),
-        max_priority_gwei: arg_val(args, "--max-priority-gwei").and_then(|s| s.parse().ok()).unwrap_or(50.0),
+        send: false,
+        max_daily_loss_hype: arg_val(args, "--max-daily-loss-hype").and_then(|s| s.parse().ok()).unwrap_or(0.0),
+        max_priority_gwei: arg_val(args, "--max-priority-gwei").and_then(|s| s.parse().ok()).unwrap_or(0.01),
     };
     let _ = fs::create_dir_all(&cfg.data_dir);
     let params = hl_mev::strategy::StrategyParams::default();
@@ -294,12 +282,16 @@ fn cmd_live(args: &[String]) {
 
 fn cmd_hl_eth_live(args: &[String]) {
     let cfg = hl_mev::cross_chain::coordinator::CrossLiveConfig {
-        eth_rpc: arg_val(args, "--eth-rpc").unwrap_or_else(|| "http://100.98.161.1:8545".to_string()),
-        hl_key_hex: arg_val(args, "--key-hex").or_else(|| env::var("HL_PRIVATE_KEY").or_else(|_| env::var("MEV_PRIVATE_KEY")).ok()),
+        eth_rpc: arg_val(args, "--eth-rpc").or_else(|| env::var("MEV_RPC").ok())
+            .filter(|url| !url.is_empty()).unwrap_or_else(|| {
+                eprintln!("hl-eth-live: --eth-rpc <url> or MEV_RPC required");
+                process::exit(2);
+            }),
+        hl_key_hex: None,
         data_dir: arg_val(args, "--data-dir").unwrap_or_else(|| "/tmp/hl_eth_live".to_string()),
         ticks: arg_val(args, "--ticks").and_then(|s| s.parse().ok()).unwrap_or(5),
         poll_ms: arg_val(args, "--poll-ms").and_then(|s| s.parse().ok()).unwrap_or(1000),
-        send: args.iter().any(|a| a == "--send"),
+        send: false,
         leg_order: hl_mev::cross_chain::coordinator::LegOrder::EthFirst,
         max_notional_usd: arg_val(args, "--max-notional-usd").and_then(|s| s.parse().ok()).unwrap_or(5_000.0),
         max_net_delta_usd: arg_val(args, "--max-delta-usd").and_then(|s| s.parse().ok()).unwrap_or(10_000.0),
@@ -309,8 +301,60 @@ fn cmd_hl_eth_live(args: &[String]) {
     let _ = fs::create_dir_all(&cfg.data_dir);
     let rt = tokio::runtime::Runtime::new().expect("tokio");
     match rt.block_on(hl_mev::cross_chain::coordinator::run_hl_eth_live(&cfg)) {
-        Ok(sum) => println!("[hl-eth-live] done: ticks={} opps={} hl_orders={} best_net=${:.2}",
+        Ok(sum) => println!("[hl-eth-live] done: ticks={} opps={} hl_orders={} best_basis_after_reserves=${:.2}",
             sum.ticks, sum.opportunities, sum.hl_orders_sent, sum.best_net_profit_usd),
         Err(e) => { eprintln!("hl-eth-live error: {e}"); process::exit(1); }
+    }
+}
+
+fn cmd_flash_shadow(args: &[String]) {
+    if args.iter().any(|a| a == "--executor") {
+        eprintln!("flash-shadow is read-only and accepts no execution flags");
+        process::exit(1);
+    }
+    let rpc = arg_val(args, "--rpc").unwrap_or_else(|| "https://rpc.hyperliquid.xyz/evm".to_string());
+    let dir = arg_val(args, "--data-dir").unwrap_or_else(|| "/tmp/hl_shadow".to_string());
+    let blocks = arg_val(args, "--blocks").map_or(10, |s| s.parse().expect("invalid --blocks"));
+    let pools = arg_val(args, "--max-pools").map_or(48, |s| s.parse().expect("invalid --max-pools"));
+    let rt = tokio::runtime::Runtime::new().expect("tokio");
+    let seeds: Vec<alloy_primitives::Address> = arg_val(args, "--pool-file").map_or_else(Vec::new, |path| {
+        let raw = fs::read(path).expect("read --pool-file");
+        assert!(raw.len() <= 32 * 1024, "pool catalog too large");
+        serde_json::from_slice(&raw).expect("expected a JSON array of pool addresses")
+    });
+    if let Err(e) = rt.block_on(hl_mev::live::observe::run(&rpc, std::path::Path::new(&dir), blocks, pools, &seeds)) {
+        eprintln!("flash-shadow: {e}");
+        process::exit(1);
+    }
+}
+
+
+fn cmd_lend_replay(args: &[String]) {
+    let mut url = None;
+    let mut hash = None;
+    let mut local = false;
+    let mut catalog = None;
+    let mut input = args.iter();
+    while let Some(key) = input.next() {
+        match key.as_str() {
+            "--rpc" if url.is_none() => url = input.next(),
+            "--tx" if hash.is_none() => hash = input.next().and_then(|s| s.parse().ok()),
+            "--evm2" => local = true,
+            "--pool-file" if catalog.is_none() => {
+                catalog = input.next().and_then(|path| fs::read(path).ok()).filter(|v|v.len()<=32768)
+                    .and_then(|v| serde_json::from_slice::<Vec<alloy_primitives::Address>>(&v).ok());
+                if catalog.is_none() {eprintln!("invalid pool address file");process::exit(2);}
+            }
+            _ => { eprintln!("lend-replay accepts only --rpc, --tx, --pool-file and --evm2"); process::exit(2); }
+        }
+    }
+    let (Some(url), Some(hash)) = (url, hash) else {
+        eprintln!("Usage: hl-mev lend-replay --rpc <archive URL> --tx <confirmed transaction hash> [--pool-file pools.json] [--evm2]");
+        process::exit(2);
+    };
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    match rt.block_on(hl_mev::oev::replay_auction(url, hash, local, catalog.as_deref().unwrap_or_default())) {
+        Ok(report) => println!("{report}"),
+        Err(e) => { eprintln!("lend-replay: {e}"); process::exit(1); }
     }
 }

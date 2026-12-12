@@ -11,6 +11,7 @@ pub mod hip2;
 pub mod hip3;
 pub mod hip4;
 pub mod encode;
+pub mod oracle;
 
 use crate::types::*;
 use alloy_primitives::U256;
@@ -24,6 +25,7 @@ pub trait VenueMath {
 /// Dispatch to concrete venue math.
 pub fn quote_pool(data: &PoolData, zero_for_one: bool, amount_in: U256) -> U256 {
     match data {
+        PoolData::Quoted(s) => s.side(zero_for_one).quote(amount_in),
         PoolData::UniV2(s) => univ2::quote(s, zero_for_one, amount_in),
         PoolData::UniV3(s) => univ3::quote(s, zero_for_one, amount_in),
         PoolData::AlgebraV3(s) => algebra::quote(s, zero_for_one, amount_in),
@@ -39,6 +41,7 @@ pub fn quote_pool(data: &PoolData, zero_for_one: bool, amount_in: U256) -> U256 
 
 pub fn spot_rate(data: &PoolData, zero_for_one: bool) -> f64 {
     match data {
+        PoolData::Quoted(s) => s.side(zero_for_one).rate(),
         PoolData::UniV2(s) => univ2::spot_rate(s, zero_for_one),
         PoolData::UniV3(s) => univ3::spot_rate(s, zero_for_one),
         PoolData::AlgebraV3(s) => algebra::spot_rate(s, zero_for_one),
@@ -124,6 +127,8 @@ pub fn apply_swap_pool(data: &mut PoolData, zero_for_one: bool, amount_in: U256,
         PoolData::Hip4Outcome(s) => {
             hip4::apply_swap(s, zero_for_one, amount_in, amount_out);
         }
+        // Never reuse a pre-trade oracle ladder on an overlay.
+        PoolData::Quoted(s) => *s = oracle::QuotedPool::default(),
         PoolData::Erc4626(_) => {}
     }
 }

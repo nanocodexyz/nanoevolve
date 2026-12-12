@@ -91,6 +91,10 @@ contract MockV2Pair {
 
 /// UniV3-style pool mock (fixed rate).
 contract MockV3Pool {
+    bytes4 public callback = bytes4(keccak256("uniswapV3SwapCallback(int256,int256,bytes)"));
+
+    function setCallback(bytes4 selector) external { callback = selector; }
+
     address public token0;
     address public token1;
     uint24 public fee;
@@ -126,7 +130,7 @@ contract MockV3Pool {
         uint256 preIn = MockToken(tokIn).balanceOf(address(this));
         MockToken(zeroForOne ? token1 : token0).transfer(recipient, amtOut);
         (bool ok,) = msg.sender.call(
-            abi.encodeWithSignature("uniswapV3SwapCallback(int256,int256,bytes)", amount0, amount1, data)
+            abi.encodeWithSelector(callback, amount0, amount1, data)
         );
         require(ok, "callback");
         require(MockToken(tokIn).balanceOf(address(this)) >= preIn + amtIn, "repay");
@@ -297,10 +301,12 @@ contract MockMorphoBlue {
     function flashLoan(address token, uint256 assets, bytes calldata data) external {
         require(assets > 0, "zero");
         MockToken(token).transfer(msg.sender, assets);
-        (bool ok,) = msg.sender.call(
+        (bool ok, bytes memory reason) = msg.sender.call(
             abi.encodeWithSignature("onMorphoFlashLoan(uint256,bytes)", assets, data)
         );
-        require(ok, "morpho_cb");
+        if (!ok) {
+            assembly { revert(add(reason, 32), mload(reason)) }
+        }
         MockToken(token).transferFrom(msg.sender, address(this), assets);
     }
 }
@@ -327,5 +333,96 @@ contract MockHyperLend {
         );
         require(ok && ret.length >= 32 && abi.decode(ret, (bool)), "hyperlend_cb");
         MockToken(asset).transferFrom(receiverAddress, address(this), amount + premium);
+    }
+}
+
+/// The liquidation tests use a separate market: it repays half the variable
+/// balance and hands 1.1 WHYPE to the liquidator for each 50 USDC of debt.
+contract MockLoanMarket {
+    address private constant W = 0x5555555555555555555555555555555555555555;
+    address private constant D = 0xb88339CB7199b77E23DB6E890353E22632Ba630f;
+
+    function getUserAccountData(address) external pure
+        returns (uint256, uint256, uint256, uint256, uint256, uint256)
+    {
+        return (0, 0, 0, 0, 0, 0.99e18);
+    }
+
+    function getReserveData(address asset) external pure returns (uint256[15] memory words) {
+        words[10] = uint160(asset);
+    }
+
+    function liquidationCall(address collateral, address debt, address, uint256 amount, bool receiveAToken) external {
+        require((debt == D || debt == W) && !receiveAToken);
+        uint256 paid = amount / 2;
+        MockToken(debt).transferFrom(msg.sender, address(this), paid);
+        MockToken(collateral).transfer(msg.sender, debt == W ? paid * 11 / 10 : paid * 22_000_000_000);
+    }
+}
+
+/// Exact-output WHYPE/USDC at 50 USDC per WHYPE, or exact input at 1:1 for
+/// the optional collateral conversion. Propagate quote reverts like a V3 pool.
+contract MockDebtPool {
+    address private constant W = 0x5555555555555555555555555555555555555555;
+    address private constant D = 0xb88339CB7199b77E23DB6E890353E22632Ba630f;
+    address private constant C = address(0x9999);
+
+    function swap(address to, bool forward, int256 amount, uint160, bytes calldata data)
+        external returns (int256 a, int256 b)
+    {
+        require(forward && amount != 0);
+        address pay = amount > 0 ? C : W;
+        address take = amount > 0 ? W : D;
+        a = amount > 0 ? amount : -amount * 20_000_000_000;
+        b = amount > 0 ? -amount : amount;
+        uint256 beforeAmount = MockToken(pay).balanceOf(address(this));
+        MockToken(take).transfer(to, uint256(-b));
+        (bool ok, bytes memory reason) = msg.sender.call(
+            abi.encodeWithSignature("uniswapV3SwapCallback(int256,int256,bytes)", a, b, data)
+        );
+        if (!ok) {
+            assembly { revert(add(reason, 32), mload(reason)) }
+        }
+        require(MockToken(pay).balanceOf(address(this)) == beforeAmount + uint256(a));
+    }
+}
+
+/// Collateral-first liquidation (no outer flash loan). The borrower has
+/// 100 USDC debt against 2.25 WHYPE at 50 USD, LLTV 80%.
+contract MockBlueLiquidation {
+    struct Params {
+        address debt;
+        address collateral;
+        address oracle;
+        address irm;
+        uint256 lltv;
+    }
+    address private constant W = 0x5555555555555555555555555555555555555555;
+    address private constant D = 0xb88339CB7199b77E23DB6E890353E22632Ba630f;
+    function idToMarketParams(bytes32) external view returns (Params memory) {
+        return Params(D, W, address(this), address(0), 0.8e18);
+    }
+    function price() external pure returns (uint256) { return 5e25; }
+    function accrueInterest(Params calldata) external {}
+    function market(bytes32) external pure returns (uint128, uint128, uint128, uint128, uint128, uint128) {
+        return (0, 0, 100e6, 100e12, 0, 0);
+    }
+    function position(bytes32, address) external pure returns (uint256, uint128, uint128) {
+        return (0, 100e12, 2.25e18);
+    }
+    function liquidate(Params calldata m, address, uint256 assets, uint256 shares, bytes calldata data)
+        external returns (uint256 collateral, uint256 paid)
+    {
+        require(m.debt == D && m.collateral == W && assets == 0 && shares > 0 && shares <= 100e12);
+        paid = shares / 1e6;
+        collateral = paid * 22_000_000_000;
+        MockToken(W).transfer(msg.sender, collateral);
+        (bool ok, bytes memory reason) = msg.sender.call(
+            abi.encodeWithSignature("onMorphoLiquidate(uint256,bytes)", paid, data)
+        );
+        if (!ok) {
+            assembly { revert(add(reason, 32), mload(reason)) }
+        }
+        MockToken(D).transferFrom(msg.sender, address(this), paid);
     }
 }

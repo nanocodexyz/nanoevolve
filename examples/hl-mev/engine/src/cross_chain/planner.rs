@@ -288,7 +288,7 @@ pub fn bridge_spot_profit(
         CrossDirection::SellEthBuyHl => {
             // Buy on HL Spot, bridge to ETH, sell on ETH AMM
             let (hl_vwap, hl_filled) = l2_vwap_buy(&asset.spot_asks, asset.spot_ask_count, q_base);
-            if hl_filled <= 1e-12 { return 0.0; }
+            if hl_filled < q_base * 0.999_999 { return -1.0; }
             let hl_cost = hl_filled * hl_vwap * (1.0 + asset.spot_taker_fee_bps / BPS_DENOM);
 
             let bridge_fee_base = hl_filled * (asset.bridge_fee_bps / BPS_DENOM);
@@ -310,6 +310,47 @@ const SIZE_GRID: [f64; 12] = [0.01, 0.05, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 5
 const GOLDEN_RATIO: f64 = 0.618_033_988_749_895;
 const GOLDEN_ITERS: usize = 12;
 
+// A bridge, a private tx submission and an IOC hedge are not atomic.
+// The first leg can be the only fill. Neither a paper gain nor a proposed
+// offsetting leg restores capacity. Reserve the larger of the two legs.
+#[inline]
+fn risk_room(params: &CrossChainParams) -> f64 {
+    if !params.max_inventory_usd.is_finite() || !params.daily_loss_cap_usd.is_finite()
+        || !params.current_inventory_usd.is_finite() || !params.current_daily_pnl_usd.is_finite()
+    { return 0.0; }
+    // An unsigned aggregate cannot prove a new trade reduces exposure. Do
+    // not add risk while another trade awaits inventory reconciliation.
+    if params.current_inventory_usd != 0.0 { return 0.0; }
+    let remaining = params.daily_loss_cap_usd + params.current_daily_pnl_usd.min(0.0);
+    // Fully collateralized pilot: two independently funded venues and one
+    // reserve to reverse each leg. Don't assume cross-venue margin offsets.
+    let per_leg = remaining / (2.0 * 2.0);
+    per_leg.min(params.max_inventory_usd).max(0.0)
+}
+
+#[inline]
+fn exposure_per_unit(asset: &CrossAsset, pool: &EthPool, direction: CrossDirection, mode: CrossMode) -> f64 {
+    let reference = match mode {
+        CrossMode::DeltaNeutral => asset.perp_mark_px,
+        CrossMode::BridgeSpot => asset.spot_mid_px,
+    };
+    let mark = reference.max(asset.perp_mark_px).max(asset.perp_oracle_px);
+    let mid = eth_pool_mid_price(pool);
+    if !mid.is_finite() || mid <= 0.0 || !reference.is_finite() || reference <= 0.0 {
+        return f64::INFINITY;
+    }
+    // An exact-input buy can receive more base than q at a discount.
+    match direction {
+        CrossDirection::BuyEthSellHl => mark * (reference / mid).max(1.0),
+        CrossDirection::SellEthBuyHl => mark.max(mid),
+    }
+}
+
+#[inline]
+fn estimated_gas_usd(params: &CrossChainParams) -> f64 {
+    params.eth_swap_gas as f64 * params.eth_gas_price_gwei * 1e-9 * params.eth_price_usd
+}
+
 /// Find optimal trade size maximizing net profit. Returns (optimal_q, max_profit).
 #[inline]
 pub fn find_optimal_size(
@@ -319,6 +360,9 @@ pub fn find_optimal_size(
     mode: CrossMode,
     direction: CrossDirection,
 ) -> (f64, f64) {
+    let gas = estimated_gas_usd(params);
+    let cap = (risk_room(params) - gas) / exposure_per_unit(asset, eth_pool, direction, mode);
+    if !cap.is_finite() || cap <= 0.0 || gas < 0.0 { return (0.0, 0.0); }
     let profit_fn = |q: f64| -> f64 {
         match mode {
             CrossMode::DeltaNeutral => delta_neutral_profit(asset, eth_pool, params, q, direction),
@@ -332,12 +376,14 @@ pub fn find_optimal_size(
     let mut best_idx = 0usize;
 
     for (idx, &mult) in SIZE_GRID.iter().enumerate() {
-        let p = profit_fn(mult);
+        let q = mult.min(cap);
+        let p = profit_fn(q);
         if p > best_profit {
             best_profit = p;
-            best_q = mult;
+            best_q = q;
             best_idx = idx;
         }
+        if mult >= cap { break; }
     }
 
     if best_profit <= 0.0 {
@@ -348,8 +394,8 @@ pub fn find_optimal_size(
     let lo_bound = if best_idx > 0 { SIZE_GRID[best_idx - 1] } else { SIZE_GRID[0] * 0.1 };
     let hi_bound = if best_idx + 1 < SIZE_GRID.len() { SIZE_GRID[best_idx + 1] } else { SIZE_GRID[best_idx] * 2.0 };
 
-    let mut a = lo_bound;
-    let mut b = hi_bound;
+    let mut a = lo_bound.min(cap);
+    let mut b = hi_bound.min(cap);
 
     for _ in 0..GOLDEN_ITERS {
         let x1 = b - GOLDEN_RATIO * (b - a);
@@ -376,7 +422,7 @@ pub fn find_optimal_size(
 
 /// Scan all cross-chain assets for profitable opportunities.
 /// Writes results into `output`. ZERO heap allocations.
-pub fn scan_all(state: &CrossChainState, output: &mut CrossChainOutput) {
+pub(super) fn candidates(state: &CrossChainState, output: &mut CrossChainOutput) {
     let start = std::time::Instant::now();
     output.plan_count = 0;
     output.assets_scanned = 0;
@@ -497,6 +543,28 @@ pub fn scan_all(state: &CrossChainState, output: &mut CrossChainOutput) {
     output.scan_time_us = start.elapsed().as_micros() as u64;
 }
 
+pub fn scan_all(state: &CrossChainState, output: &mut CrossChainOutput) {
+    let start = std::time::Instant::now();
+    candidates(state, output);
+    // One non-atomic pair in flight. Multiple fee tiers or alternative
+    // directions are competing quotes, not simultaneously fillable orders.
+    let room = risk_room(&state.params);
+    let mut best = None;
+    for p in &output.plans[..output.plan_count] {
+        let asset = &state.assets[p.asset_idx as usize];
+        let pool = &asset.eth_pools[p.eth_pool_idx as usize];
+        let exposure = p.optimal_size_base * exposure_per_unit(asset, pool, p.direction, p.mode)
+            + estimated_gas_usd(&state.params);
+        if !exposure.is_finite() || exposure <= 0.0 || exposure > room || !p.net_profit_usd.is_finite() { continue; }
+        if best.is_none_or(|other: CrossPlan| p.net_profit_usd > other.net_profit_usd) {
+            best = Some(*p);
+        }
+    }
+    output.plan_count = usize::from(best.is_some());
+    if let Some(p) = best { output.plans[0] = p; }
+    output.scan_time_us = start.elapsed().as_micros() as u64;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,6 +677,47 @@ mod tests {
         );
         assert!(opt_q > 0.0, "optimal size > 0");
         assert!(opt_profit > 0.0, "optimal profit > 0");
+    }
+
+    #[test]
+    fn batch_reserves_the_unhedged_leg_and_gas_across_assets() {
+        let mut state = CrossChainState::new_boxed();
+        for symbol in [b"ETH", b"BTC"] {
+            let mut asset = make_test_asset();
+            asset.set_symbol(symbol);
+            asset.eth_pool_count = 2;
+            asset.eth_pools[..2].fill(make_test_pool());
+            state.add_asset(asset);
+        }
+        state.params.current_daily_pnl_usd = -500.0;
+        let mut output = CrossChainOutput::default();
+        scan_all(&state, &mut output);
+        assert!(output.plan_count > 0);
+        let mut exposure = 0.0;
+        for plan in &output.plans[..output.plan_count] {
+            let a = &state.assets[plan.asset_idx as usize];
+            let p = &a.eth_pools[plan.eth_pool_idx as usize];
+            let bought = eth_amm_buy_base(p, plan.optimal_size_usd);
+            exposure += bought.max(plan.optimal_size_base) * a.perp_mark_px + plan.eth_gas_usd;
+        }
+        assert_eq!(output.plan_count, 1);
+        assert!(exposure > 0.0 && exposure * 4.0 <= 4_500.0);
+        state.params.current_inventory_usd = 1_000.0;
+        scan_all(&state, &mut output);
+        assert_eq!(output.plan_count, 0);
+        state.params.current_inventory_usd = f64::NAN;
+        scan_all(&state, &mut output);
+        assert_eq!(output.plan_count, 0);
+    }
+
+    #[test]
+    fn incomplete_spot_buy_does_not_fund_a_full_bridge() {
+        let mut asset = make_test_asset();
+        asset.has_spot = true;
+        asset.spot_ask_count = 1;
+        asset.spot_asks[0] = XLevel { px: 1.0, sz: 0.25 };
+        let p = bridge_spot_profit(&asset, &make_test_pool(), &CrossChainParams::default(), 2.0, CrossDirection::SellEthBuyHl);
+        assert!(p <= 0.0);
     }
 
     #[test]

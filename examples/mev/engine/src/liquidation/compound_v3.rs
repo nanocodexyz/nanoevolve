@@ -4,20 +4,32 @@
 //! executes atomically inside a single Morpho/Balancer flashloan:
 //! 1. `Comet.absorb(absorber, underwaterAccounts)` pulls collateral into Comet's protocol reserves.
 //! 2. `Comet.buyCollateral(asset, minAmount, baseAmount, recipient)` purchases that collateral at
-//!    `discount = 1 - storeFrontPriceFactor * (1 - liquidationFactor)`.
+//!    the store-front discount whenever `!isBuyPaused() && getReserves() < targetReserves()`.
 //!
 //! Even if another searcher already called `absorb`, any remaining Comet collateral reserve can
-//! be bought directly with `absorbAccounts = []` whenever the store-front discount beats DEX fees!
+//! be bought directly with `absorbAccounts = []` across fractional tranches sized to fit gas limits.
 
 use crate::types::{FlashSource, SwapStep};
 use crate::venues::encode::{MAX_BID_BPS, Step, executeCometLiquidationCall, to_abi_step};
 use alloy_primitives::{Address, B256, Bytes, U256, address, b256};
 use alloy_sol_types::SolCall;
 
-/// Canonical Ethereum mainnet Compound V3 Comets.
+/// Canonical Ethereum mainnet Compound V3 Comets (all 6 markets).
 pub const COMET_USDC: Address = address!("c3d688B66703497DAA19211EEdff47f25384cdc3");
 pub const COMET_WETH: Address = address!("A17581A9E3356d9A858b789D68B4d866e593aE94");
 pub const COMET_USDT: Address = address!("3Afdc9BCA9213A35503b077a6072F3D0d5AB0840");
+pub const COMET_USDS: Address = address!("5D409e56D886231aDAf00c8775665AD0f9897b56");
+pub const COMET_WBTC: Address = address!("e85Dc543813B8c2cFeaAc371517b925a166a9293");
+pub const COMET_WSTETH: Address = address!("3D0bb1ccaB520A66e607822fC55BC921738fAFE3");
+
+pub const ALL_COMETS: [Address; 6] = [COMET_USDC, COMET_USDT, COMET_USDS, COMET_WETH, COMET_WBTC, COMET_WSTETH];
+
+/// Additional Comet collateral / base token addresses not in oracle.rs.
+pub const TOKEN_USDS: Address = address!("dC035D45d973E3EC169d2276DDab16f1e407384F");
+pub const TOKEN_TBTC: Address = address!("18084fbA666a33d37592fA2633fD49a74DD93a88");
+pub const TOKEN_UNI: Address = address!("1f9840a85d5aF5bf1D1762F925BDADdC4201F984");
+pub const TOKEN_COMP: Address = address!("c00e94Cb662C3520282E6f5717214004A7f26888");
+pub const TOKEN_CBETH: Address = address!("Be9895146f7AF43049ca1c1AE358B0541Ea49704");
 
 /// IComet.isLiquidatable(address) selector (0x042e02cf).
 pub const SEL_IS_LIQUIDATABLE: [u8; 4] = [0x04, 0x2e, 0x02, 0xcf];
@@ -27,6 +39,14 @@ pub const SEL_BORROW_BALANCE_OF: [u8; 4] = [0x37, 0x4c, 0x49, 0xb4];
 pub const SEL_COLLATERAL_BALANCE_OF: [u8; 4] = [0x5c, 0x25, 0x49, 0xee];
 /// IComet.getCollateralReserves(address) selector (0x9ff567f8).
 pub const SEL_GET_COLLATERAL_RESERVES: [u8; 4] = [0x9f, 0xf5, 0x67, 0xf8];
+/// IComet.getReserves() -> int256 selector (0x0902f1ac).
+pub const SEL_GET_RESERVES: [u8; 4] = [0x09, 0x02, 0xf1, 0xac];
+/// IComet.targetReserves() -> uint256 selector (0x32176c49).
+pub const SEL_TARGET_RESERVES: [u8; 4] = [0x32, 0x17, 0x6c, 0x49];
+/// IComet.isBuyPaused() -> bool selector (0xd8e5f611).
+pub const SEL_IS_BUY_PAUSED: [u8; 4] = [0xd8, 0xe5, 0xf6, 0x11];
+/// IComet.quoteCollateral(address,uint256) -> uint256 selector (0x7ac88ed1).
+pub const SEL_QUOTE_COLLATERAL: [u8; 4] = [0x7a, 0xc8, 0x8e, 0xd1];
 
 /// Withdraw(address,address,uint256) event topic0.
 pub const TOPIC_WITHDRAW: B256 = b256!("9b1bfa7fa9ee420a16e124f794c35ac9f90472acc99140eb2f6447c714cad8eb");
@@ -37,8 +57,11 @@ pub const TOPIC_BUY_COLLATERAL: B256 = b256!("f891b2a411b0e66a5f0a6ff1368670fefa
 
 pub const WAD: u128 = 1_000_000_000_000_000_000;
 
+/// Fractional purchase tranches in bps so large cascade blocks stay within DEX depth and wallet gas budget.
+pub const COMET_FRACTION_BPS: [u16; 6] = [10_000, 5_000, 2_500, 1_500, 500, 200];
+
 /// One monitored Compound V3 Comet collateral market / reserve slot.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct CometCollateralSlot {
     pub comet: Address,
     pub base_asset: Address,
@@ -50,12 +73,39 @@ pub struct CometCollateralSlot {
     /// Oracle prices (8-dec USD).
     pub base_price_e8: u128,
     pub collateral_price_e8: u128,
-    /// Effective discount factor in WAD (e.g. `0.95e18` = 5% discount off oracle price).
+    /// Fallback discount factor in WAD when exact on-chain `quoteCollateral` is unavailable.
     pub discount_factor_wad: u128,
+    /// Live on-chain buy-eligibility: `!isBuyPaused() && getReserves() < targetReserves()`.
+    pub buy_open: bool,
+    /// Exact on-chain `quoteCollateral(collateral, exact_quote_base_unit)` when refreshed live.
+    pub exact_quote_base_unit: u128,
+    pub exact_quote_col_out: u128,
     /// Optional underwater borrower to absorb atomically before buying collateral.
     pub absorb_borrower: Address,
     pub absorb_collateral: u128,
     pub active: bool,
+}
+
+impl Default for CometCollateralSlot {
+    fn default() -> Self {
+        Self {
+            comet: Address::ZERO,
+            base_asset: Address::ZERO,
+            collateral_asset: Address::ZERO,
+            base_decimals: 0,
+            collateral_decimals: 0,
+            protocol_reserves: 0,
+            base_price_e8: 0,
+            collateral_price_e8: 0,
+            discount_factor_wad: 0,
+            buy_open: true,
+            exact_quote_base_unit: 0,
+            exact_quote_col_out: 0,
+            absorb_borrower: Address::ZERO,
+            absorb_collateral: 0,
+            active: false,
+        }
+    }
 }
 
 /// Evaluated Compound V3 liquidation / collateral purchase plan.
@@ -78,29 +128,53 @@ fn pow10_u256(decimals: u8) -> U256 {
     r
 }
 
-/// Evaluates available collateral to buy (existing protocol reserves + optional absorbable collateral)
-/// at Comet's store-front discounted price.
+/// Evaluates available collateral to buy at full size (`frac_bps = 10_000`).
 pub fn evaluate_slot(slot: &CometCollateralSlot, coll_price_override_e8: Option<u128>, base_price_override_e8: Option<u128>) -> Option<CometLiqPlan> {
-    if !slot.active || slot.comet == Address::ZERO {
+    evaluate_slot_scaled(slot, coll_price_override_e8, base_price_override_e8, 10_000)
+}
+
+/// Evaluates a fractional tranche (`frac_bps` in `1..=10_000`) of Comet collateral reserves.
+/// Rejects public reserve buys when `!slot.buy_open` (avoiding `NotForSale()` reverts).
+pub fn evaluate_slot_scaled(
+    slot: &CometCollateralSlot,
+    coll_price_override_e8: Option<u128>,
+    base_price_override_e8: Option<u128>,
+    frac_bps: u16,
+) -> Option<CometLiqPlan> {
+    if !slot.active || slot.comet == Address::ZERO || frac_bps == 0 || frac_bps > 10_000 {
         return None;
     }
-    let avail_coll = slot.protocol_reserves.saturating_add(if slot.absorb_borrower != Address::ZERO { slot.absorb_collateral } else { 0 });
-    if avail_coll == 0 {
+    let has_absorb = slot.absorb_borrower != Address::ZERO && slot.absorb_collateral > 0;
+    if !slot.buy_open && !has_absorb {
         return None;
     }
-    let c_price = coll_price_override_e8.unwrap_or(slot.collateral_price_e8);
-    let b_price = base_price_override_e8.unwrap_or(slot.base_price_e8);
-    if c_price == 0 || b_price == 0 || slot.discount_factor_wad == 0 || slot.discount_factor_wad >= WAD {
+    let total_avail = slot.protocol_reserves.saturating_add(if has_absorb { slot.absorb_collateral } else { 0 });
+    if total_avail == 0 {
+        return None;
+    }
+    let target_coll = U256::from(total_avail).saturating_mul(U256::from(frac_bps)) / U256::from(10_000u64);
+    if target_coll.is_zero() {
         return None;
     }
 
-    let c_scale = pow10_u256(slot.collateral_decimals);
-    let b_scale = pow10_u256(slot.base_decimals);
-
-    // Base token cost to purchase `avail_coll` at discounted oracle price:
-    // base_amount = avail_coll * c_price * discount_factor_wad * b_scale / (c_scale * b_price * WAD)
-    let base_amount = U256::from(avail_coll).saturating_mul(U256::from(c_price)).saturating_mul(U256::from(slot.discount_factor_wad)).saturating_mul(b_scale)
-        / (c_scale.saturating_mul(U256::from(b_price)).saturating_mul(U256::from(WAD)));
+    // Prefer exact on-chain `quoteCollateral` ratio when present and no oracle override is applied.
+    let base_amount = if coll_price_override_e8.is_none()
+        && base_price_override_e8.is_none()
+        && slot.exact_quote_base_unit > 0
+        && slot.exact_quote_col_out > 0
+    {
+        target_coll.saturating_mul(U256::from(slot.exact_quote_base_unit)) / U256::from(slot.exact_quote_col_out)
+    } else {
+        let c_price = coll_price_override_e8.unwrap_or(slot.collateral_price_e8);
+        let b_price = base_price_override_e8.unwrap_or(slot.base_price_e8);
+        if c_price == 0 || b_price == 0 || slot.discount_factor_wad == 0 || slot.discount_factor_wad >= WAD {
+            return None;
+        }
+        let c_scale = pow10_u256(slot.collateral_decimals);
+        let b_scale = pow10_u256(slot.base_decimals);
+        target_coll.saturating_mul(U256::from(c_price)).saturating_mul(U256::from(slot.discount_factor_wad)).saturating_mul(b_scale)
+            / (c_scale.saturating_mul(U256::from(b_price)).saturating_mul(U256::from(WAD)))
+    };
     if base_amount.is_zero() {
         return None;
     }
@@ -109,9 +183,9 @@ pub fn evaluate_slot(slot: &CometCollateralSlot, coll_price_override_e8: Option<
         comet: slot.comet,
         base_asset: slot.base_asset,
         collateral_asset: slot.collateral_asset,
-        absorb_borrower: (slot.absorb_borrower != Address::ZERO && slot.absorb_collateral > 0).then_some(slot.absorb_borrower),
+        absorb_borrower: has_absorb.then_some(slot.absorb_borrower),
         base_amount,
-        expected_collateral_out: U256::from(avail_coll),
+        expected_collateral_out: target_coll,
     })
 }
 
@@ -150,66 +224,44 @@ pub fn encode_execute_comet_liquidation(
     Bytes::from(call.abi_encode())
 }
 
-/// Canonical Ethereum mainnet Compound V3 collateral slots to monitor for discounted reserves.
-pub fn mainnet_seed_slots() -> [CometCollateralSlot; 4] {
-    use super::oracle::{TOKEN_USDC, TOKEN_USDT, TOKEN_WBTC, TOKEN_WETH, TOKEN_WSTETH};
+const fn seed_slot(comet: Address, base_asset: Address, collateral_asset: Address, base_decimals: u8, collateral_decimals: u8, base_price_e8: u128, discount_factor_wad: u128) -> CometCollateralSlot {
+    CometCollateralSlot {
+        comet, base_asset, collateral_asset, base_decimals, collateral_decimals,
+        protocol_reserves: 0, base_price_e8, collateral_price_e8: 0, discount_factor_wad,
+        buy_open: false, exact_quote_base_unit: 0, exact_quote_col_out: 0,
+        absorb_borrower: Address::ZERO, absorb_collateral: 0, active: true,
+    }
+}
+
+/// Canonical Ethereum mainnet Compound V3 collateral slots across all major Comets (18 highest-volume slots).
+pub fn mainnet_seed_slots() -> [CometCollateralSlot; 18] {
+    use super::oracle::{TOKEN_CBBTC, TOKEN_LINK, TOKEN_RETH, TOKEN_USDC, TOKEN_USDT, TOKEN_WBTC, TOKEN_WETH, TOKEN_WSTETH};
+    const D95: u128 = 950_000_000_000_000_000;
+    const D97: u128 = 970_000_000_000_000_000;
+    const USD1: u128 = 1_0000_0000;
     [
-        CometCollateralSlot {
-            comet: COMET_USDC,
-            base_asset: TOKEN_USDC,
-            collateral_asset: TOKEN_WETH,
-            base_decimals: 6,
-            collateral_decimals: 18,
-            protocol_reserves: 0,
-            base_price_e8: 1_0000_0000,
-            collateral_price_e8: 0,
-            discount_factor_wad: 950_000_000_000_000_000, // ~5% discount
-            absorb_borrower: Address::ZERO,
-            absorb_collateral: 0,
-            active: true,
-        },
-        CometCollateralSlot {
-            comet: COMET_USDC,
-            base_asset: TOKEN_USDC,
-            collateral_asset: TOKEN_WBTC,
-            base_decimals: 6,
-            collateral_decimals: 8,
-            protocol_reserves: 0,
-            base_price_e8: 1_0000_0000,
-            collateral_price_e8: 0,
-            discount_factor_wad: 950_000_000_000_000_000,
-            absorb_borrower: Address::ZERO,
-            absorb_collateral: 0,
-            active: true,
-        },
-        CometCollateralSlot {
-            comet: COMET_WETH,
-            base_asset: TOKEN_WETH,
-            collateral_asset: TOKEN_WSTETH,
-            base_decimals: 18,
-            collateral_decimals: 18,
-            protocol_reserves: 0,
-            base_price_e8: 0,
-            collateral_price_e8: 0,
-            discount_factor_wad: 970_000_000_000_000_000, // ~3% discount
-            absorb_borrower: Address::ZERO,
-            absorb_collateral: 0,
-            active: true,
-        },
-        CometCollateralSlot {
-            comet: COMET_USDT,
-            base_asset: TOKEN_USDT,
-            collateral_asset: TOKEN_WETH,
-            base_decimals: 6,
-            collateral_decimals: 18,
-            protocol_reserves: 0,
-            base_price_e8: 1_0000_0000,
-            collateral_price_e8: 0,
-            discount_factor_wad: 950_000_000_000_000_000,
-            absorb_borrower: Address::ZERO,
-            absorb_collateral: 0,
-            active: true,
-        },
+        // USDC Comet (largest volume: WBTC, WETH, wstETH, cbBTC, tBTC, LINK, UNI, COMP)
+        seed_slot(COMET_USDC, TOKEN_USDC, TOKEN_WETH,   6, 18, USD1, D95),
+        seed_slot(COMET_USDC, TOKEN_USDC, TOKEN_WBTC,   6,  8, USD1, D95),
+        seed_slot(COMET_USDC, TOKEN_USDC, TOKEN_WSTETH, 6, 18, USD1, D95),
+        seed_slot(COMET_USDC, TOKEN_USDC, TOKEN_CBBTC,  6,  8, USD1, D95),
+        seed_slot(COMET_USDC, TOKEN_USDC, TOKEN_TBTC,   6, 18, USD1, D95),
+        seed_slot(COMET_USDC, TOKEN_USDC, TOKEN_LINK,   6, 18, USD1, D95),
+        seed_slot(COMET_USDC, TOKEN_USDC, TOKEN_UNI,    6, 18, USD1, D95),
+        seed_slot(COMET_USDC, TOKEN_USDC, TOKEN_COMP,   6, 18, USD1, D95),
+        // USDT Comet
+        seed_slot(COMET_USDT, TOKEN_USDT, TOKEN_WETH,   6, 18, USD1, D95),
+        seed_slot(COMET_USDT, TOKEN_USDT, TOKEN_WBTC,   6,  8, USD1, D95),
+        seed_slot(COMET_USDT, TOKEN_USDT, TOKEN_WSTETH, 6, 18, USD1, D95),
+        seed_slot(COMET_USDT, TOKEN_USDT, TOKEN_CBBTC,  6,  8, USD1, D95),
+        seed_slot(COMET_USDT, TOKEN_USDT, TOKEN_COMP,   6, 18, USD1, D95),
+        // USDS Comet
+        seed_slot(COMET_USDS, TOKEN_USDS, TOKEN_WETH,  18, 18, USD1, D95),
+        seed_slot(COMET_USDS, TOKEN_USDS, TOKEN_WSTETH,18, 18, USD1, D95),
+        seed_slot(COMET_USDS, TOKEN_USDS, TOKEN_CBBTC, 18,  8, USD1, D95),
+        // WETH Comet
+        seed_slot(COMET_WETH, TOKEN_WETH, TOKEN_WSTETH,18, 18,    0, D97),
+        seed_slot(COMET_WETH, TOKEN_WETH, TOKEN_RETH,  18, 18,    0, D97),
     ]
 }
 
@@ -221,22 +273,38 @@ mod tests {
     #[test]
     fn comet_discounted_collateral_purchase_valuates_correctly() {
         let slot = CometCollateralSlot {
-            comet: COMET_USDC,
-            base_asset: TOKEN_USDC,
-            collateral_asset: TOKEN_WETH,
-            base_decimals: 6,
-            collateral_decimals: 18,
-            protocol_reserves: 5 * WAD, // 5 WETH sitting in Comet reserves
-            base_price_e8: 1_0000_0000,
-            collateral_price_e8: 3000_0000_0000,          // $3,000
-            discount_factor_wad: 950_000_000_000_000_000, // 5% discount -> $2,850/ETH
-            absorb_borrower: Address::ZERO,
-            absorb_collateral: 0,
-            active: true,
+            comet: COMET_USDC, base_asset: TOKEN_USDC, collateral_asset: TOKEN_WETH,
+            base_decimals: 6, collateral_decimals: 18, protocol_reserves: 5 * WAD,
+            base_price_e8: 1_0000_0000, collateral_price_e8: 3000_0000_0000,
+            discount_factor_wad: 950_000_000_000_000_000, buy_open: true,
+            exact_quote_base_unit: 0, exact_quote_col_out: 0,
+            absorb_borrower: Address::ZERO, absorb_collateral: 0, active: true,
         };
         let plan = evaluate_slot(&slot, None, None).expect("must price Comet reserve buy");
         assert_eq!(plan.expected_collateral_out, U256::from(5 * WAD));
-        // 5 * $2,850 = 14,250 USDC (6 dec)
         assert_eq!(plan.base_amount, U256::from(14_250_000_000u128));
+
+        // Fractional sizing (20% = 2000 bps -> 1 WETH for 2,850 USDC)
+        let frac = evaluate_slot_scaled(&slot, None, None, 2_000).expect("must scale cleanly");
+        assert_eq!(frac.expected_collateral_out, U256::from(WAD));
+        assert_eq!(frac.base_amount, U256::from(2_850_000_000u128));
+    }
+
+    #[test]
+    fn comet_skips_when_buy_not_open_and_uses_exact_quote_when_available() {
+        let mut slot = CometCollateralSlot {
+            comet: COMET_USDC, base_asset: TOKEN_USDC, collateral_asset: TOKEN_WETH,
+            base_decimals: 6, collateral_decimals: 18, protocol_reserves: 10 * WAD,
+            base_price_e8: 1_0000_0000, collateral_price_e8: 3000_0000_0000,
+            discount_factor_wad: 950_000_000_000_000_000, buy_open: false,
+            exact_quote_base_unit: 1_000_000_000, // 1,000 USDC
+            exact_quote_col_out: 500_000_000_000_000_000, // 0.5 WETH -> $2,000/ETH exact
+            absorb_borrower: Address::ZERO, absorb_collateral: 0, active: true,
+        };
+        assert!(evaluate_slot(&slot, None, None).is_none(), "must skip when buy_open=false");
+        slot.buy_open = true;
+        let plan = evaluate_slot_scaled(&slot, None, None, 1_500).expect("must use exact quote");
+        assert_eq!(plan.expected_collateral_out, U256::from(15 * WAD / 10)); // 1.5 WETH
+        assert_eq!(plan.base_amount, U256::from(3_000_000_000u128)); // 3,000 USDC exact
     }
 }

@@ -1,158 +1,72 @@
-# hl-mev — HyperLiquid MEV Bot
+# hl-mev
 
-TigerStyle zero-allocation MEV arbitrage engine for HyperLiquid's HyperEVM (chain 999), with deterministic simulation testing (DST), Solar-compiled on-chain executor, and nanoevolve integration. Covers **10 venues**: 7 EVM/HyperCore venues plus HIP-1 (native token bridge), HIP-2 (Hyperliquidity AMM), HIP-3 (builder-deployed perp DEXs), and HIP-4 (outcome markets).
+Read-only research tools for [HyperEVM](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/hyperevm) (chain 999), HyperCore and Ethereum. The CLI does not need signing keys and rejects `--send` and `--key-hex`. An RPC URL is not a private bundle relay. Do not deploy, fund or approve the test contracts.
 
-## Architecture
+## Build and test
 
-```
-                 ┌─────────────────────────────────────────────┐
-                 │              Strategy Layer                 │
-                 │  SPFA neg-cycle + direct 2/3-hop scan       │
-                 │  HybridMath: f64 screening -> U256 exact    │
-                 │  Golden-section optimal sizing              │
-                 ├─────────────────────────────────────────────┤
-                 │              Venue Quoters (10)             │
-                 │  UniV2 | UniV3 | AlgebraV3 | Solidly |     │
-                 │  ERC-4626 | HyperCore Spot | HyperCore Perp│
-                 │  HIP-2 Hyperliquidity | HIP-3 Perp DEX     │
-                 │  HIP-4 Outcome Markets                     │
-                 ├─────────────────────────────────────────────┤
-                 │          Pool Graph (zero-alloc)            │
-                 │  512 pools, 128 tokens, 1024 edges          │
-                 │  Adjacency lists, neg-log-rate edges        │
-                 ├──────────┬──────────────────────────────────┤
-                 │ Landing  │   Safety                         │
-                 │ PGA model│   L1 staleness guard             │
-                 │ JSONL PnL│   Loss cap, kill switch          │
-                 ├──────────┴──────────────────────────────────┤
-                 │              Execution                      │
-                 │  FlashArbHL.sol (Solar, 5086 bytes runtime) │
-                 │  CoreWriter 0x3333 + L1Read 0x0807-0x080e  │
-                 └─────────────────────────────────────────────┘
-```
-
-## HIP-1: Native Token Bridge
-
-HIP-1 is HyperLiquid's native token standard — HYPE and other native tokens live on HyperCore L1 and are bridgeable to HyperEVM as EVM-compatible ERC-20s. The engine:
-
-- **Registry** (`hip1.rs`): static table of all native tokens (HYPE, PURR, UBTC, LHYPE, UETH, USDT0, etc.) keyed by EVM contract address and HyperCore token index.
-- **Bridge encoding** (`encode_erc20_bridge_to_core`): encodes bridging calldata to the system address derived from the native token contract address (system addr = `keccak256(abi.encode(addr)) >> 12`).
-- **CoreWriter SpotSend** (`encode_corewriter_spot_send`): encodes a `CoreWriter.spotSend` call targeting `0x3333...3333` for direct L1 spot transfers.
-- **Dutch auction** (`DeployAuctionState`): tracks the HyperEVM gas auction (start/end gas, duration) and projects the current gas price for optimal timing.
-- **Fault injection** (DST): L1Read staleness ticks test bridge latency and stale-price guards.
-
-## HIP-2: Hyperliquidity (Automated Market Making)
-
-HIP-2 is HyperLiquid's native on-chain AMM built on HyperCore liquidity. The engine models it as a geometric grid market maker:
-
-- **Grid quoter** (`hip2.rs`): simulates the `n_orders x grid_spacing_bps` geometric order grid for both buy and sell. `quote()` walks grid levels from `ref_px_raw` outward; `apply_swap()` consumes inventory.
-- **Tick rebalance** (`advance_tick`): models the 3-second tick interval rebalance — after `tick_interval_secs`, the reference price snaps to the latest oracle, shifting the entire grid.
-- **Pre-rebalance edge** (`pre_rebalance_edge_bps`): detects when a stale HIP-2 grid is about to rebalance, exposing a cross-venue arb between the HIP-2 grid and other AMMs.
-- **Live telemetry**: `hip-shadow` measured **526 active grids** at block 53277777.
-- **Fault injection** (DST): HIP-2 tick drift scenarios inject late/missed ticks to verify the rebalance guard fires correctly.
-
-## HIP-3: Builder-Deployed Perpetual DEXs
-
-HIP-3 allows HyperCore builders to deploy their own perpetual DEX markets (custom fee tiers, oracle sources, funding rates). The engine:
-
-- **DEX registry** (`Hip3DexId`): 10 known builder DEXs on mainnet — `xyz`, `flx`, `vntl`, `hyna`, `km`, `cash`, `para`, `mkts`, `io`, `abcd`.
-- **Asset indexing** (`hip3_asset_id`): 32-bit asset ID packing DEX index (high 16 bits) + market index (low 16 bits) for O(1) cross-DEX comparison.
-- **Perp quoter** (`hip3.rs`): orderbook-based quote (walks bid/ask levels for fill) with margin/OI cap guards, halt detection, and oracle-price deviation check.
-- **Cross-DEX scanner** (`scan_hip3_opportunities`): detects when the same underlying asset trades at different marks or oracle prices across two HIP-3 DEXs (or vs. native HyperCore perps), or when a DEX mark diverges from the oracle by more than `oracle_band_bps`.
-- **CoreWriter encoding**: `encode_corewriter_limit_order` and `encode_corewriter_usd_class_transfer` produce zero-alloc calldata for HIP-3 perp entries.
-- **Live telemetry**: `hip-shadow` measured **342 markets across 10 DEXs** at block 53277777.
-- **Fault injection** (DST): builder-perp funding rate spikes, margin limit violations, and perp halt injection.
-
-## HIP-4: Outcome Markets
-
-HIP-4 is HyperLiquid's binary prediction/outcome market layer. Each outcome has YES and NO tokens that sum to $1 at settlement. The engine:
-
-- **Outcome quoter** (`hip4.rs`): dual-sided book (YES asks + NO asks); `quote()` fills the cheaper side; `apply_swap()` consumes levels.
-- **Parity scanner** (`scan_hip4_opportunities`): detects when `yes_ask + no_ask < 1.0 - fee` (profitable complete-set buy) or when a YES/NO ask is severely dislocated from implied probability.
-- **Barrier scanner**: detects outcome markets near expiry where probability should approach 0 or 1 but the book shows the opposite.
-- **Outcome metadata** (`Hip4OutcomeMeta`): tracks expiry timestamp, settlement oracle, halt flag; `hip4_outcome_address()` derives the EVM token address from the outcome ID.
-- **Live telemetry**: `hip-shadow` measured **322 active outcome markets** at block 53277777.
-- **Fault injection** (DST): outcome settlement events, halt injection, and expired-market guards.
-
-## Zero allocations
-
-The hot path (plan -> screen -> quote -> size -> encode) allocates exactly **0 bytes** across all 10 venues including HIP-1/2/3/4. Verified by `CountingAlloc` in `tests/hl_alloc.rs`.
-
-All state lives in pre-allocated fixed-size arrays:
-- `PoolGraph`: `[Option<PoolEntry>; 512]`, `[Edge; 1024]`
-- `SearchArena`: `[f64; 128]` distances, `[u16; 128]` predecessors, `[CandidateCycle; 64]`
-- `TickEntry`, `BookLevel`: stack arrays, no Vec
-- `Hip3SignalSet`, `Hip4SignalSet`: fixed-capacity signal buffers
-
-## DST (Deterministic Simulation Testing)
-
-`dst/` runs seeded xoshiro256++ PRNG through a full simulated world:
-- Synthetic 8-token, 12-pool market covering all 10 venue types
-- Fault injection: RPC timeouts, L1 staleness, CoreWriter drops, PGA spikes, reorgs, kill switch
-- **HIP-1**: L1Read stale ticks, bridge latency, Dutch auction decay
-- **HIP-2**: tick drift, stale-grid rebalance, pre-rebalance arb expiry
-- **HIP-3**: builder-perp funding/margin limits, perp halt injection
-- **HIP-4**: outcome settlement events, halt flag, expired-market parity guards
-- Invariant checking every tick (0 violations)
-- Deterministic digest: same seeds always produce same hash
+From this directory, use [Solar](https://github.com/paradigmxyz/solar) 0.3.1 and jq for the Solidity fixtures. Compiled artifacts are checked in.
 
 ```bash
-cargo run --release -- dst --seeds 25 --ticks 500
-# digest: 0x9dad517c125a2b0e  (identical across runs, 0 violations)
+bash contracts/build_solar.sh
+cd engine
+cargo build --release --locked
+cargo test --release --locked
+cargo test --release --test hl_alloc
+BIN=./target/release/hl-mev
+"$BIN" dst --seeds 25 --ticks 500
+"$BIN" hl-eth-dst --seeds 50 --ticks 1000
 ```
 
-## Contract
+The examples below run from `engine/`. Put all logs and pool catalogs outside this checkout. Network commands are observational: a quote, a successful call, and a mined transaction are different results.
 
-`contracts/src/FlashArbHL.sol` — owner-gated multi-venue executor compiled with Solar 0.3.1:
-- UniV2, UniV3, AlgebraV3, Solidly swap support
-- ERC-4626 vault deposit/redeem
-- CoreWriter (`0x3333...3333`) for HyperCore spot integration (HIP-1/HIP-3)
-- L1Read precompile guards (`0x0807`–`0x080e`)
-- Strict profit guard: reverts if output <= input
-- **5,152 bytes initcode**, **5,086 bytes runtime**
-
-## Commands
+## HyperEVM flash swaps
 
 ```bash
-# Build
-CARGO_TARGET_DIR=/tmp/hl_target cargo build --release
-
-# Test (63 tests: 60 unit/evm2/DST + 3 alloc including HIP-1/2/3/4)
-CARGO_TARGET_DIR=/tmp/hl_target cargo test --release
-
-# DST
-CARGO_TARGET_DIR=/tmp/hl_target cargo run --release -- dst --seeds 25 --ticks 500
-
-# HIP shadow (live telemetry against mainnet)
-CARGO_TARGET_DIR=/tmp/hl_target cargo run --release -- hip-shadow --blocks 7
-
-# Shadow (live read-only backtest)
-CARGO_TARGET_DIR=/tmp/hl_target cargo run --release -- shadow --blocks 10
-
-# Backtest
-CARGO_TARGET_DIR=/tmp/hl_target cargo run --release -- backtest --scenarios target/scenarios.json
+"$BIN" flash-shadow --blocks 60 --data-dir /tmp/hl-observe
 ```
 
-## Nanoevolve
+Set `--blocks 0` to follow the head. Optional `--pool-file` is a JSON array of pool addresses. `--max-pools` bounds discovery; use a larger catalog only after checking coverage, missed blocks, request size and provider quotas. The sampler requires state overrides, Multicall3, and the HyperEVM next-block call environment. A historical tag on the [official RPC](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/hyperevm/json-rpc) is not evidence of a historical state read.
 
-`target/` contains the nanoevolve integration:
-- `params.json` — default StrategyParams
-- `evaluate.py` — gates: 0-alloc + DST deterministic + backtest score
-- `nanoevolve.json` — evolution config (population 20, 50 generations)
-- `scenarios.json` / `holdout.json` — packed eval/holdout blocks
+- [Discovery](engine/src/live/discovery.rs) seeds pools and reads factory, token and fee data. [Snapshots](engine/src/live/snapshot.rs) read pool state and the parent hash in one call. A missing quote, fee or reserve invalidates the edge for that sample.
+- [Cycles](engine/src/live/cycles.rs) precomputes token paths and ranks up to four-hop WHYPE loops. Single-range models propose sizes only. The fee floor is the entire gas limit times the maximum **per-gas** fee, plus one wei. A swap callback still pays the pool's swap fee even if there is no separate loan premium.
+- [FlashArbHL](contracts/src/FlashArbHL.sol) supports V2/V3 callbacks, Morpho Blue and the HyperLend pool. [FlashProbeHL](contracts/test/FlashProbeHL.sol) creates the executor inside an `eth_call` and rolls back each alternative separately. A successful call measures the executor's WHYPE delta, not a wallet transfer.
+- [The observer](engine/src/live/observe.rs) writes `flash_shadow.jsonl`. Samples and trials record every route attempt. Paper accounting selects at most one same-state preflight per burst, commits to its calldata before seeing the next state, and charges the full fee cap even on failures and missing observations. The next completed state is **not** a prediction of ordering within the next block. Deduplicate by the paper decision, not the number of quotes.
+- [Receipt accounting](engine/src/landing/settle.rs) is separate from paper accounting. A submission is not a fill. A receipt must match the sender, hash, recipient and canonical block. Subtract actual gas once, including the priority fee. The journal preserves unresolved submissions across restarts.
 
-Evolvable parameters: `min_profit_wei`, `max_priority_fee_gwei`, `screen_threshold`, `max_gas`, `cross_domain_haircut_bps`, `pga_bid_fraction`.
+## Historical HyperLend and Morpho Blue auction replay
 
-## Measured numbers
+```bash
+"$BIN" lend-replay --tx "$CONFIRMED_TX" --rpc "$HYPEREVM_ARCHIVE" --evm2
+```
 
-| Metric | Value |
-|--------|-------|
-| Solar contract size (FlashArbHL) | 5,152 / 5,086 bytes (init/runtime) |
-| Hot path allocations | 0 (verified by `hl_alloc` CountingAlloc — all 10 venues including HIP-1/2/3/4) |
-| Tests | 63 passed, 0 failed (60 unit/evm2/DST + 3 zero-alloc) |
-| DST digest (25 seeds x 500 ticks) | `0x9dad517c125a2b0e` (0 invariant violations, identical across runs) |
-| Eval backtest (40 HyperEVM mainnet blocks) | \$266.87 net PnL, 46/70 won (65.7%), \$7.61 max DD, p50 62 us, p99 212 us |
-| Holdout backtest (30 HyperEVM mainnet blocks) | \$32.54 net PnL, 44/60 won (73.3%), \$7.10 max DD, p50 61 us, p99 4195 us |
-| Live hip-shadow (7 blocks, block 53277777) | HIP-3: 342 markets / 10 DEXs, HIP-4: 322 outcomes, HIP-2: 526 grids, 38 us plan latency |
-| Pool types | 10 venues (UniV2, UniV3, AlgebraV3, Solidly, ERC-4626, HyperCore Spot, HyperCore Perp, HIP-2, HIP-3, HIP-4) |
-| Graph limits | 128 tokens max, 512 pools max, 1,024 edges max |
+Use an archive with historical state, `eth_getStorageAt`, and both state and block overrides on `eth_call`. The optional `--evm2` check also needs `debug_traceCall` with a prestate tracer. For additional conversion or repayment pools pass `--pool-file` (a JSON array of at most 256 addresses). Pool token order and liquidity are read on the historical parent. Catalog selection is not a historical discovery test.
+
+1. [Read the receipt](engine/src/oev/archive.rs) for a single liquidation, a single published RedStone price update and a single auction settlement. Reconcile hashes, log order, the adapter's packed price and timestamp, and the parent hash. The account is known from the receipt. The oracle adapter and lending protocol are identified separately. An incomplete or zero auction payment is not a usable comparison. Replay **parent state plus the observed price**, not every other transaction in the block.
+2. [HyperLend](contracts/test/LendingProbeHL.sol) uses a Morpho flash loan bounded by actual available liquidity and variable debt. [Morpho Blue](contracts/test/BlueProbeHL.sol) uses the protocol's native collateral-first liquidation callback: accrue interest, check health, sell the released collateral, then return the debt. No second loan is needed. A reverted preview measures amounts and rounding. Both support underlying collateral and USDC, USDT0 or WHYPE debt. WHYPE debt repays directly from sale proceeds, excluding unused principal. This is a counterfactual on an already known event, not a signal feed.
+3. [Measure](contracts/test/LendingCurveHL.sol) up to 20 slices per pool. Split non-WHYPE collateral into WHYPE with exact input, then acquire the debt token using exact output. [The local planner](engine/src/oev/route.rs) searches both legs under a shared gas budget. On Morpho, it also chooses a liquidation fraction and rechecks the chosen amount in a separate preview. The planner never uses the winner's size, routing or bid to size its own offer.
+4. The diagnostic offer is 90% of modeled surplus after a 3,000,000 gas reserve at 30 gwei. The loan body has a separate 2,600,000 gas cap. Replay the exact allocation and check token balances, repayment and the residual after unwrapping the hypothetical bid. The probe retains the native bid: it does not submit or settle an auction. The remaining gas is an allowance for the wrapper, not proof that a complete auction transaction fits.
+5. Compare against the observed charges **after** planning. Reject discrepancies, prior relevant events, over-cap historical gas prices and insufficient offers. `above_observed_bid` does not establish timely delivery, bidder eligibility, acceptance or revenue. The optional [local replay](engine/src/oev/replay.rs) checks every output word against a chain-999 evm2 execution. Its latency excludes RPC, hydration and routing.
+
+There is no authenticated [auction connection](https://github.com/redstone-finance/redstone-evm-examples/tree/main/oev) in this example. The lending probes require a zero origin and are not production callbacks. All probe contracts are test fixtures for call overrides, not on-chain deployment artifacts.
+
+## Ethereum and HyperCore
+
+```bash
+"$BIN" hl-eth-live --eth-rpc "$ETH_RPC" --ticks 10 --data-dir /tmp/hl-basis
+"$BIN" hip-shadow --blocks 3
+```
+
+- The [basis observer](engine/src/cross_chain/coordinator.rs) uses a common base quantity in exchange lots. [Stable quotes](engine/src/cross_chain/quote.rs) use QuoterV2 across ticks, including a WETH-to-stable conversion when needed. Compare with complete, fresh book depth. Include taker fees, funding, gas, adverse execution and an exit reserve. The logged entry spread is **not** a closed position. A HyperEVM flash loan cannot finance an asynchronous Ethereum trade or HyperCore margin.
+- [HIP telemetry](engine/src/live/hip.rs) rotates real order-book requests. Matched HIP-3 symbols are screens, not proofs of identical contracts. For HIP-4 the two sides of a single outcome share liquidity; inspect different outcomes of a question and include the fallback in a complete YES set. Prices are gross top-of-book only. The spot universe does not identify active HIP-2 grids. Missing or stale books stay missing.
+- Neither observation mode is a position manager. Blocking additions to an unreconciled pair cannot close the original exposure. Long cross-chain stress runs can still violate the mark-to-market inventory bound. Do not infer live readiness from short DST runs. The CLI and proofs do not use the legacy `sim::check_profit` placeholder; it is not an EVM verifier.
+
+## Offline models
+
+The packed scenario evaluator, synthetic fault worlds, and HIP-1/2/3/4 fixtures are separate from the live observers. The backtest's fill and profit model is not on-chain accounting. From `engine/`:
+
+```bash
+python3 ../target/evaluate.py
+"$BIN" backtest --scenarios ../target/holdout.json --params ../target/params.json --json
+```
+
+The allocation tests cover the bounded inner planners, not HTTP, tracing, EVM execution or serialization. Keep all evaluations, including failures, and compare matching task sets and builds.

@@ -40,6 +40,7 @@ sol! {
     function deposit() payable;
     function owner() returns (address);
     function setSingle(uint64 _v0);
+    function setCallback(bytes4 selector);
     function setBbo(uint64 _bid, uint64 _ask);
     function actionCount() returns (uint256);
     function lastAction() returns (bytes);
@@ -111,7 +112,10 @@ impl Sim {
         block.number = U256::from(53_228_206u64);
 
         let spec = SpecId::PRAGUE;
-        let evm = Evm::new(spec, block, ethereum_tx_registry(spec), db, Precompiles::base(spec));
+        let mut version = evm2::Version::new(spec);
+        version.chain_id = 999;
+        let config = evm2::ExecutionConfig::<BaseEvmTypes>::for_spec_and_version(spec, version);
+        let evm = Evm::new_with_execution_config(config, spec, block, ethereum_tx_registry(spec), db, Precompiles::base(spec));
 
         let mut sim = Self { evm, arb: Address::ZERO };
         sim.arb = sim.deploy_code(SEARCHER, code_of(&arb_json, "bytecode"));
@@ -124,7 +128,7 @@ impl Sim {
 
     fn tx(&mut self, from: Address, to: alloy_primitives::TxKind, input: Bytes, value: U256) -> Recovered<TxEnvelope> {
         let nonce = self.evm.read_account_info(&from).expect("db").map(|a| a.nonce).unwrap_or(0);
-        let tx = TxLegacy { chain_id: Some(1), nonce, gas_price: 0, gas_limit: GAS_LIMIT, to, value, input };
+        let tx = TxLegacy { chain_id: Some(999), nonce, gas_price: 0, gas_limit: GAS_LIMIT, to, value, input };
         Recovered::new_unchecked(TxEnvelope::Legacy(tx), from)
     }
 
@@ -293,6 +297,7 @@ mod tests {
     #[test]
     fn deploy_flasharb_on_chain_999() {
         let sim = Sim::new();
+        assert_eq!(sim.evm.version().chain_id, 999);
         assert_ne!(sim.arb, Address::ZERO, "FlashArbHL must deploy");
     }
 
@@ -611,6 +616,29 @@ mod tests {
     }
 
     #[test]
+    fn flash_callback_hyperswap_and_pancake_both_directions() {
+        let mut sim = Sim::new();
+        sim.drain_arb(WHYPE);
+        let a = sim.deploy_v3_pool(WHYPE, USDC, 500, 1_040_000_000_000_000_000);
+        let b = sim.deploy_v3_pool(WHYPE, USDC, 500, 1_000_000_000_000_000_000);
+        let hyper = encode::hyperswapV3SwapCallbackCall::SELECTOR;
+        let pancake = encode::pancakeV3SwapCallbackCall::SELECTOR;
+        for (left, right) in [(hyper, pancake), (pancake, hyper)] {
+            for (pool, selector) in [(a, left), (b, right)] {
+                sim.ok(SEARCHER, pool, setCallbackCall { selector: selector.into() }.abi_encode(), U256::ZERO);
+            }
+            let cd = encode::encode_execute_flash(encode::FlashSource::CallbackV3, Address::ZERO,
+                WHYPE, e18(50), e18(1), encode::FullL1Guard::default(), &[
+                    (1, a, WHYPE, USDC, true, 500, U256::ZERO, vec![]),
+                    (1, b, USDC, WHYPE, false, 500, U256::ZERO, vec![]),
+                ]);
+            assert!(sim.run(&cd).status);
+            assert_eq!(sim.balance(WHYPE, sim.arb), e18(2));
+            sim.drain_arb(WHYPE);
+        }
+    }
+
+    #[test]
     fn flash_callback_v2_zero_upfront_balance() {
         let mut sim = Sim::new();
         sim.drain_arb(WHYPE);
@@ -646,6 +674,8 @@ mod tests {
             encode::onMorphoFlashLoanCall { assets: e18(1), data: Bytes::new() }.abi_encode(),
             encode::executeOperationCall { asset: WHYPE, amount: e18(1), premium: U256::ZERO, initiator: sim.arb, params: Bytes::new() }.abi_encode(),
             encode::uniswapV3SwapCallbackCall { amount0Delta: alloy_primitives::I256::ZERO, amount1Delta: alloy_primitives::I256::ZERO, data: Bytes::new() }.abi_encode(),
+            encode::hyperswapV3SwapCallbackCall { amount0Delta: alloy_primitives::I256::ZERO, amount1Delta: alloy_primitives::I256::ZERO, data: Bytes::new() }.abi_encode(),
+            encode::pancakeV3SwapCallbackCall { amount0Delta: alloy_primitives::I256::ZERO, amount1Delta: alloy_primitives::I256::ZERO, data: Bytes::new() }.abi_encode(),
             encode::algebraSwapCallbackCall { amount0Delta: alloy_primitives::I256::ZERO, amount1Delta: alloy_primitives::I256::ZERO, data: Bytes::new() }.abi_encode(),
             encode::uniswapV2CallCall { sender: sim.arb, amount0: e18(1), amount1: U256::ZERO, data: Bytes::new() }.abi_encode(),
         ];

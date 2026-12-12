@@ -9,6 +9,8 @@ use alloy_primitives::{Address, Bytes, U256, address};
 use alloy_sol_types::{SolCall, sol};
 use std::collections::HashMap;
 
+pub const VOLATILE_FACTORY: Address = address!("889fd0ada8453c7619cd7f11e9029a1f0848fdf5");
+
 pub const MULTICALL3_ADDR: Address = address!("0xcA11bde05977b3631167028862bE2a173976CA11");
 
 pub const CORE_FLASH_TOKENS: &[(&str, Address, u8)] = &[
@@ -24,7 +26,7 @@ const V2_SYNC_TOPIC_HEX: &str = "0x1c411e9a96e071241c2f21f7726b17ae89e3cab4c78be
 const V2_SWAP_TOPIC_HEX: &str = "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822";
 const ALGEBRA_SWAP_TOPIC_HEX: &str = "0x19b47279256b2a23a1665c810c8d55a1758940ee09377d4f8d26497a3577dc83";
 
-/// 26 live-verified highest-activity HyperEVM mainnet pools (WHYPE/USDC x4, WHYPE/USDT0 x8, USDC/USDT0 x4, etc.).
+/// Seed a connected mainnet graph even during a quiet discovery window.
 pub const SEED_HYPEREVM_POOLS: &[Address] = &[
     address!("0x12df9913e9e08453440e3c4b1ae73819160b513e"),
     address!("0x6c9a33e3b592c0d65b3ba59355d5be0d38259285"),
@@ -52,6 +54,23 @@ pub const SEED_HYPEREVM_POOLS: &[Address] = &[
     address!("0x55443b2a8ee28dc35172d9e7d8982b4282415356"),
     address!("0x7319ac5bb90164191bd236c16000fa3f1c29e456"),
     address!("0x613bc619741354a6171692b04228c9640373e54b"),
+    address!("0x14422323b36c9d4d88bac178a75ed8e5c5aa5e50"),
+    // UBTC/UETH, kHYPE/NEST, DRV and additional WHYPE/stable pairs.
+    address!("0xd41b6a5ae88dccb54a58fce3d4a11cd3d6d707b0"),
+    address!("0x10e8c38bf10f80316603011444d9a1ddc45781f5"),
+    address!("0x0d3e8f6949dcaca02cbd1aaf7ca840f4f36216b7"),
+    address!("0x21092837c89a1858aa7e6631fcf77a5f12c10218"),
+    address!("0x705d5dda03d170384eb43eb1aa692a6fc548306f"),
+    address!("0xbe352daf66af94ccf2012a154a67daef95facb91"),
+    address!("0xc5e39db20eccd0d0d7aea13d2abca8fe64ad5991"),
+    address!("0x23d95b24ad0c1ff48816a87e1e65dac4fa883afb"),
+    address!("0x535f30f50ebda33575242c38b976e681d13db6fa"),
+    address!("0xdb544d63d32d9f3e52ff3a8bfe2a374df0463f8d"),
+    address!("0x34a4539f9527d20985e3d14e81d8b473015acf9c"),
+    address!("0x9eeb4c91e439f89a43920f828854c16f5d415196"),
+    address!("0xbe512f5881b85c48d9c17bc5bb2be047d156d696"),
+    address!("0x65818645f86f5019680ad79ba7606943d672a5e9"),
+    address!("0xaad2e0b0ff0a4124f2d8e5bb9f0809a79b389bc0"),
 ];
 
 sol! {
@@ -73,6 +92,9 @@ sol! {
     function liquidity() external view returns (uint128);
     function tickSpacing() external view returns (int24);
     function getReserves() external view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast);
+    function factory() external view returns (address);
+    function stable() external view returns (bool);
+    function getFee(address pool, bool stable_) external view returns (uint256);
     function decimals() external view returns (uint8);
     function symbol() external view returns (string);
     function balanceOf(address who) external view returns (uint256);
@@ -140,11 +162,11 @@ pub async fn rpc_call(
 ) -> Result<serde_json::Value, String> {
     let body = serde_json::json!({"jsonrpc": "2.0", "method": method, "params": params, "id": 1});
     for attempt in 0..4u64 {
-        let resp = client.post(rpc).json(&body).send().await.map_err(|e| format!("{method} net: {e}"))?;
-        let val: serde_json::Value = resp.json().await.map_err(|e| format!("{method} json: {e}"))?;
+        let resp = client.post(rpc).json(&body).send().await.map_err(|e| format!("{method} net: {}",e.without_url()))?;
+        let val: serde_json::Value = resp.json().await.map_err(|e| format!("{method} json: {}",e.without_url()))?;
         if let Some(err) = val.get("error") {
             let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
-            if code == -32005 && attempt < 3 {
+            if code == -32005 && attempt < 3 && !method.starts_with("eth_send") {
                 tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt + 1))).await;
                 continue;
             }
@@ -162,7 +184,7 @@ pub async fn multicall3(
 ) -> Result<Vec<Result3>, String> {
     if calls.is_empty() { return Ok(Vec::new()); }
     let mut all_results = Vec::with_capacity(calls.len());
-    for chunk in calls.chunks(120) {
+    for chunk in calls.chunks(360) {
         let cd = aggregate3Call { calls: chunk.to_vec() }.abi_encode();
         let res = rpc_call(client, rpc, "eth_call", serde_json::json!([{
             "to": format!("{MULTICALL3_ADDR:#x}"),
@@ -173,6 +195,7 @@ pub async fn multicall3(
             .map_err(|e| format!("multicall3 hex: {e}"))?;
         let decoded = aggregate3Call::abi_decode_returns(&raw)
             .map_err(|e| format!("multicall3 decode: {e}"))?;
+        if decoded.len() != chunk.len() { return Err("multicall3: incomplete batch".into()); }
         all_results.extend(decoded);
     }
     Ok(all_results)
@@ -251,6 +274,17 @@ pub async fn discover_live_graph(
     lookback_blocks: u64,
     max_pools: usize,
 ) -> Result<(Box<PoolGraph>, LiveFlashLiquidity, DiscoveryStats), String> {
+    discover_with_seeds(client,rpc,lookback_blocks,max_pools,&[]).await
+}
+
+/// Optional external catalog is for read-only discovery, not an execution allowlist.
+pub async fn discover_with_seeds(
+    client: &reqwest::Client,
+    rpc: &str,
+    lookback_blocks: u64,
+    max_pools: usize,
+    extra: &[Address],
+) -> Result<(Box<PoolGraph>, LiveFlashLiquidity, DiscoveryStats), String> {
     let head_val = rpc_call(client, rpc, "eth_blockNumber", serde_json::json!([])).await?;
     let head_hex = head_val.as_str().ok_or("eth_blockNumber: non-string")?;
     let head = u64::from_str_radix(head_hex.trim_start_matches("0x"), 16).map_err(|e| format!("block hex: {e}"))?;
@@ -276,9 +310,9 @@ pub async fn discover_live_graph(
         from = to + 1; if from <= head { tokio::time::sleep(std::time::Duration::from_millis(250)).await; }
     }
 
-    for &sp in SEED_HYPEREVM_POOLS { activity.entry(sp).or_insert(1); }
+    for &sp in SEED_HYPEREVM_POOLS.iter().chain(extra) { activity.entry(sp).or_insert(1); }
     let mut ranked: Vec<(Address, u32)> = activity.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_by_key(|(addr, n)| (!SEED_HYPEREVM_POOLS.contains(addr), !extra.contains(addr), std::cmp::Reverse(*n), *addr));
     ranked.truncate(max_pools.min(MAX_POOLS));
 
     let flash_liq = fetch_flash_liquidity(client, rpc, head).await.unwrap_or_default();
@@ -298,9 +332,12 @@ pub async fn discover_live_graph(
     let ts_cd = Bytes::from(tickSpacingCall {}.abi_encode());
     let res_cd = Bytes::from(getReservesCall {}.abi_encode());
 
-    let mut pool_calls = Vec::with_capacity(ranked.len() * 8);
+    let factory_cd = Bytes::from(factoryCall {}.abi_encode());
+    let stable_cd = Bytes::from(stableCall {}.abi_encode());
+    let fields = [&t0_cd, &t1_cd, &fee_cd, &slot0_cd, &gs_cd, &liq_cd, &ts_cd, &res_cd, &factory_cd, &stable_cd];
+    let mut pool_calls = Vec::with_capacity(ranked.len() * fields.len());
     for &(pool, _) in &ranked {
-        for cd in [&t0_cd, &t1_cd, &fee_cd, &slot0_cd, &gs_cd, &liq_cd, &ts_cd, &res_cd] {
+        for cd in fields {
             pool_calls.push(Call3 { target: pool, allowFailure: true, callData: cd.clone() });
         }
     }
@@ -313,7 +350,7 @@ pub async fn discover_live_graph(
     for &(_, tok, _) in CORE_FLASH_TOKENS { seen_tok.insert(tok, true); }
 
     for (i, &(pool_addr, _)) in ranked.iter().enumerate() {
-        let base = i * 8;
+        let base = i * fields.len();
         let r_t0 = &pool_res[base];
         let r_t1 = &pool_res[base + 1];
         if !r_t0.success || r_t0.returnData.len() < 32 || !r_t1.success || r_t1.returnData.len() < 32 { continue; }
@@ -327,7 +364,7 @@ pub async fn discover_live_graph(
             let tick = parse_i24_word(&r_slot0.returnData[32..64]);
             let liq = U256::from_be_slice(&r_liq.returnData[0..32]).to::<u128>();
             let fee = if r_fee.success && r_fee.returnData.len() >= 32 { U256::from_be_slice(&r_fee.returnData[0..32]).to::<u32>() } else { 3000 };
-            let ts = if r_ts.success && r_ts.returnData.len() >= 32 { parse_i24_word(&r_ts.returnData[0..32]).max(1) } else { 60 };
+            let ts = if r_ts.success && r_ts.returnData.len() >= 32 { parse_i24_word(&r_ts.returnData[0..32]).max(0) } else { 0 };
             if !sqrt_px.is_zero() && liq > 0 && fee < 1_000_000 {
                 stats.univ3_pools += 1;
                 Some(PoolData::UniV3(UniV3State { sqrt_price_x96: sqrt_px, liquidity: liq, tick, fee_ppm: fee, tick_spacing: ts, tick_count: 0, ticks: [TickEntry::default(); MAX_TICKS_PER_POOL] }))
@@ -337,7 +374,7 @@ pub async fn discover_live_graph(
             let tick = parse_i24_word(&r_gs.returnData[32..64]);
             let dyn_fee = U256::from_be_slice(&r_gs.returnData[64..96]).to::<u32>();
             let liq = U256::from_be_slice(&r_liq.returnData[0..32]).to::<u128>();
-            let ts = if r_ts.success && r_ts.returnData.len() >= 32 { parse_i24_word(&r_ts.returnData[0..32]).max(1) } else { 60 };
+            let ts = if r_ts.success && r_ts.returnData.len() >= 32 { parse_i24_word(&r_ts.returnData[0..32]).max(0) } else { 0 };
             if !sqrt_px.is_zero() && liq > 0 && dyn_fee < 1_000_000 {
                 stats.algebra_pools += 1;
                 Some(PoolData::AlgebraV3(AlgebraV3State { v3: UniV3State { sqrt_price_x96: sqrt_px, liquidity: liq, tick, fee_ppm: dyn_fee, tick_spacing: ts, tick_count: 0, ticks: [TickEntry::default(); MAX_TICKS_PER_POOL] }, dynamic_fee_ppm: dyn_fee }))
@@ -345,10 +382,22 @@ pub async fn discover_live_graph(
         } else if r_res.success && r_res.returnData.len() >= 64 {
             let r0 = U256::from_be_slice(&r_res.returnData[0..32]).to::<u128>();
             let r1 = U256::from_be_slice(&r_res.returnData[32..64]).to::<u128>();
-            if r0 > 0 && r1 > 0 {
+            let factory = &pool_res[base+8];
+            let stable = &pool_res[base+9];
+            if r0 == 0 || r1 == 0 { None }
+            else if stable.success && stable.returnData.len() >= 32 {
+                // A reserve getter does not identify a UniV2 pair. Solidly
+                // has a different callback and per-pool, mutable factory fees.
+                if factory.success && factory.returnData.len() == 32
+                    && Address::from_slice(&factory.returnData[12..]) == VOLATILE_FACTORY
+                    && U256::from_be_slice(&stable.returnData[..32]).is_zero() {
+                    Some(PoolData::Solidly(SolidlyState { reserve0: r0, reserve1: r1,
+                        fee_ppm: 1_000_000, stable: false, decimals0: 18, decimals1: 18 }))
+                } else { None }
+            } else {
                 stats.univ2_pools += 1;
                 Some(PoolData::UniV2(UniV2State { reserve0: r0, reserve1: r1, fee_ppm: 3000 }))
-            } else { None }
+            }
         } else { None };
 
         if let Some(data) = parsed {
@@ -381,6 +430,8 @@ pub async fn discover_live_graph(
         if graph.pool_count >= MAX_POOLS { break; }
         let Some(tid0) = graph.find_token(rp.t0) else { continue };
         let Some(tid1) = graph.find_token(rp.t1) else { continue };
+        if graph.adj_len[tid0.0 as usize] as usize >= crate::limits::MAX_ADJ_PER_TOKEN
+            || graph.adj_len[tid1.0 as usize] as usize >= crate::limits::MAX_ADJ_PER_TOKEN { continue; }
         graph.add_pool(PoolEntry { address: rp.addr, token0: tid0, token1: tid1, data: rp.data });
     }
     stats.tokens = graph.token_count;

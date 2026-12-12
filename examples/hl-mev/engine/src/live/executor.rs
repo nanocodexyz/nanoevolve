@@ -1,13 +1,14 @@
 //! HyperEVM (chain 999) wallet inspection, FlashArbHL deployment, eth_call verification,
 //! and flash-loan-backed live PGA execution loop.
 
+use super::cycles::Cycles;
+use super::snapshot::Sampler;
 use crate::graph::PoolGraph;
-use crate::landing::ledger::{Ledger, LedgerEntry};
-use crate::landing::pga::PgaModel;
 use crate::landing::safety::{SafetyGuard, SendMode};
+use crate::landing::settle::{Journal, Pending, quantity};
 use crate::limits::{CHAIN_ID, addrs};
 use crate::live::discovery::{CORE_FLASH_TOKENS, Call3, LiveFlashLiquidity, balanceOfCall, build_rpc_client, discover_live_graph, multicall3, rpc_call};
-use crate::strategy::{SearchArena, StrategyParams, fast_math::HybridMath};
+use crate::strategy::StrategyParams;
 use crate::types::*;
 use crate::venues::encode::{BASE_GAS, FlashSource, FullL1Guard, encode_execute_flash, flash_fee_wei, flash_gas_overhead, select_flash_source, step_gas};
 use alloy_consensus::{SignableTransaction, TxEip1559};
@@ -15,10 +16,11 @@ use alloy_primitives::{Address, Bytes, TxKind, U256};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolCall;
+use serde_json::json;
 
 const FLASH_ARB_JSON: &str = include_str!("../../../contracts/out/FlashArbHL.json");
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LiveConfig {
     pub rpc: String,
     pub executor: Option<Address>,
@@ -56,13 +58,10 @@ pub struct EncodedFlashRoute {
     pub calldata: Bytes,
 }
 
-pub fn route_to_flash_calldata(
-    graph: &PoolGraph,
-    route: &PlannedRoute,
-    flash_liq: &LiveFlashLiquidity,
-    min_profit_wei: U256,
-) -> Option<EncodedFlashRoute> {
-    if route.hop_count == 0 || route.expected_out <= route.amount_in { return None; }
+pub fn route_to_flash_calldata(graph: &PoolGraph, route: &PlannedRoute, flash_liq: &LiveFlashLiquidity, min_profit_wei: U256) -> Option<EncodedFlashRoute> {
+    if route.hop_count == 0 || route.expected_out <= route.amount_in {
+        return None;
+    }
     let first_edge = graph.edges[route.edges[0] as usize];
     let start_token = graph.tokens[first_edge.from_token.0 as usize].address;
     let first_kind = graph.pool(first_edge.pool_id).data.kind();
@@ -77,12 +76,22 @@ pub fn route_to_flash_calldata(
         let tin = graph.tokens[e.from_token.0 as usize].address;
         let tout = graph.tokens[e.to_token.0 as usize].address;
         let (kind_u8, fee_ppm, extra) = match &p.data {
+            PoolData::Quoted(_) => match p.address {
+                crate::venues::oracle::HYPE_USDC | crate::venues::oracle::HYPE_USDT => (7u8, 0u32, Vec::new()),
+                crate::venues::oracle::WOO => (8u8, 0u32, Vec::new()),
+                _ => return None,
+            },
             PoolData::UniV2(s) => (0u8, s.fee_ppm, Vec::new()),
             PoolData::UniV3(s) => (1u8, s.fee_ppm, Vec::new()),
             PoolData::AlgebraV3(s) => (2u8, s.dynamic_fee_ppm, Vec::new()),
             PoolData::Solidly(s) => (3u8, s.fee_ppm, vec![u8::from(s.stable)]),
-            PoolData::Erc4626(_) => { is_pure_evm = false; (4u8, 0u32, Vec::new()) }
-            _ => { return None; }
+            PoolData::Erc4626(_) => {
+                is_pure_evm = false;
+                (4u8, 0u32, Vec::new())
+            }
+            _ => {
+                return None;
+            }
         };
         est_gas += step_gas(p.data.kind()) as u64;
         steps.push((kind_u8, p.address, tin, tout, e.zero_for_one, fee_ppm, U256::ZERO, extra));
@@ -92,11 +101,22 @@ pub fn route_to_flash_calldata(
     let source = select_flash_source(first_kind, steps.len(), is_pure_evm, route.amount_in, liq);
     let fee = flash_fee_wei(source, route.amount_in);
     let gross = route.expected_out - route.amount_in;
-    if gross <= fee { return None; }
+    if gross <= fee {
+        return None;
+    }
     est_gas += flash_gas_overhead(source) as u64;
     let lender = source.default_lender();
     let calldata = encode_execute_flash(source, lender, start_token, route.amount_in, min_profit_wei, FullL1Guard::default(), &steps);
-    Some(EncodedFlashRoute { source, lender, start_token, amount_in: route.amount_in, gross_profit_wei: gross, flash_fee_wei: fee, estimated_gas: est_gas, calldata })
+    Some(EncodedFlashRoute {
+        source,
+        lender,
+        start_token,
+        amount_in: route.amount_in,
+        gross_profit_wei: gross,
+        flash_fee_wei: fee,
+        estimated_gas: est_gas,
+        calldata,
+    })
 }
 
 fn sign_eip1559_raw(
@@ -108,7 +128,17 @@ fn sign_eip1559_raw(
     max_priority_fee_per_gas: u128,
     input: Bytes,
 ) -> Result<Vec<u8>, String> {
-    let tx = TxEip1559 { chain_id: CHAIN_ID, nonce, gas_limit, max_fee_per_gas, max_priority_fee_per_gas, to, value: U256::ZERO, access_list: Default::default(), input };
+    let tx = TxEip1559 {
+        chain_id: CHAIN_ID,
+        nonce,
+        gas_limit,
+        max_fee_per_gas,
+        max_priority_fee_per_gas,
+        to,
+        value: U256::ZERO,
+        access_list: Default::default(),
+        input,
+    };
     let hash = tx.signature_hash();
     let sig = signer.sign_hash_sync(&hash).map_err(|e| format!("sign: {e}"))?;
     let signed = tx.into_signed(sig);
@@ -117,15 +147,13 @@ fn sign_eip1559_raw(
     Ok(raw)
 }
 
-pub async fn verify_flash_eth_call(
-    client: &reqwest::Client,
-    rpc: &str,
-    from: Address,
-    executor: Address,
-    calldata: &[u8],
-) -> Result<u64, String> {
-    let call_obj = serde_json::json!({"from": format!("{from:#x}"), "to": format!("{executor:#x}"), "data": format!("0x{}", alloy_primitives::hex::encode(calldata))});
-    let _ = rpc_call(client, rpc, "eth_call", serde_json::json!([call_obj.clone(), "latest"])).await?;
+pub async fn verify_flash_eth_call(client: &reqwest::Client, rpc: &str, from: Address, executor: Address, calldata: &[u8]) -> Result<u64, String> {
+    let call_obj =
+        serde_json::json!({"from": format!("{from:#x}"), "to": format!("{executor:#x}"), "data": format!("0x{}", alloy_primitives::hex::encode(calldata))});
+    let result = rpc_call(client, rpc, "eth_call", json!([call_obj.clone(), "latest"])).await?;
+    if result.as_str() != Some("0x") {
+        return Err("unexpected executor return".into());
+    }
     let gas_val = rpc_call(client, rpc, "eth_estimateGas", serde_json::json!([call_obj])).await?;
     let gas_hex = gas_val.as_str().ok_or("estimateGas: non-string")?;
     u64::from_str_radix(gas_hex.trim_start_matches("0x"), 16).map_err(|e| format!("gas hex: {e}"))
@@ -133,17 +161,16 @@ pub async fn verify_flash_eth_call(
 
 /// Real on-chain eth_call verification using HyperEVM state overrides to inject Solar-compiled FlashArbHL
 /// runtime bytecode (owner immutable = 0x0) so shadow/dry-run proves real flash-loan execution before deploy!
-pub async fn verify_flash_state_override(
-    client: &reqwest::Client,
-    rpc: &str,
-    calldata: &[u8],
-) -> Result<(), String> {
+pub async fn verify_flash_state_override(client: &reqwest::Client, rpc: &str, calldata: &[u8]) -> Result<(), String> {
     let v: serde_json::Value = serde_json::from_str(FLASH_ARB_JSON).map_err(|e| format!("json: {e}"))?;
     let rt_hex = v["deployedBytecode"].as_str().ok_or("missing deployedBytecode")?;
     let sim_addr = "0x000000000000000000000000000000000000f1a5";
     let call_obj = serde_json::json!({"from": "0x0000000000000000000000000000000000000000", "to": sim_addr, "data": format!("0x{}", alloy_primitives::hex::encode(calldata))});
     let overrides = serde_json::json!({ sim_addr: { "code": rt_hex } });
-    let _ = rpc_call(client, rpc, "eth_call", serde_json::json!([call_obj, "latest", overrides])).await?;
+    let result = rpc_call(client, rpc, "eth_call", json!([call_obj, "latest", overrides])).await?;
+    if result.as_str() != Some("0x") {
+        return Err("unexpected override return".into());
+    }
     Ok(())
 }
 
@@ -157,28 +184,32 @@ pub async fn inspect_wallet(rpc: &str, addr: Address) -> Result<(), String> {
     let nonce = u64::from_str_radix(nonce_val.as_str().unwrap_or("0x0").trim_start_matches("0x"), 16).unwrap_or(0);
     let blk = u64::from_str_radix(blk_val.as_str().unwrap_or("0x0").trim_start_matches("0x"), 16).unwrap_or(0);
 
-    let calls: Vec<Call3> = CORE_FLASH_TOKENS.iter().map(|&(_, tok, _)| Call3 {
-        target: tok, allowFailure: true, callData: Bytes::from(balanceOfCall { who: addr }.abi_encode()),
-    }).collect();
+    let calls: Vec<Call3> = CORE_FLASH_TOKENS
+        .iter()
+        .map(|&(_, tok, _)| Call3 { target: tok, allowFailure: true, callData: Bytes::from(balanceOfCall { who: addr }.abi_encode()) })
+        .collect();
     let erc_res = multicall3(&client, rpc, calls).await.unwrap_or_default();
 
     println!("[hl-mev wallet] {addr:#x} @ HyperEVM block {blk} (chain {CHAIN_ID})");
     println!("  HYPE (native): {:.6}  nonce={nonce}", crate::venues::univ3::u256_to_f64(hype_wei) / 1e18);
     for (i, &(sym, _, dec)) in CORE_FLASH_TOKENS.iter().enumerate() {
-        let bal = erc_res.get(i).filter(|r| r.success && r.returnData.len() >= 32)
-            .map(|r| U256::from_be_slice(&r.returnData[..32])).unwrap_or_default();
+        let bal = erc_res.get(i).filter(|r| r.success && r.returnData.len() >= 32).map(|r| U256::from_be_slice(&r.returnData[..32])).unwrap_or_default();
         let human = crate::venues::univ3::u256_to_f64(bal) / 10f64.powi(dec as i32);
         println!("  {sym:6}: {human:.6}");
     }
 
-    if let Ok(resp) = client.post("https://api.hyperliquid.xyz/info").json(&serde_json::json!({"type": "clearinghouseState", "user": format!("{addr:#x}")})).send().await {
+    if let Ok(resp) =
+        client.post("https://api.hyperliquid.xyz/info").json(&serde_json::json!({"type": "clearinghouseState", "user": format!("{addr:#x}")})).send().await
+    {
         if let Ok(v) = resp.json::<serde_json::Value>().await {
             let acct = v.get("marginSummary").and_then(|m| m.get("accountValue")).and_then(|x| x.as_str()).unwrap_or("0");
             let wd = v.get("withdrawable").and_then(|x| x.as_str()).unwrap_or("0");
             println!("  HyperCore Perp: accountValue=${acct} withdrawable=${wd}");
         }
     }
-    if let Ok(resp) = client.post("https://api.hyperliquid.xyz/info").json(&serde_json::json!({"type": "spotClearinghouseState", "user": format!("{addr:#x}")})).send().await {
+    if let Ok(resp) =
+        client.post("https://api.hyperliquid.xyz/info").json(&serde_json::json!({"type": "spotClearinghouseState", "user": format!("{addr:#x}")})).send().await
+    {
         if let Ok(v) = resp.json::<serde_json::Value>().await {
             let bals = v.get("balances").and_then(|b| b.as_array()).map(|a| a.len()).unwrap_or(0);
             println!("  HyperCore Spot: {bals} non-zero balances");
@@ -194,23 +225,35 @@ pub async fn deploy_executor(rpc: &str, key_hex: Option<&str>, send: bool) -> Re
     let init_bytes = alloy_primitives::hex::decode(init_hex.trim_start_matches("0x")).map_err(|e| format!("bytecode hex: {e}"))?;
 
     let signer = match key_hex {
-        Some(k) if !k.is_empty() => Some(k.trim().parse::<PrivateKeySigner>().map_err(|e| format!("key: {e}"))?),
+        Some(k) if !k.is_empty() => Some(k.trim().parse::<PrivateKeySigner>().map_err(|_| "invalid signing key")?),
         _ => None,
     };
     let from = signer.as_ref().map(|s| s.address()).unwrap_or(Address::ZERO);
 
     let gp_val = rpc_call(&client, rpc, "eth_gasPrice", serde_json::json!([])).await?;
     let gas_price = u128::from_str_radix(gp_val.as_str().unwrap_or("0x0").trim_start_matches("0x"), 16).unwrap_or(100_000_000);
-    let est_val = rpc_call(&client, rpc, "eth_estimateGas", serde_json::json!([{"from": format!("{from:#x}"), "data": format!("0x{}", alloy_primitives::hex::encode(&init_bytes))}])).await?;
+    let est_val = rpc_call(
+        &client,
+        rpc,
+        "eth_estimateGas",
+        serde_json::json!([{"from": format!("{from:#x}"), "data": format!("0x{}", alloy_primitives::hex::encode(&init_bytes))}]),
+    )
+    .await?;
     let gas_est = u64::from_str_radix(est_val.as_str().unwrap_or("0x0").trim_start_matches("0x"), 16).unwrap_or(2_500_000);
     let cost_hype = (gas_est as f64 * gas_price as f64) / 1e18;
 
-    println!("[hl-mev deploy] FlashArbHL initcode={} bytes, est_gas={}, gas_price={:.3} gwei, est_cost={:.6} HYPE, from={from:#x}", init_bytes.len(), gas_est, gas_price as f64 / 1e9, cost_hype);
+    println!(
+        "[hl-mev deploy] FlashArbHL initcode={} bytes, est_gas={}, gas_price={:.3} gwei, est_cost={:.6} HYPE, from={from:#x}",
+        init_bytes.len(),
+        gas_est,
+        gas_price as f64 / 1e9,
+        cost_hype
+    );
     if !send {
-        println!("[hl-mev deploy] DRY-RUN (pass --send with MEV_PRIVATE_KEY to broadcast on chain 999)");
+        println!("[hl-mev deploy] ESTIMATE ONLY (no transaction signed or submitted)");
         return Ok(None);
     }
-    let signer = signer.ok_or("deploy --send requires MEV_PRIVATE_KEY or --key-hex")?;
+    let signer = signer.ok_or("deployment requires a signer")?;
     let nonce_val = rpc_call(&client, rpc, "eth_getTransactionCount", serde_json::json!([format!("{from:#x}"), "pending"])).await?;
     let nonce = u64::from_str_radix(nonce_val.as_str().unwrap_or("0x0").trim_start_matches("0x"), 16).unwrap_or(0);
     let gas_limit = gas_est.saturating_mul(125) / 100;
@@ -233,122 +276,183 @@ pub async fn deploy_executor(rpc: &str, key_hex: Option<&str>, send: bool) -> Re
     Err(format!("timed out waiting for deploy receipt {tx_hash}"))
 }
 
-pub async fn run_live(cfg: &LiveConfig, params: &StrategyParams) -> Result<LiveSummary, String> {
-    let client = build_rpc_client()?;
-    let signer = match cfg.key_hex.as_deref() {
-        Some(k) if !k.is_empty() => Some(k.trim().parse::<PrivateKeySigner>().map_err(|e| format!("key: {e}"))?),
-        _ => None,
+async fn check_executor(client: &reqwest::Client, rpc: &str, owner: Address, executor: Address) -> Result<(), String> {
+    let artifact: serde_json::Value = serde_json::from_str(FLASH_ARB_JSON).map_err(|e| e.to_string())?;
+    let init = artifact["bytecode"].as_str().ok_or("missing executor initcode")?;
+    // Compare the actual runtime including the constructor's owner immutable.
+    let (code, expected) = tokio::try_join!(
+        rpc_call(client, rpc, "eth_getCode", json!([executor, "latest"])),
+        rpc_call(client, rpc, "eth_call", json!([{"from":owner,"data":init},"latest"]))
+    )?;
+    if code.as_str().is_none_or(|s| s.len() < 100) || code != expected {
+        return Err("deployed executor or owner mismatch".into());
+    }
+    Ok(())
+}
+
+fn now() -> Result<u64, String> {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).map_err(|e| e.to_string())
+}
+
+fn check_settings(cfg: &LiveConfig) -> Result<(), String> {
+    if !(2..=48).contains(&cfg.max_pools) || !cfg.max_priority_gwei.is_finite() || cfg.max_priority_gwei < 0.0 {
+        return Err("invalid pool or fee limit".into());
+    }
+    if cfg.send {
+        if cfg.executor.is_none_or(|e| e.is_zero()) || cfg.key_hex.as_ref().is_none_or(|k| k.trim().is_empty()) {
+            return Err("send requires a signer and deployed executor".into());
+        }
+        if !cfg.max_daily_loss_hype.is_finite() || cfg.max_daily_loss_hype <= 0.0 || cfg.max_daily_loss_hype > 1.0 {
+            return Err("set an explicit positive daily loss cap of at most 1 HYPE".into());
+        }
+        let url = reqwest::Url::parse(&cfg.rpc).map_err(|_| "invalid RPC URL")?;
+        if url.host_str().is_none_or(|h| h.trim_end_matches('.').ends_with("hyperliquid.xyz")) {
+            return Err("the public HyperEVM RPC does not provide protected bundles".into());
+        }
+    }
+    Ok(())
+}
+
+/// Reconcile first, including after a restart. At most one outstanding nonce;
+/// a timeout, unknown submission outcome or missing receipt stops the sender.
+async fn reconcile(j: &mut Journal, client: &reqwest::Client, rpc: &str, summary: &mut LiveSummary) -> Result<(), String> {
+    let Some(pending) = j.pending else {
+        return Ok(());
     };
+    for _ in 0..15 {
+        if let Some(r) = j.reconcile(client, rpc).await? {
+            summary.txs_landed += 1;
+            summary.total_net_wei = summary.total_net_wei.checked_add(r.net_wei).ok_or("PnL overflow")?;
+            println!(
+                "RECEIPT tx={} block={} success={} whype_delta_wei={} gas_wei={} net_wei={}",
+                r.hash, r.block, r.success, r.whype_delta_wei, r.gas_wei, r.net_wei
+            );
+            if !r.success || r.net_wei <= 0 {
+                return Err("stopping after nonprofitable receipt".into());
+            }
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    Err(format!("pending {}; no replacement or further submissions", pending.hash))
+}
+
+pub async fn run_live(cfg: &LiveConfig, params: &StrategyParams) -> Result<LiveSummary, String> {
+    check_settings(cfg)?;
+    let client = build_rpc_client()?;
+    if quantity(&rpc_call(&client, &cfg.rpc, "eth_chainId", json!([])).await?)? != CHAIN_ID {
+        return Err("wrong chain".into());
+    }
+    let signer =
+        cfg.key_hex.as_deref().filter(|k| !k.trim().is_empty()).map(|k| k.trim().parse::<PrivateKeySigner>()).transpose().map_err(|_| "invalid key")?;
     let from = signer.as_ref().map(|s| s.address()).unwrap_or(Address::ZERO);
-
-    let (mut graph, flash_liq, stats) = discover_live_graph(&client, &cfg.rpc, cfg.lookback_blocks, cfg.max_pools).await?;
-    println!("[hl-mev live] discovered @ blk {} : {} pools (V3={} Alg={} V2={}), {} tokens | flash_liq: {}", stats.head_block, graph.pool_count, stats.univ3_pools, stats.algebra_pools, stats.univ2_pools, stats.tokens, flash_liq.summary_line());
-
-    let mut arena = SearchArena::new_boxed();
-    let pga = PgaModel::default();
+    let mut summary = LiveSummary::default();
+    let dir = std::path::Path::new(&cfg.data_dir);
+    let mut journal = if cfg.send { Some(Journal::open(dir, from)?) } else { None };
+    if let Some(j) = journal.as_mut() {
+        reconcile(j, &client, &cfg.rpc, &mut summary).await?;
+    }
+    if let Some(executor) = cfg.executor {
+        check_executor(&client, &cfg.rpc, from, executor).await?;
+    }
     let mut safety = SafetyGuard::new(params);
     safety.mode = if cfg.send { SendMode::Live } else { SendMode::DryRun };
     safety.daily_loss_cap_wei = (cfg.max_daily_loss_hype * 1e18) as u128;
     safety.kill_switch_path = format!("{}/KILL_SWITCH", cfg.data_dir);
-    let mut ledger = Ledger::new(&format!("{}/hl_live_ledger.jsonl", cfg.data_dir));
 
-    let mut summary = LiveSummary { pools_discovered: graph.pool_count, ..LiveSummary::default() };
-    let mut last_blk = stats.head_block.saturating_sub(1);
-    let whype_id = graph.find_token(addrs::WHYPE).unwrap_or(TokenId(0));
-
+    let (mut graph, flash_liq, _) = discover_live_graph(&client, &cfg.rpc, cfg.lookback_blocks, cfg.max_pools).await?;
+    super::quoted::add_markets(&mut graph)?;
+    let cycles = Cycles::new(&graph)?;
+    let sampler = Sampler::new(&graph)?;
+    summary.pools_discovered = graph.pool_count;
+    let mut last = 0;
     while cfg.max_blocks == 0 || summary.blocks_seen < cfg.max_blocks {
-        let head_val = match rpc_call(&client, &cfg.rpc, "eth_blockNumber", serde_json::json!([])).await {
-            Ok(v) => v,
-            Err(_) => { tokio::time::sleep(std::time::Duration::from_millis(400)).await; continue; }
-        };
-        let head = u64::from_str_radix(head_val.as_str().unwrap_or("0x0").trim_start_matches("0x"), 16).unwrap_or(0);
-        if head <= last_blk { tokio::time::sleep(std::time::Duration::from_millis(350)).await; continue; }
-        last_blk = head;
-        summary.blocks_seen += 1;
-
-        let blk = rpc_call(&client, &cfg.rpc, "eth_getBlockByNumber", serde_json::json!([format!("0x{head:x}"), false])).await.ok();
-        let base_fee = blk.as_ref().and_then(|b| b.get("baseFeePerGas")).and_then(|v| v.as_str()).and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(100_000_000);
-        if let Ok(receipts) = rpc_call(&client, &cfg.rpc, "eth_getBlockReceipts", serde_json::json!([format!("0x{head:x}")])).await {
-            crate::live::apply_receipt_logs(&mut graph, &receipts);
+        if safety.is_killed() || dir.join("KILL").exists() {
+            break;
         }
-
-        HybridMath::refresh_all_edges(&mut graph);
-        let ctx = BlockContext { number: head, timestamp: 0, base_fee_wei: base_fee, gas_limit: 2_000_000, is_big_block: false, l1: L1State::default() };
-        let t0 = std::time::Instant::now();
-        let plan = crate::strategy::search::plan(&graph, &mut arena, params, &ctx, whype_id);
-        let plan_us = t0.elapsed().as_micros() as u64;
-
-        if plan.route_count == 0 || plan.total_profit_wei <= 0 {
-            println!("[hl-mev live] blk={head} pools={} plan={plan_us}us opps=0", graph.pool_count);
-            continue;
-        }
-
-        summary.opportunities += plan.route_count;
-        for r_idx in 0..plan.route_count {
-            let route = &plan.routes[r_idx];
-            let Some(enc) = route_to_flash_calldata(&graph, route, &flash_liq, U256::from(1u64)) else { continue };
-            let net_before_gas = enc.gross_profit_wei.saturating_sub(enc.flash_fee_wei);
-            let gas_cost_base = U256::from(enc.estimated_gas) * U256::from(base_fee);
-            if net_before_gas <= gas_cost_base { continue; }
-            let tip_wei = pga.optimal_priority_fee_wei(net_before_gas.to::<u128>(), enc.estimated_gas, base_fee, 0.35, cfg.max_priority_gwei);
-            let opt_tip_gwei = tip_wei as f64 / 1e9;
-            let p_land = pga.landing_probability(opt_tip_gwei);
-
-            let sim_ok = if let Some(exec_addr) = cfg.executor {
-                match verify_flash_eth_call(&client, &cfg.rpc, from, exec_addr, &enc.calldata).await {
-                    Ok(real_gas) => {
-                        summary.verified_ok += 1;
-                        println!("[hl-mev live] blk={head} VERIFIED src={} hops={} gross={:.6} fee={:.6} real_gas={real_gas} tip={opt_tip_gwei:.2}gwei p_land={p_land:.2} plan={plan_us}us", enc.source.label(), route.hop_count, crate::venues::univ3::u256_to_f64(enc.gross_profit_wei) / 1e18, crate::venues::univ3::u256_to_f64(enc.flash_fee_wei) / 1e18);
-                        true
+        let started = tokio::time::Instant::now();
+        let snapshot = sampler.read(&client, &cfg.rpc, &mut graph, &[], 0).await?;
+        let head = snapshot.stamp.block;
+        if head > last {
+            last = head;
+            summary.blocks_seen += 1;
+            let plan = cycles.rank(&graph, snapshot.stamp.base_fee);
+            summary.opportunities += plan.count;
+            for i in 0..plan.count {
+                let route = &plan.routes[i];
+                let fees = plan.fees[i];
+                let Some(enc) = route_to_flash_calldata(&graph, route, &flash_liq, U256::from(fees.min_profit)) else {
+                    continue;
+                };
+                if enc.start_token != addrs::WHYPE || matches!(enc.source, FlashSource::SelfFunded | FlashSource::HyperLend) {
+                    continue;
+                }
+                let Some(exec_addr) = cfg.executor else {
+                    match verify_flash_state_override(&client, &cfg.rpc, &enc.calldata).await {
+                        Ok(()) => {
+                            summary.verified_ok += 1;
+                            println!("SHADOW_OK block={head} min_profit_wei={} tip_per_gas={}", fees.min_profit, fees.tip);
+                        }
+                        Err(_) => summary.verified_revert += 1,
                     }
-                    Err(e) => {
+                    continue;
+                };
+                let sim_gas = match verify_flash_eth_call(&client, &cfg.rpc, from, exec_addr, &enc.calldata).await {
+                    Ok(g) if (21_000..=fees.gas_limit).contains(&g) => g,
+                    _ => {
                         summary.verified_revert += 1;
-                        println!("[hl-mev live] blk={head} REVERT_SKIP src={} hops={} err={}", enc.source.label(), route.hop_count, &e[..e.len().min(120)]);
-                        false
+                        continue;
                     }
+                };
+                summary.verified_ok += 1;
+                let (Some(j), Some(s)) = (journal.as_mut(), signer.as_ref()) else {
+                    continue;
+                };
+                if safety.check(true, fees.tip, cfg.max_priority_gwei).is_some() {
+                    continue;
                 }
-            } else {
-                match verify_flash_state_override(&client, &cfg.rpc, &enc.calldata).await {
-                    Ok(()) => {
-                        summary.verified_ok += 1;
-                        println!("[hl-mev live] blk={head} OVERRIDE_VERIFIED_OK src={} hops={} amt_in={:.4} gross={:.6} fee={:.6} tip={opt_tip_gwei:.2}gwei plan={plan_us}us", enc.source.label(), route.hop_count, crate::venues::univ3::u256_to_f64(enc.amount_in) / 1e18, crate::venues::univ3::u256_to_f64(enc.gross_profit_wei) / 1e18, crate::venues::univ3::u256_to_f64(enc.flash_fee_wei) / 1e18);
-                    }
-                    Err(e) => {
-                        summary.verified_revert += 1;
-                        println!("[hl-mev live] blk={head} OVERRIDE_REVERT src={} hops={} gross={:.6} err={}", enc.source.label(), route.hop_count, crate::venues::univ3::u256_to_f64(enc.gross_profit_wei) / 1e18, &e[..e.len().min(110)]);
-                    }
+                // A successful call is not a fill, and a transaction hash is
+                // not a win. Book a reservation before the existing submission.
+                let (nonce, pending_nonce, latest, balance) = tokio::try_join!(
+                    rpc_call(&client, &cfg.rpc, "eth_getTransactionCount", json!([from, "latest"])),
+                    rpc_call(&client, &cfg.rpc, "eth_getTransactionCount", json!([from, "pending"])),
+                    rpc_call(&client, &cfg.rpc, "eth_getBlockByNumber", json!(["latest", false])),
+                    rpc_call(&client, &cfg.rpc, "eth_getBalance", json!([from, "latest"]))
+                )?;
+                let nonce = quantity(&nonce)?;
+                if nonce != quantity(&pending_nonce)? {
+                    return Err("unresolved account nonce".into());
                 }
-                false
-            };
-
-            if let Some(reason) = safety.check(sim_ok, tip_wei, cfg.max_priority_gwei) {
-                if cfg.send { println!("[hl-mev live] blk={head} BLOCKED: {reason}"); }
-                continue;
-            }
-
-            if let (Some(exec_addr), Some(s)) = (cfg.executor, signer.as_ref()) {
-                let nonce_val = rpc_call(&client, &cfg.rpc, "eth_getTransactionCount", serde_json::json!([format!("{from:#x}"), "pending"])).await.unwrap_or_default();
-                let nonce = u64::from_str_radix(nonce_val.as_str().unwrap_or("0x0").trim_start_matches("0x"), 16).unwrap_or(0);
-                let max_fee = (base_fee as u128).saturating_mul(2) + tip_wei as u128;
-                let gas_limit = enc.estimated_gas.saturating_mul(130) / 100;
-                if let Ok(raw) = sign_eip1559_raw(s, nonce, TxKind::Call(exec_addr), gas_limit, max_fee, tip_wei as u128, enc.calldata.clone()) {
-                    if let Ok(h) = rpc_call(&client, &cfg.rpc, "eth_sendRawTransaction", serde_json::json!([format!("0x{}", alloy_primitives::hex::encode(&raw))])).await {
-                        let tx_hash = h.as_str().unwrap_or("").to_string();
-                        summary.txs_sent += 1;
-                        println!("[hl-mev live] blk={head} SENT flash tx={tx_hash} src={}", enc.source.label());
-                        ledger.append(LedgerEntry {
-                            timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
-                            block_number: head, tx_hash,
-                            gross_profit_wei: enc.gross_profit_wei.to::<u128>() as i128,
-                            gas_cost_wei: enc.estimated_gas as u128 * (base_fee as u128 + tip_wei as u128),
-                            priority_fee_wei: tip_wei,
-                            net_pnl_wei: (net_before_gas.saturating_sub(gas_cost_base)).to::<u128>() as i128,
-                            is_cross_domain: route.is_cross_domain, hops: route.hop_count, won_pga: true,
-                        });
-                    }
+                if latest["hash"] != json!(snapshot.stamp.hash) || started.elapsed().as_millis() >= 1000 {
+                    break;
                 }
+                let balance: U256 = serde_json::from_value(balance).map_err(|_| "invalid gas balance")?;
+                if balance < U256::from(fees.min_profit - 1) {
+                    return Err("insufficient gas balance".into());
+                }
+                let raw = sign_eip1559_raw(s, nonce, TxKind::Call(exec_addr), fees.gas_limit, fees.max_fee.into(), fees.tip.into(), enc.calldata)?;
+                let hash = alloy_primitives::keccak256(&raw);
+                if safety.is_killed() || dir.join("KILL").exists() {
+                    return Err("kill switch active".into());
+                }
+                j.reserve(
+                    Pending { hash, from, executor: exec_addr, nonce, submitted_at: now()?, gas_limit: fees.gas_limit, max_fee: fees.max_fee, tip: fees.tip },
+                    safety.daily_loss_cap_wei,
+                )?;
+                let h = rpc_call(&client, &cfg.rpc, "eth_sendRawTransaction", serde_json::json!([format!("0x{}", alloy_primitives::hex::encode(&raw))]))
+                    .await
+                    .map_err(|_| format!("submission outcome unknown; reconciling {hash} before any further send"))?;
+                if h != json!(hash) {
+                    return Err(format!("transaction hash mismatch; outstanding {hash}"));
+                }
+                summary.txs_sent += 1;
+                println!("SUBMITTED tx={hash} sim_gas={sim_gas} reserved_wei={}", fees.min_profit - 1);
+                reconcile(j, &client, &cfg.rpc, &mut summary).await?;
+                // A pilot invocation may emit just one transaction.
+                return Ok(summary);
             }
         }
+        tokio::time::sleep_until(started + std::time::Duration::from_millis(900)).await;
     }
     Ok(summary)
 }
@@ -362,8 +466,34 @@ mod tests {
         let mut g = PoolGraph::new_boxed();
         let w = g.add_token(addrs::WHYPE, 18, b"WHYPE");
         let u = g.add_token(addrs::USDC, 6, b"USDC");
-        let _ = g.add_pool(PoolEntry { address: Address::with_last_byte(0x11), token0: w, token1: u, data: PoolData::UniV3(UniV3State { sqrt_price_x96: U256::from(1u128 << 96), liquidity: 1_000_000_000_000, tick: 0, fee_ppm: 500, tick_spacing: 10, tick_count: 0, ticks: [TickEntry::default(); MAX_TICKS_PER_POOL] }) });
-        let _ = g.add_pool(PoolEntry { address: Address::with_last_byte(0x22), token0: w, token1: u, data: PoolData::UniV3(UniV3State { sqrt_price_x96: U256::from(1u128 << 96), liquidity: 1_000_000_000_000, tick: 0, fee_ppm: 500, tick_spacing: 10, tick_count: 0, ticks: [TickEntry::default(); MAX_TICKS_PER_POOL] }) });
+        let _ = g.add_pool(PoolEntry {
+            address: Address::with_last_byte(0x11),
+            token0: w,
+            token1: u,
+            data: PoolData::UniV3(UniV3State {
+                sqrt_price_x96: U256::from(1u128 << 96),
+                liquidity: 1_000_000_000_000,
+                tick: 0,
+                fee_ppm: 500,
+                tick_spacing: 10,
+                tick_count: 0,
+                ticks: [TickEntry::default(); MAX_TICKS_PER_POOL],
+            }),
+        });
+        let _ = g.add_pool(PoolEntry {
+            address: Address::with_last_byte(0x22),
+            token0: w,
+            token1: u,
+            data: PoolData::UniV3(UniV3State {
+                sqrt_price_x96: U256::from(1u128 << 96),
+                liquidity: 1_000_000_000_000,
+                tick: 0,
+                fee_ppm: 500,
+                tick_spacing: 10,
+                tick_count: 0,
+                ticks: [TickEntry::default(); MAX_TICKS_PER_POOL],
+            }),
+        });
         let mut route = PlannedRoute::default();
         route.edges[0] = 0;
         route.edges[1] = 3;

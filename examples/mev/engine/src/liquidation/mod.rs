@@ -325,6 +325,115 @@ impl LiquidationEngine {
 
     /// Batched single-RTT on-chain refresh of Chainlink prices + Compound V3 collateral reserves
     /// + Morpho Blue market state. Never panics on transient RPC failures.
+    /// Fast (<10ms) per-block refresh of all Compound V3 Comet buy-eligibility
+    /// (`!isBuyPaused() && getReserves() < targetReserves()`), collateral reserves, and exact `quoteCollateral`.
+    pub fn refresh_comet_live(&mut self, rpc: &ChainRpc, block: u64) {
+        let tag = format!("0x{block:x}");
+        let mut comets: Vec<Address> = Vec::with_capacity(6);
+        for i in 0..self.comet_slot_count {
+            let s = &self.comet_slots[i];
+            if s.active && s.comet != Address::ZERO && !comets.contains(&s.comet) {
+                comets.push(s.comet);
+            }
+        }
+        if comets.is_empty() {
+            return;
+        }
+        let mut reqs: Vec<(&'static str, serde_json::Value)> = Vec::with_capacity(comets.len() * 3 + self.comet_slot_count);
+        // (kind, idx): 0=getReserves, 1=targetReserves, 2=isBuyPaused, 3=getCollateralReserves
+        let mut map: Vec<(u8, usize)> = Vec::with_capacity(reqs.capacity());
+        for (ci, &c) in comets.iter().enumerate() {
+            reqs.push(("eth_call", json!([{ "to": c, "data": "0x0902f1ac" }, tag])));
+            map.push((0, ci));
+            reqs.push(("eth_call", json!([{ "to": c, "data": "0x32176c49" }, tag])));
+            map.push((1, ci));
+            reqs.push(("eth_call", json!([{ "to": c, "data": "0xd8e5f611" }, tag])));
+            map.push((2, ci));
+        }
+        for i in 0..self.comet_slot_count {
+            let s = &self.comet_slots[i];
+            if !s.active || s.comet == Address::ZERO {
+                continue;
+            }
+            let mut cd = [0u8; 36];
+            cd[..4].copy_from_slice(&compound_v3::SEL_GET_COLLATERAL_RESERVES);
+            cd[16..36].copy_from_slice(s.collateral_asset.as_slice());
+            reqs.push(("eth_call", json!([{ "to": s.comet, "data": format!("0x{}", alloy_primitives::hex::encode(cd)) }, tag])));
+            map.push((3, i));
+        }
+        let resps = rpc.batch(reqs);
+        let mut reserves_i = vec![0i128; comets.len()];
+        let mut targets_i = vec![0i128; comets.len()];
+        let mut paused_b = vec![true; comets.len()];
+        for ((kind, idx), resp_opt) in map.into_iter().zip(resps) {
+            let Some(val) = resp_opt else { continue };
+            let Some(raw) = discovery::hex_value(&val) else { continue };
+            if raw.len() < 32 { continue; }
+            match kind {
+                0 => {
+                    // int256 reserves (sign-extended); extract low i128 safely
+                    let neg = (raw[0] & 0x80) != 0;
+                    let v = i128::from_be_bytes(raw[16..32].try_into().unwrap_or([0u8; 16]));
+                    reserves_i[idx] = if neg && v > 0 { i128::MIN } else { v };
+                }
+                1 => {
+                    let u = u128::from_be_bytes(raw[16..32].try_into().unwrap_or([0u8; 16]));
+                    targets_i[idx] = u.min(i128::MAX as u128) as i128;
+                }
+                2 => {
+                    paused_b[idx] = raw[31] != 0;
+                }
+                3 => {
+                    self.comet_slots[idx].protocol_reserves = u128::from_be_bytes(raw[16..32].try_into().unwrap_or([0u8; 16]));
+                }
+                _ => {}
+            }
+        }
+        // Update buy_open and fetch exact quoteCollateral ONLY for open slots with non-zero reserves
+        let mut q_reqs: Vec<(&'static str, serde_json::Value)> = Vec::new();
+        let mut q_map: Vec<(usize, u128)> = Vec::new();
+        for i in 0..self.comet_slot_count {
+            let s = &mut self.comet_slots[i];
+            if !s.active || s.comet == Address::ZERO { continue; }
+            let open = comets.iter().position(|&c| c == s.comet)
+                .map(|ci| !paused_b[ci] && reserves_i[ci] < targets_i[ci])
+                .unwrap_or(false);
+            s.buy_open = open;
+            if open && s.protocol_reserves > 0 {
+                let probe: u128 = if s.base_decimals <= 6 {
+                    1_000u128 * 10u128.pow(s.base_decimals as u32)
+                } else if s.base_decimals == 8 {
+                    10_000_000u128 // 0.1 WBTC
+                } else {
+                    1_000_000_000_000_000_000u128 // 1 WETH / 1 USDS
+                };
+                let mut cd = [0u8; 68];
+                cd[..4].copy_from_slice(&compound_v3::SEL_QUOTE_COLLATERAL);
+                cd[16..36].copy_from_slice(s.collateral_asset.as_slice());
+                cd[52..68].copy_from_slice(&probe.to_be_bytes());
+                q_reqs.push(("eth_call", json!([{ "to": s.comet, "data": format!("0x{}", alloy_primitives::hex::encode(cd)) }, tag])));
+                q_map.push((i, probe));
+            } else {
+                s.exact_quote_base_unit = 0;
+                s.exact_quote_col_out = 0;
+            }
+        }
+        if !q_reqs.is_empty() {
+            let q_resps = rpc.batch(q_reqs);
+            for ((sidx, probe), resp_opt) in q_map.into_iter().zip(q_resps) {
+                if let Some(raw) = resp_opt.as_ref().and_then(discovery::hex_value) {
+                    if raw.len() >= 32 {
+                        let col_out = u128::from_be_bytes(raw[16..32].try_into().unwrap_or([0u8; 16]));
+                        if col_out > 0 {
+                            self.comet_slots[sidx].exact_quote_base_unit = probe;
+                            self.comet_slots[sidx].exact_quote_col_out = col_out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn refresh_from_rpc(&mut self, rpc: &ChainRpc, block: u64) {
         let tag = format!("0x{block:x}");
         let mut reqs: Vec<(&'static str, serde_json::Value)> = Vec::new();
@@ -1121,32 +1230,39 @@ impl LiquidationEngine {
                 Some(_) => continue,
                 None => (None, None),
             };
-            let Some(plan) = compound_v3::evaluate_slot(slot, c_ov, b_ov) else {
-                continue;
-            };
-            // Allow 1% slippage buffer on minCollateralAmount for safety.
-            let min_coll = plan.expected_collateral_out.saturating_mul(U256::from(99u64)) / U256::from(100u64);
-            if let Some(cand) = self.route_and_price(
-                graph,
-                math,
-                base_fee_wei,
-                LiquidationProtocol::CompoundV3,
-                plan.collateral_asset,
-                plan.base_asset,
-                plan.expected_collateral_out,
-                plan.base_amount,
-                460_000,
-                LiquidationPayload::CompoundV3 {
-                    flash_source: FlashSource::MorphoBlue,
-                    comet: plan.comet,
-                    collateral_asset: plan.collateral_asset,
-                    base_asset: plan.base_asset,
-                    absorb_borrower: plan.absorb_borrower,
-                    base_amount: plan.base_amount,
-                    min_collateral_amount: min_coll,
-                },
-                trig_hash,
-            ) {
+            let mut best_comet: Option<LiquidationCandidate> = None;
+            for &frac_bps in &compound_v3::COMET_FRACTION_BPS {
+                let Some(plan) = compound_v3::evaluate_slot_scaled(slot, c_ov, b_ov, frac_bps) else {
+                    continue;
+                };
+                let min_coll = plan.expected_collateral_out.saturating_mul(U256::from(995u64)) / U256::from(1000u64);
+                if let Some(cand) = self.route_and_price(
+                    graph,
+                    math,
+                    base_fee_wei,
+                    LiquidationProtocol::CompoundV3,
+                    plan.collateral_asset,
+                    plan.base_asset,
+                    plan.expected_collateral_out,
+                    plan.base_amount,
+                    620_000,
+                    LiquidationPayload::CompoundV3 {
+                        flash_source: FlashSource::MorphoBlue,
+                        comet: plan.comet,
+                        collateral_asset: plan.collateral_asset,
+                        base_asset: plan.base_asset,
+                        absorb_borrower: plan.absorb_borrower,
+                        base_amount: plan.base_amount,
+                        min_collateral_amount: min_coll,
+                    },
+                    trig_hash,
+                ) {
+                    if best_comet.map_or(true, |b| cand.estimated_gross_weth > b.estimated_gross_weth) {
+                        best_comet = Some(cand);
+                    }
+                }
+            }
+            if let Some(cand) = best_comet {
                 out.push(cand);
             }
         }

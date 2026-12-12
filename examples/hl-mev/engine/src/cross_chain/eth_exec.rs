@@ -51,26 +51,26 @@ pub struct VerifiedEthQuote {
 /// Map a cross-chain asset symbol to its verified Ethereum Mainnet ERC-20 address.
 pub fn eth_token_address(symbol: &str) -> Option<Address> {
     Some(match symbol {
-        "ETH"    => ETH_WETH,
-        "BTC"    => address!("0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"),
-        "AAVE"   => address!("0x7Fc66500c84A76Ad7e9c93437bFc5Ac33E2DDaE9"),
-        "UNI"    => address!("0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984"),
-        "LINK"   => address!("0x514910771AF9Ca656af840dff83E8264EcF986CA"),
-        "ENA"    => address!("0x57e114B691Db790C35207b2e685D4A43181e6061"),
-        "LDO"    => address!("0x5A98FcBEA516Cf06857215779Fd812CA3beF1B32"),
+        "ETH" => ETH_WETH,
+        "BTC" => address!("0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"),
+        "AAVE" => address!("0x7Fc66500c84A76Ad7e9c93437bFc5Ac33E2DDaE9"),
+        "UNI" => address!("0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984"),
+        "LINK" => address!("0x514910771AF9Ca656af840dff83E8264EcF986CA"),
+        "ENA" => address!("0x57e114B691Db790C35207b2e685D4A43181e6061"),
+        "LDO" => address!("0x5A98FcBEA516Cf06857215779Fd812CA3beF1B32"),
         "PENDLE" => address!("0x808507121B80c02388fAd14726482e061B8da827"),
-        "CRV"    => address!("0xD533a949740bb3306d119CC777fa900bA034cd52"),
-        "ONDO"   => address!("0xfAbA6f8e4a5E8Ab82F62fe7C39859FA577269BE3"),
-        "ENS"    => address!("0xC18360217D8F7Ab5e7c516566761Ea12Ce7F9D72"),
-        "COMP"   => address!("0xc00e94Cb662C3520282E6f5717214004A7f26888"),
-        "SNX"    => address!("0xC011a73ee8576Fb46F5E1c5751cA3B9Fe0af2a6F"),
-        "MKR"    => address!("0x9f8F72aA9304c8B593d555F12eF6589cC3A579A2"),
+        "CRV" => address!("0xD533a949740bb3306d119CC777fa900bA034cd52"),
+        "ONDO" => address!("0xfAbA6f8e4a5E8Ab82F62fe7C39859FA577269BE3"),
+        "ENS" => address!("0xC18360217D8F7Ab5e7c516566761Ea12Ce7F9D72"),
+        "COMP" => address!("0xc00e94Cb662C3520282E6f5717214004A7f26888"),
+        "SNX" => address!("0xC011a73ee8576Fb46F5E1c5751cA3B9Fe0af2a6F"),
+        "MKR" => address!("0x9f8F72aA9304c8B593d555F12eF6589cC3A579A2"),
         "MORPHO" => address!("0x58D97B57BB95320F9a05dC918Aef65434969c2B2"),
-        "EIGEN"  => address!("0xec53bF9167f50cDEB3Ae105f56099aaaB9061F83"),
-        "SPX"    => address!("0xE0f63A424a4439cBE457D80E4f4b51aD25b2c56C"),
-        "SYRUP"  => address!("0x643C4E15d7d62Ad0aBeC4a9BD4b001aA3Ef52d66"),
-        "PAXG"   => address!("0x45804880De22913dAFE09f4980848ECE6EcbAf78"),
-        "ARB"    => address!("0xB50721BCf8d664c30412Cfbc6cf7a15145234ad1"),
+        "EIGEN" => address!("0xec53bF9167f50cDEB3Ae105f56099aaaB9061F83"),
+        "SPX" => address!("0xE0f63A424a4439cBE457D80E4f4b51aD25b2c56C"),
+        "SYRUP" => address!("0x643C4E15d7d62Ad0aBeC4a9BD4b001aA3Ef52d66"),
+        "PAXG" => address!("0x45804880De22913dAFE09f4980848ECE6EcbAf78"),
+        "ARB" => address!("0xB50721BCf8d664c30412Cfbc6cf7a15145234ad1"),
         _ => return None,
     })
 }
@@ -92,17 +92,22 @@ pub async fn quote_eth_univ3_exact(
             fee: alloy_primitives::aliases::U24::from(fee_ppm),
             sqrtPriceLimitX96: alloy_primitives::aliases::U160::ZERO,
         },
-    }.abi_encode();
+    }
+    .abi_encode();
     let body = serde_json::json!({
         "jsonrpc": "2.0", "id": 1, "method": "eth_call",
         "params": [{"to": format!("{UNIV3_QUOTER_V2:#x}"), "data": format!("0x{}", alloy_primitives::hex::encode(&cd))}, "latest"]
     });
     let resp = client.post(eth_rpc).json(&body).send().await.map_err(|e| format!("quoter net: {e}"))?;
     let val: serde_json::Value = resp.json().await.map_err(|e| format!("quoter json: {e}"))?;
-    if let Some(err) = val.get("error") { return Err(format!("quoter revert: {err}")); }
+    if let Some(err) = val.get("error") {
+        return Err(format!("quoter revert: {err}"));
+    }
     let hex = val.get("result").and_then(|v| v.as_str()).ok_or("quoter: missing result")?;
     let raw = alloy_primitives::hex::decode(hex.trim_start_matches("0x")).map_err(|e| format!("quoter hex: {e}"))?;
-    if raw.len() < 128 { return Err("quoter: short return".into()); }
+    if raw.len() < 128 {
+        return Err("quoter: short return".into());
+    }
     Ok(VerifiedEthQuote {
         amount_out_raw: U256::from_be_slice(&raw[0..32]),
         ticks_crossed: U256::from_be_slice(&raw[64..96]).to::<u32>(),
@@ -111,25 +116,21 @@ pub async fn quote_eth_univ3_exact(
 }
 
 /// Encode SwapRouter02.exactInputSingle() calldata with strict min-output slippage guard.
-pub fn encode_swap_router_single(
-    token_in: Address,
-    token_out: Address,
-    fee_ppm: u32,
-    recipient: Address,
-    amount_in: U256,
-    amount_out_min: U256,
-) -> Bytes {
-    Bytes::from(exactInputSingleCall {
-        params: ExactInputSingleParams {
-            tokenIn: token_in,
-            tokenOut: token_out,
-            fee: alloy_primitives::aliases::U24::from(fee_ppm),
-            recipient,
-            amountIn: amount_in,
-            amountOutMinimum: amount_out_min,
-            sqrtPriceLimitX96: alloy_primitives::aliases::U160::ZERO,
-        },
-    }.abi_encode())
+pub fn encode_swap_router_single(token_in: Address, token_out: Address, fee_ppm: u32, recipient: Address, amount_in: U256, amount_out_min: U256) -> Bytes {
+    Bytes::from(
+        exactInputSingleCall {
+            params: ExactInputSingleParams {
+                tokenIn: token_in,
+                tokenOut: token_out,
+                fee: alloy_primitives::aliases::U24::from(fee_ppm),
+                recipient,
+                amountIn: amount_in,
+                amountOutMinimum: amount_out_min,
+                sqrtPriceLimitX96: alloy_primitives::aliases::U160::ZERO,
+            },
+        }
+        .abi_encode(),
+    )
 }
 
 /// Sign and send a private Ethereum Mainnet SwapRouter02 tx via Flashbots Protect after eth_call pre-check.
@@ -140,33 +141,69 @@ pub async fn submit_eth_swap_private(
     signer: &PrivateKeySigner,
     calldata: Bytes,
     gas_limit: u64,
-    priority_fee_wei: u128,
+    preflight: &super::quote::Basis,
 ) -> Result<String, String> {
     let from = signer.address();
-    // Mandatory eth_call verification before broadcasting
-    let sim_body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"from":format!("{from:#x}"),"to":format!("{UNIV3_SWAP_ROUTER_02:#x}"),"data":format!("0x{}", alloy_primitives::hex::encode(&calldata))},"latest"]});
-    let sim_v: serde_json::Value = client.post(read_rpc).json(&sim_body).send().await.map_err(|e| format!("eth sim net: {e}"))?.json().await.map_err(|e| format!("eth sim json: {e}"))?;
-    if let Some(err) = sim_v.get("error") { return Err(format!("eth swap eth_call reverted: {err}")); }
-
-    let nonce_v: serde_json::Value = client.post(read_rpc).json(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"eth_getTransactionCount","params":[format!("{from:#x}"),"pending"]})).send().await.map_err(|e| format!("nonce net: {e}"))?.json().await.map_err(|e| format!("nonce json: {e}"))?;
-    let gp_v: serde_json::Value = client.post(read_rpc).json(&serde_json::json!({"jsonrpc":"2.0","id":3,"method":"eth_gasPrice","params":[]})).send().await.map_err(|e| format!("gp net: {e}"))?.json().await.map_err(|e| format!("gp json: {e}"))?;
-    let nonce = u64::from_str_radix(nonce_v["result"].as_str().unwrap_or("0x0").trim_start_matches("0x"), 16).unwrap_or(0);
-    let base_gp = u128::from_str_radix(gp_v["result"].as_str().unwrap_or("0x0").trim_start_matches("0x"), 16).unwrap_or(1_000_000_000);
-
+    use crate::{landing::settle::quantity, live::discovery::rpc_call};
+    use serde_json::json;
+    if private_rpc != FLASHBOTS_PROTECT_RPC {
+        return Err("unrecognized private transport".into());
+    }
+    let call = json!({"from":from,"to":UNIV3_SWAP_ROUTER_02,"data":alloy_primitives::hex::encode_prefixed(&calldata),"gas":format!("0x{gas_limit:x}")});
+    let (sim, chain, header, nonce, pending) = tokio::try_join!(
+        rpc_call(client, read_rpc, "eth_call", json!([call, "latest"])),
+        rpc_call(client, read_rpc, "eth_chainId", json!([])),
+        rpc_call(client, read_rpc, "eth_getBlockByNumber", json!(["latest", false])),
+        rpc_call(client, read_rpc, "eth_getTransactionCount", json!([from, "latest"])),
+        rpc_call(client, read_rpc, "eth_getTransactionCount", json!([from, "pending"]))
+    )?;
+    let amount: U256 = serde_json::from_value(sim).map_err(|_| "invalid router result")?;
+    if amount.is_zero()
+        || quantity(&chain)? != ETH_CHAIN_ID
+        || quantity(&header["number"])? != preflight.eth_block
+        || super::quote::now_ms().checked_sub(preflight.book_ms).is_none_or(|age| age > super::types::STALE_QUOTE_MS)
+    {
+        return Err("stale or wrong-chain spot preflight".into());
+    }
+    let nonce = quantity(&nonce)?;
+    if nonce != quantity(&pending)? {
+        return Err("outstanding account nonce".into());
+    }
+    let base_gp = u128::from(quantity(&header["baseFeePerGas"])?);
+    let priority_fee_wei = u128::from(super::quote::PRIORITY_WEI);
     let tx = TxEip1559 {
-        chain_id: ETH_CHAIN_ID, nonce, gas_limit,
-        max_fee_per_gas: base_gp.saturating_mul(2) + priority_fee_wei,
+        chain_id: ETH_CHAIN_ID,
+        nonce,
+        gas_limit,
+        max_fee_per_gas: base_gp + base_gp.div_ceil(8) + priority_fee_wei,
         max_priority_fee_per_gas: priority_fee_wei,
-        to: TxKind::Call(UNIV3_SWAP_ROUTER_02), value: U256::ZERO, access_list: Default::default(), input: calldata,
+        to: TxKind::Call(UNIV3_SWAP_ROUTER_02),
+        value: U256::ZERO,
+        access_list: Default::default(),
+        input: calldata,
     };
     let sig = signer.sign_hash_sync(&tx.signature_hash()).map_err(|e| format!("eth sign: {e}"))?;
     let signed = tx.into_signed(sig);
     let mut raw = Vec::with_capacity(signed.eip2718_encoded_length());
     signed.eip2718_encode(&mut raw);
 
-    let send_v: serde_json::Value = client.post(private_rpc).json(&serde_json::json!({"jsonrpc":"2.0","id":4,"method":"eth_sendRawTransaction","params":[format!("0x{}", alloy_primitives::hex::encode(&raw))]})).send().await.map_err(|e| format!("eth send net: {e}"))?.json().await.map_err(|e| format!("eth send json: {e}"))?;
-    if let Some(err) = send_v.get("error") { return Err(format!("eth send err: {err}")); }
-    Ok(send_v["result"].as_str().unwrap_or("").to_string())
+    let send_v: serde_json::Value = client
+        .post(private_rpc)
+        .json(&serde_json::json!({"jsonrpc":"2.0","id":4,"method":"eth_sendRawTransaction","params":[format!("0x{}", alloy_primitives::hex::encode(&raw))]}))
+        .send()
+        .await
+        .map_err(|e| format!("eth send net: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("eth send json: {e}"))?;
+    if let Some(err) = send_v.get("error") {
+        return Err(format!("eth send err: {err}"));
+    }
+    let hash = alloy_primitives::keccak256(&raw);
+    if send_v["result"] != json!(hash) {
+        return Err(format!("uncertain private submission {hash}"));
+    }
+    Ok(format!("{hash:#x}"))
 }
 
 #[cfg(test)]

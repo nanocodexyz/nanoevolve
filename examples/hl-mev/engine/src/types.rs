@@ -17,6 +17,7 @@ pub enum VenueKind {
     Hip2Hyperliquidity = 7,
     Hip3Perp = 8,
     Hip4Outcome = 9,
+    Quoted = 10,
 }
 
 /// Known Hyperliquid HIP-3 builder-deployed perpetual DEXs on mainnet.
@@ -390,7 +391,7 @@ impl Default for Hip4OutcomeState {
     }
 }
 
-/// Pool state: tagged union of all 10 venue types.
+/// Pool state for all supported venues.
 #[derive(Clone, Copy, Debug)]
 pub enum PoolData {
     UniV2(UniV2State),
@@ -403,6 +404,7 @@ pub enum PoolData {
     Hip2Hyperliquidity(Hip2HyperliquidityState),
     Hip3Perp(Hip3PerpState),
     Hip4Outcome(Hip4OutcomeState),
+    Quoted(crate::venues::oracle::QuotedPool),
 }
 
 impl Default for PoolData {
@@ -424,6 +426,7 @@ impl PoolData {
             Self::Hip2Hyperliquidity(_) => VenueKind::Hip2Hyperliquidity,
             Self::Hip3Perp(_) => VenueKind::Hip3Perp,
             Self::Hip4Outcome(_) => VenueKind::Hip4Outcome,
+            Self::Quoted(_) => VenueKind::Quoted,
         }
     }
 }

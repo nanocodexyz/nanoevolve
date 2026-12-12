@@ -3,15 +3,21 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SOLAR="${SOLAR:-/home/hand/.local/bin/solar}"
+SOLAR="${SOLAR:-solar}"
 OUT="$HERE/out"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-mkdir -p "$OUT" "$TMP/arb" "$TMP/mocks"
+mkdir -p "$OUT" "$TMP/arb" "$TMP/mocks" "$TMP/probe"
 cd "$HERE"
 "$SOLAR" --evm-version prague -O gas --emit abi,bin,bin-runtime --out-dir "$TMP/arb" src/FlashArbHL.sol
 "$SOLAR" --evm-version prague -O gas --emit abi,bin,bin-runtime --out-dir "$TMP/mocks" test/MocksHL.sol
+
+for lens in FlashProbeHL RangeLens LendingProbeHL LendingCurveHL BlueProbeHL; do
+  "$SOLAR" --evm-version prague -O gas --emit bin-runtime --out-dir "$TMP/probe" "test/$lens.sol"
+  jq -er --arg suffix ":$lens" '.contracts | to_entries[] | select(.key | endswith($suffix)) | .value["bin-runtime"] | if startswith("0x") then . else "0x" + . end' \
+    "$TMP/probe/combined.json" > "$OUT/$lens.hex"
+done
 
 NORMALIZE='{abi: .abi,
   bytecode: (if (.bin | startswith("0x")) then .bin else "0x" + .bin end),
