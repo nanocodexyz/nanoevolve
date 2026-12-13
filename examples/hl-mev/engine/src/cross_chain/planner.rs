@@ -565,6 +565,65 @@ pub fn scan_all(state: &CrossChainState, output: &mut CrossChainOutput) {
     output.scan_time_us = start.elapsed().as_micros() as u64;
 }
 
+
+/// Strictly exposure-reducing HyperCore L2 unwind action for open residual inventory.
+/// Zero heap allocations; never flips sign or increases exposure.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UnwindAction {
+    pub asset_idx: usize,
+    /// Signed change applied to inventory[asset_idx] (opposite sign of current inventory).
+    pub delta_base: f64,
+    /// Absolute base units unwound on HyperCore L2.
+    pub filled_base: f64,
+    /// Achieved L2 execution VWAP in USD.
+    pub exec_vwap: f64,
+    /// Realized execution cost (adverse slippage vs mark + HyperCore taker fee) in USD.
+    pub unwind_cost_usd: f64,
+}
+
+/// Plan a strictly exposure-reducing unwind for a single asset holding open inventory.
+/// Walks the opposing HyperCore L2 order book and charges real slippage + taker fees.
+pub fn plan_inventory_unwind(
+    asset: &CrossAsset,
+    asset_idx: usize,
+    inventory_base: f64,
+    _params: &CrossChainParams,
+) -> Option<UnwindAction> {
+    if !asset.active || !asset.has_perp || !inventory_base.is_finite() || inventory_base.abs() <= 1e-12 {
+        return None;
+    }
+    let mark = asset.perp_mark_px;
+    if !mark.is_finite() || mark <= 0.0 {
+        return None;
+    }
+    let qty = inventory_base.abs();
+    let (vwap, filled) = if inventory_base > 0.0 {
+        l2_vwap_sell(&asset.perp_bids, asset.perp_bid_count, qty)
+    } else {
+        l2_vwap_buy(&asset.perp_asks, asset.perp_ask_count, qty)
+    };
+    if !vwap.is_finite() || vwap <= 0.0 || !filled.is_finite() || filled <= 0.0 {
+        return None;
+    }
+    let filled_clamped = filled.min(qty);
+    let adverse_px = if inventory_base > 0.0 {
+        (mark - vwap).max(0.0)
+    } else {
+        (vwap - mark).max(0.0)
+    };
+    let notional = filled_clamped * vwap;
+    let taker_fee = notional * asset.perp_taker_fee_bps.max(0.0) / BPS_DENOM;
+    let unwind_cost_usd = adverse_px * filled_clamped + taker_fee;
+    let delta_base = if inventory_base > 0.0 { -filled_clamped } else { filled_clamped };
+    Some(UnwindAction {
+        asset_idx,
+        delta_base,
+        filled_base: filled_clamped,
+        exec_vwap: vwap,
+        unwind_cost_usd,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

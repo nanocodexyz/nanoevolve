@@ -95,6 +95,9 @@ sol! {
     function factory() external view returns (address);
     function stable() external view returns (bool);
     function getFee(address pool, bool stable_) external view returns (uint256);
+    function currentFee() external view returns (uint24);
+    function pairFee() external view returns (uint256);
+    function swapFee() external view returns (uint256);
     function decimals() external view returns (uint8);
     function symbol() external view returns (string);
     function balanceOf(address who) external view returns (uint256);
@@ -268,6 +271,49 @@ fn parse_i24_word(word: &[u8]) -> i32 {
     i32::from_be_bytes(b)
 }
 
+
+/// Normalize a bps fee (e.g. Solidly factory.getFee returning 200 for 2.00% = 20,000 ppm)
+/// into parts-per-million. Rejects values >= 10_000 bps (100%).
+#[inline]
+pub fn bps_to_fee_ppm(bps: u32) -> Option<u32> {
+    (bps < 10_000).then_some(bps * 100)
+}
+
+/// Normalize a raw on-chain fee word returned by pairFee()/swapFee()/fee().
+/// Standard V3/Algebra fee() is already in ppm (1..999_999); when assume_bps is
+/// true (e.g. Solidly factory.getFee), scales bps by 100 into ppm.
+#[inline]
+pub fn decode_onchain_fee_ppm(raw: &Result3, assume_bps: bool) -> Option<u32> {
+    if !raw.success || raw.returnData.len() < 32 {
+        return None;
+    }
+    let val: u32 = U256::from_be_slice(&raw.returnData[..32]).try_into().ok()?;
+    if assume_bps {
+        bps_to_fee_ppm(val)
+    } else if val < 1_000_000 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Resolve Algebra dynamic fee: prefer live fee() (verified live: 19 Algebra pools
+/// return stale globalState().lastFee=500 while real fee() is 20..2985 ppm),
+/// falling back to globalState() word 2 only if fee() is unavailable.
+#[inline]
+pub fn resolve_algebra_fee_ppm(r_fee: &Result3, r_gs: &Result3) -> Option<u32> {
+    if let Some(f) = decode_onchain_fee_ppm(r_fee, false) {
+        return Some(f);
+    }
+    if r_gs.success && r_gs.returnData.len() >= 96 {
+        let f: u32 = U256::from_be_slice(&r_gs.returnData[64..96]).try_into().ok()?;
+        if f < 1_000_000 {
+            return Some(f);
+        }
+    }
+    None
+}
+
 pub async fn discover_live_graph(
     client: &reqwest::Client,
     rpc: &str,
@@ -334,7 +380,13 @@ pub async fn discover_with_seeds(
 
     let factory_cd = Bytes::from(factoryCall {}.abi_encode());
     let stable_cd = Bytes::from(stableCall {}.abi_encode());
-    let fields = [&t0_cd, &t1_cd, &fee_cd, &slot0_cd, &gs_cd, &liq_cd, &ts_cd, &res_cd, &factory_cd, &stable_cd];
+    let cfee_cd = Bytes::from(currentFeeCall {}.abi_encode());
+    let pfee_cd = Bytes::from(pairFeeCall {}.abi_encode());
+    let sfee_cd = Bytes::from(swapFeeCall {}.abi_encode());
+    let fields = [
+        &t0_cd, &t1_cd, &fee_cd, &slot0_cd, &gs_cd, &liq_cd, &ts_cd, &res_cd,
+        &factory_cd, &stable_cd, &cfee_cd, &pfee_cd, &sfee_cd,
+    ];
     let mut pool_calls = Vec::with_capacity(ranked.len() * fields.len());
     for &(pool, _) in &ranked {
         for cd in fields {
@@ -357,46 +409,79 @@ pub async fn discover_with_seeds(
         let t0 = Address::from_slice(&r_t0.returnData[12..32]);
         let t1 = Address::from_slice(&r_t1.returnData[12..32]);
         if t0 == Address::ZERO || t1 == Address::ZERO || t0 == t1 { continue; }
-        let (r_fee, r_slot0, r_gs, r_liq, r_ts, r_res) = (&pool_res[base+2], &pool_res[base+3], &pool_res[base+4], &pool_res[base+5], &pool_res[base+6], &pool_res[base+7]);
+        let (r_fee, r_slot0, r_gs, r_liq, r_ts, r_res, r_fac, r_stab, r_cfee, r_pfee, r_sfee) = (
+            &pool_res[base + 2], &pool_res[base + 3], &pool_res[base + 4], &pool_res[base + 5],
+            &pool_res[base + 6], &pool_res[base + 7], &pool_res[base + 8], &pool_res[base + 9],
+            &pool_res[base + 10], &pool_res[base + 11], &pool_res[base + 12],
+        );
+        let pool_factory = (r_fac.success && r_fac.returnData.len() >= 32)
+            .then(|| Address::from_slice(&r_fac.returnData[12..32]));
 
         let parsed = if r_slot0.success && r_slot0.returnData.len() >= 64 && r_liq.success && r_liq.returnData.len() >= 32 {
             let sqrt_px = U256::from_be_slice(&r_slot0.returnData[0..32]);
             let tick = parse_i24_word(&r_slot0.returnData[32..64]);
             let liq = U256::from_be_slice(&r_liq.returnData[0..32]).to::<u128>();
-            let fee = if r_fee.success && r_fee.returnData.len() >= 32 { U256::from_be_slice(&r_fee.returnData[0..32]).to::<u32>() } else { 3000 };
+            // Read exact on-chain V3 fee (fee() or currentFee()); never silently assume 3000 ppm.
+            let fee = decode_onchain_fee_ppm(r_fee, false).or_else(|| decode_onchain_fee_ppm(r_cfee, false));
             let ts = if r_ts.success && r_ts.returnData.len() >= 32 { parse_i24_word(&r_ts.returnData[0..32]).max(0) } else { 0 };
-            if !sqrt_px.is_zero() && liq > 0 && fee < 1_000_000 {
+            if let Some(fee) = fee && !sqrt_px.is_zero() && liq > 0 && fee < 1_000_000 {
                 stats.univ3_pools += 1;
                 Some(PoolData::UniV3(UniV3State { sqrt_price_x96: sqrt_px, liquidity: liq, tick, fee_ppm: fee, tick_spacing: ts, tick_count: 0, ticks: [TickEntry::default(); MAX_TICKS_PER_POOL] }))
             } else { None }
         } else if r_gs.success && r_gs.returnData.len() >= 96 && r_liq.success && r_liq.returnData.len() >= 32 {
             let sqrt_px = U256::from_be_slice(&r_gs.returnData[0..32]);
             let tick = parse_i24_word(&r_gs.returnData[32..64]);
-            let dyn_fee = U256::from_be_slice(&r_gs.returnData[64..96]).to::<u32>();
             let liq = U256::from_be_slice(&r_liq.returnData[0..32]).to::<u128>();
             let ts = if r_ts.success && r_ts.returnData.len() >= 32 { parse_i24_word(&r_ts.returnData[0..32]).max(0) } else { 0 };
-            if !sqrt_px.is_zero() && liq > 0 && dyn_fee < 1_000_000 {
+            // Prefer live fee() over globalState().lastFee (19 live HyperEVM Algebra pools return stale 500 in globalState).
+            if let Some(dyn_fee) = resolve_algebra_fee_ppm(r_fee, r_gs) && !sqrt_px.is_zero() && liq > 0 && dyn_fee < 1_000_000 {
                 stats.algebra_pools += 1;
                 Some(PoolData::AlgebraV3(AlgebraV3State { v3: UniV3State { sqrt_price_x96: sqrt_px, liquidity: liq, tick, fee_ppm: dyn_fee, tick_spacing: ts, tick_count: 0, ticks: [TickEntry::default(); MAX_TICKS_PER_POOL] }, dynamic_fee_ppm: dyn_fee }))
             } else { None }
         } else if r_res.success && r_res.returnData.len() >= 64 {
             let r0 = U256::from_be_slice(&r_res.returnData[0..32]).to::<u128>();
             let r1 = U256::from_be_slice(&r_res.returnData[32..64]).to::<u128>();
-            let factory = &pool_res[base+8];
-            let stable = &pool_res[base+9];
             if r0 == 0 || r1 == 0 { None }
-            else if stable.success && stable.returnData.len() >= 32 {
-                // A reserve getter does not identify a UniV2 pair. Solidly
-                // has a different callback and per-pool, mutable factory fees.
-                if factory.success && factory.returnData.len() == 32
-                    && Address::from_slice(&factory.returnData[12..]) == VOLATILE_FACTORY
-                    && U256::from_be_slice(&stable.returnData[..32]).is_zero() {
-                    Some(PoolData::Solidly(SolidlyState { reserve0: r0, reserve1: r1,
-                        fee_ppm: 1_000_000, stable: false, decimals0: 18, decimals1: 18 }))
+            else if r_stab.success && r_stab.returnData.len() >= 32 {
+                // Solidly volatile pair: query exact on-chain factory.getFee(pool, false)
+                // (e.g. 200 bps = 20,000 ppm = 2.00%) or pairFee(); never assume 3000 ppm.
+                if pool_factory == Some(VOLATILE_FACTORY) && U256::from_be_slice(&r_stab.returnData[..32]).is_zero() {
+                    let fac_res = multicall3(
+                        client,
+                        rpc,
+                        vec![Call3 { target: VOLATILE_FACTORY, allowFailure: true, callData: getFeeCall { pool: pool_addr, stable_: false }.abi_encode().into() }],
+                    )
+                    .await
+                    .ok();
+                    let fee_ppm = fac_res
+                        .as_deref()
+                        .and_then(|v| v.first())
+                        .and_then(|r| decode_onchain_fee_ppm(r, true))
+                        .or_else(|| decode_onchain_fee_ppm(r_pfee, true))
+                        .or_else(|| decode_onchain_fee_ppm(r_fee, false));
+                    fee_ppm.map(|fp| PoolData::Solidly(SolidlyState {
+                        reserve0: r0, reserve1: r1, fee_ppm: fp, stable: false, decimals0: 18, decimals1: 18,
+                    }))
                 } else { None }
             } else {
+                // Check exact on-chain V2 fee getters before falling back to standard UniswapV2 3000 ppm.
+                let mut v2_fee = decode_onchain_fee_ppm(r_fee, false)
+                    .or_else(|| decode_onchain_fee_ppm(r_pfee, true))
+                    .or_else(|| decode_onchain_fee_ppm(r_sfee, true));
+                if v2_fee.is_none() && let Some(fac) = pool_factory {
+                    let fc = vec![
+                        Call3 { target: fac, allowFailure: true, callData: getFeeCall { pool: pool_addr, stable_: false }.abi_encode().into() },
+                        Call3 { target: fac, allowFailure: true, callData: swapFeeCall {}.abi_encode().into() },
+                        Call3 { target: fac, allowFailure: true, callData: feeCall {}.abi_encode().into() },
+                    ];
+                    if let Ok(fr) = multicall3(client, rpc, fc).await && fr.len() == 3 {
+                        v2_fee = decode_onchain_fee_ppm(&fr[0], true)
+                            .or_else(|| decode_onchain_fee_ppm(&fr[1], true))
+                            .or_else(|| decode_onchain_fee_ppm(&fr[2], false));
+                    }
+                }
                 stats.univ2_pools += 1;
-                Some(PoolData::UniV2(UniV2State { reserve0: r0, reserve1: r1, fee_ppm: 3000 }))
+                Some(PoolData::UniV2(UniV2State { reserve0: r0, reserve1: r1, fee_ppm: v2_fee.unwrap_or(3000) }))
             }
         } else { None };
 
@@ -455,5 +540,30 @@ mod tests {
     fn multicall3_encodes_cleanly() {
         let cd = aggregate3Call { calls: vec![Call3 { target: addrs::WHYPE, allowFailure: true, callData: Bytes::from(balanceOfCall { who: MORPHO_BLUE_ADDR }.abi_encode()) }] }.abi_encode();
         assert!(cd.len() > 64);
+    }
+
+    #[test]
+    fn fee_decoders_handle_2pct_solidly_v2_and_algebra_dynamic_fees() {
+        let word = |v: u64| Result3 { success: true, returnData: U256::from(v).to_be_bytes::<32>().to_vec().into() };
+        let gs = |px: u64, tick: u64, last_fee: u64| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&U256::from(px).to_be_bytes::<32>());
+            b.extend_from_slice(&U256::from(tick).to_be_bytes::<32>());
+            b.extend_from_slice(&U256::from(last_fee).to_be_bytes::<32>());
+            Result3 { success: true, returnData: b.into() }
+        };
+        let fail = Result3 { success: false, returnData: Default::default() };
+
+        // Solidly / V2 2% fee (200 bps) -> 20,000 ppm (never mispriced as 3,000 ppm)
+        assert_eq!(bps_to_fee_ppm(200), Some(20_000));
+        assert_eq!(decode_onchain_fee_ppm(&word(200), true), Some(20_000));
+        assert_eq!(bps_to_fee_ppm(10_000), None);
+        assert_eq!(decode_onchain_fee_ppm(&word(1_000_000), false), None);
+
+        // Algebra live fee() (e.g. 2943 ppm) overrides stale globalState.lastFee (500 ppm)
+        assert_eq!(resolve_algebra_fee_ppm(&word(2943), &gs(100, 1, 500)), Some(2943));
+        // Falls back to globalState.lastFee only when fee() fails
+        assert_eq!(resolve_algebra_fee_ppm(&fail, &gs(100, 1, 500)), Some(500));
+        assert_eq!(resolve_algebra_fee_ppm(&fail, &fail), None);
     }
 }

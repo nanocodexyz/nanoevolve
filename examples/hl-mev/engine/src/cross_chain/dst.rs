@@ -148,7 +148,9 @@ fn run_cross_dst_seed(seed: u64, cfg: &CrossDstConfig) -> CrossDstReport {
         let now_ms = world.state.params.now_ms + tick as u64 * 200; // 200ms per tick
         world.state.params.now_ms = now_ms;
         world.state.params.current_daily_pnl_usd = world.daily_pnl;
-        world.state.params.current_inventory_usd = world.inventory.iter().sum::<f64>().abs() * 3500.0;
+        world.state.params.current_inventory_usd = (0..(world.state.asset_count as usize).min(MAX_CROSS_ASSETS))
+            .map(|ai| world.inventory[ai].abs() * world.state.assets[ai].perp_mark_px.max(0.0))
+            .sum::<f64>();
 
         // ---- Fault injection ----
         let mut eth_reorg = false;
@@ -238,6 +240,32 @@ fn run_cross_dst_seed(seed: u64, cfg: &CrossDstConfig) -> CrossDstReport {
             continue;
         }
 
+        // ---- Risk-reducing inventory reconciliation / unwind ----
+        // Always unwind residual open inventory on non-stale ticks (even when
+        // killed) so unhedged exposure cannot drift past max_inventory_usd.
+        let n_assets = (world.state.asset_count as usize).min(MAX_CROSS_ASSETS);
+        for ai in 0..n_assets {
+            if world.inventory[ai].abs() > 1e-12 {
+                if let Some(u) = planner::plan_inventory_unwind(
+                    &world.state.assets[ai],
+                    ai,
+                    world.inventory[ai],
+                    &world.state.params,
+                ) {
+                    world.inventory[ai] += u.delta_base;
+                    if world.inventory[ai].abs() <= 1e-12 {
+                        world.inventory[ai] = 0.0;
+                    }
+                    report.unwind_losses_usd += u.unwind_cost_usd;
+                    world.daily_pnl -= u.unwind_cost_usd;
+                }
+            }
+        }
+        world.state.params.current_daily_pnl_usd = world.daily_pnl;
+        world.state.params.current_inventory_usd = (0..n_assets)
+            .map(|ai| world.inventory[ai].abs() * world.state.assets[ai].perp_mark_px.max(0.0))
+            .sum::<f64>();
+
         // ---- Run planner (zero alloc) ----
         if !world.killed {
             planner::scan_all(&world.state, &mut world.output);
@@ -277,20 +305,24 @@ fn run_cross_dst_seed(seed: u64, cfg: &CrossDstConfig) -> CrossDstReport {
                 }
 
                 // Fault: Ethereum reorg after HL fill
+                let mut keep_inv = true;
                 if eth_reorg {
                     // The ETH leg is reverted but HL fill stands.
-                    // Need to unwind the HL position at market.
+                    // Unwind the HL position at market immediately so no ghost inventory lingers.
                     let unwind_cost = plan.optimal_size_usd * 0.001; // ~10 bps slippage on unwind
                     realized_profit = -unwind_cost;
                     report.unwind_losses_usd += unwind_cost;
+                    keep_inv = false;
                 }
 
                 world.daily_pnl += realized_profit;
                 world.total_trades += 1;
                 report.plans_executed += 1;
 
-                // Update inventory
-                world.inventory[ai] = new_inv;
+                // Update inventory (only when the trade was not immediately unwound on reorg)
+                if keep_inv {
+                    world.inventory[ai] = new_inv;
+                }
 
                 // Daily loss circuit breaker
                 if world.daily_pnl <= -world.state.params.daily_loss_cap_usd {
@@ -574,5 +606,15 @@ mod tests {
         assert_eq!(partial_positive_count, 0,
             "partial fill (<99.9999%) must NEVER yield positive profit \
              (found {partial_positive_count} violations, max=${max_partial_profit:.4})");
+    }
+
+    #[test]
+    fn regression_seed_361_unwinds_inventory_zero_violations() {
+        // Seed 361 previously produced 263 invariant violations over 5000 ticks
+        // because inventory was never unwound/reconciled while perp_mark_px drifted.
+        let cfg = CrossDstConfig { seeds: 1, ticks: 5000, ..CrossDstConfig::default() };
+        let r = run_cross_dst_seed(361, &cfg);
+        assert_eq!(r.invariant_violations, 0, "seed 361 must have 0 violations, got {}", r.invariant_violations);
+        assert!(r.plans_executed > 1, "seed 361 must resume trading after inventory unwind, got {}", r.plans_executed);
     }
 }

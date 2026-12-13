@@ -355,3 +355,4 @@ pub async fn run_shadow(
 
 mod hip;
 pub use hip::run_hip_shadow;
+pub mod core_evm;

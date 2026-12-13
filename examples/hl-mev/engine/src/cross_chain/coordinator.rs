@@ -3,8 +3,8 @@
 use super::eth_exec::{FLASHBOTS_PROTECT_RPC, encode_swap_router_single, submit_eth_swap_private};
 use super::hl_exec::{HlOrderSpec, fetch_account_state, normalize_wire_decimal, place_ioc_order};
 use super::planner;
-use super::quote::{self, Basis, Request, StableQuote, now_ms};
-use super::shadow::{SHADOW_POOLS, fetch_live_cross_state};
+use super::quote::{self, Basis, QUOTE_NOTIONALS_USD, Request, StableQuote, now_ms};
+use super::shadow::{PoolQuarantine, SHADOW_POOLS, fetch_live_cross_state};
 use super::types::*;
 use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_signer_local::PrivateKeySigner;
@@ -249,6 +249,7 @@ pub async fn run_hl_eth_live(cfg: &CrossLiveConfig) -> Result<CrossLiveSummary, 
         None
     };
     let guard = CrossSafetyGuard::new(cfg.max_notional_usd, cfg.max_net_delta_usd, cfg.max_daily_loss_usd, cfg.min_net_profit_usd);
+    let mut quarantine = PoolQuarantine::default();
     let mut summary = CrossLiveSummary::default();
     while cfg.ticks == 0 || summary.ticks < cfg.ticks {
         if killed(dir) {
@@ -265,42 +266,97 @@ pub async fn run_hl_eth_live(cfg: &CrossLiveConfig) -> Result<CrossLiveSummary, 
             let asset = &snap.state.assets[plan.asset_idx as usize];
             let coin = asset.symbol_str();
             let direction = if plan.direction == CrossDirection::BuyEthSellHl { "buy_base" } else { "sell_base" };
-            let check = async {
-                let pool = SHADOW_POOLS.iter().filter(|c| c.asset_symbol == coin).nth(plan.eth_pool_idx as usize).ok_or("unknown pool")?;
-                let precision = *snap.lot_decimals.get(coin).ok_or("unknown lot")?;
-                let asset_idx = *snap.hl_asset_indices.get(coin).ok_or("unknown asset")?;
-                let req = Request::new(pool, plan, precision)?;
-                let q = quote::stable_quote(&client, &cfg.eth_rpc, &req).await?;
-                let book = quote::fresh_book(&client, coin).await?;
-                let basis = quote::price(&req, q, &book, asset, &snap.state.params, now_ms())?;
-                Ok::<_, String>(Candidate { symbol: coin.into(), asset_idx, request: req, price: basis, quote: q, fee: pool.fee_ppm })
-            }
-            .await;
-            let c = match check {
-                Ok(c) => c,
-                Err(e) => {
-                    record(
-                        &mut out,
-                        json!({"time_ms":now_ms(),"event":"quote_skip","symbol":coin,"direction":direction,"reason":e.chars().take(100).collect::<String>()}),
-                    )?;
-                    continue;
-                }
+            let Some(pool) = SHADOW_POOLS.iter().filter(|c| c.asset_symbol == coin).nth(plan.eth_pool_idx as usize) else {
+                continue;
             };
-            let b = c.price;
-            let status = guard.check(true, b.notional, b.entry_net, now_ms().saturating_sub(b.book_ms));
-            record(
-                &mut out,
-                json!({"time_ms":now_ms(),"event":"basis_quote","symbol":coin,"direction":direction,
-                "stable":c.request.stable,"direct":c.request.direct(),"price":b,"status":status.unwrap_or("paper_only")}),
-            )?;
-            if status.is_some() || b.entry_net <= 0.0 {
+            if quarantine.is_quarantined(coin, pool.address, now_ms()) {
                 continue;
             }
-            summary.opportunities += 1;
-            summary.best_net_profit_usd = summary.best_net_profit_usd.max(b.entry_net);
-            println!("BASIS_QUOTE {coin} {direction} block={} entry_after_reserves={:.4} (not PnL)", b.eth_block, b.entry_net);
-            if c.request.direct() && best.as_ref().is_none_or(|prev| b.entry_net > prev.price.entry_net) {
-                best = Some(c);
+            let Some(&precision) = snap.lot_decimals.get(coin) else { continue };
+            let Some(&asset_idx) = snap.hl_asset_indices.get(coin) else { continue };
+
+            // Live mode quotes the risk-budgeted plan size; shadow/read-only mode
+            // quotes multi-size tiers ($100, $500, $2,000) to unlock gas-amortized spreads.
+            let mut reqs: Vec<(f64, Request)> = Vec::new();
+            if signer.is_some() {
+                if let Ok(req) = Request::new(pool, plan, precision) {
+                    reqs.push((req.quantity() * asset.perp_mark_px, req));
+                }
+            } else {
+                for &target_usd in &QUOTE_NOTIONALS_USD {
+                    if let Ok(req) = Request::for_notional(pool, plan.direction, target_usd, asset.perp_mark_px, precision) {
+                        reqs.push((target_usd, req));
+                    }
+                }
+                if reqs.is_empty() && let Ok(req) = Request::new(pool, plan, precision) {
+                    reqs.push((req.quantity() * asset.perp_mark_px, req));
+                }
+            }
+            if reqs.is_empty() { continue; }
+
+            let mut pool_failed = false;
+            for (target_usd, req) in reqs {
+                // Query ETH QuoterV2 and HyperCore fresh L2 book CONCURRENTLY so
+                // slow ETH RPC calls never starve healthy symbols into stale_book.
+                let (eth_res, book_res) = tokio::join!(
+                    quote::stable_quote(&client, &cfg.eth_rpc, &req),
+                    quote::fresh_book(&client, coin)
+                );
+                let check: Result<Candidate, (String, bool)> = (|| {
+                    let q = eth_res.map_err(|e| (e, true))?;
+                    let book = book_res.map_err(|e| (e, false))?;
+                    let basis = quote::price(&req, q, &book, asset, &snap.state.params, now_ms())
+                        .map_err(|e| (e.to_string(), false))?;
+                    Ok(Candidate { symbol: coin.into(), asset_idx, request: req, price: basis, quote: q, fee: pool.fee_ppm })
+                })();
+                let c = match check {
+                    Ok(c) => {
+                        quarantine.record_success(coin, pool.address);
+                        c
+                    }
+                    Err((e, is_pool_err)) => {
+                        let backoff_ms = if is_pool_err {
+                            pool_failed = true;
+                            quarantine.record_failure(coin, pool.address, &e, now_ms())
+                        } else {
+                            0
+                        };
+                        record(
+                            &mut out,
+                            json!({
+                                "time_ms":now_ms(),"event":"quote_skip","symbol":coin,"direction":direction,
+                                "pool":format!("0x{}", pool.address),"target_notional_usd":target_usd,
+                                "reason":e.chars().take(100).collect::<String>(),"quarantined_ms":backoff_ms
+                            }),
+                        )?;
+                        if pool_failed { break; }
+                        continue;
+                    }
+                };
+                let b = c.price;
+                let status = guard.check(true, b.notional, b.entry_net, now_ms().saturating_sub(b.book_ms));
+                record(
+                    &mut out,
+                    json!({
+                        "time_ms":now_ms(),"event":"basis_quote","symbol":coin,"direction":direction,
+                        "pool":format!("0x{}", pool.address),"target_notional_usd":target_usd,
+                        "stable":c.request.stable,"direct":c.request.direct(),"price":b,"status":status.unwrap_or("paper_only")
+                    }),
+                )?;
+                if b.entry_net > 0.0 || b.entry_net_maker > 0.0 {
+                    println!(
+                        "BASIS_QUOTE {coin} {direction} sz=${:.0} block={} taker_net=${:.4} ({:+.1}bps) maker_alo_net=${:.4} ({:+.1}bps)",
+                        b.notional, b.eth_block, b.entry_net, b.entry_net_bps, b.entry_net_maker, b.entry_net_maker_bps
+                    );
+                }
+                if status.is_some() || b.entry_net <= 0.0 {
+                    continue;
+                }
+                summary.opportunities += 1;
+                summary.best_net_profit_usd = summary.best_net_profit_usd.max(b.entry_net);
+                if c.request.direct() && best.as_ref().is_none_or(|prev| b.entry_net > prev.price.entry_net) {
+                    best = Some(c);
+                }
             }
         }
         println!("hl-eth tick={} candidates={} fee_and_age_passes={} read_only={}", summary.ticks, output.plan_count, summary.opportunities, !cfg.send);

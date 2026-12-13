@@ -26,6 +26,70 @@ pub struct PoolConfig {
     pub quote_is_weth: bool,
 }
 
+
+/// Automatic per-pool / per-symbol failure backoff & quarantine tracker.
+/// Prevents dead or dust Ethereum pools (e.g. off-tick ONDO-USDC / SYRUP-WETH)
+/// from burning >95% of RPC calls and starving healthy symbols into stale_book.
+#[derive(Clone, Debug, Default)]
+pub struct PoolQuarantine {
+    entries: HashMap<(String, String), QuarantineEntry>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct QuarantineEntry {
+    pub consecutive_failures: u32,
+    pub quarantined_until_ms: u64,
+    pub total_failures: u64,
+    pub last_reason: String,
+}
+
+impl PoolQuarantine {
+    pub const FAILURE_THRESHOLD: u32 = 2;
+    pub const BASE_BACKOFF_MS: u64 = 30_000;
+    pub const MAX_BACKOFF_MS: u64 = 600_000;
+
+    pub fn is_quarantined(&self, symbol: &str, pool: &str, now_ms: u64) -> bool {
+        self.entries
+            .get(&(symbol.to_string(), pool.to_string()))
+            .is_some_and(|e| now_ms < e.quarantined_until_ms)
+    }
+
+    pub fn remaining_ms(&self, symbol: &str, pool: &str, now_ms: u64) -> u64 {
+        self.entries
+            .get(&(symbol.to_string(), pool.to_string()))
+            .map_or(0, |e| e.quarantined_until_ms.saturating_sub(now_ms))
+    }
+
+    /// Record a quote failure. Once consecutive failures reach FAILURE_THRESHOLD,
+    /// quarantines the pool with exponential backoff (30s -> 60s -> 120s -> ... -> 600s).
+    /// Returns the backoff duration in ms applied (0 if below threshold).
+    pub fn record_failure(&mut self, symbol: &str, pool: &str, reason: &str, now_ms: u64) -> u64 {
+        let e = self.entries.entry((symbol.to_string(), pool.to_string())).or_default();
+        e.consecutive_failures = e.consecutive_failures.saturating_add(1);
+        e.total_failures = e.total_failures.saturating_add(1);
+        e.last_reason = reason.chars().take(120).collect();
+        if e.consecutive_failures >= Self::FAILURE_THRESHOLD {
+            let exp = (e.consecutive_failures - Self::FAILURE_THRESHOLD).min(6);
+            let backoff = Self::BASE_BACKOFF_MS.saturating_mul(1u64 << exp).min(Self::MAX_BACKOFF_MS);
+            e.quarantined_until_ms = now_ms.saturating_add(backoff);
+            backoff
+        } else {
+            0
+        }
+    }
+
+    pub fn record_success(&mut self, symbol: &str, pool: &str) {
+        if let Some(e) = self.entries.get_mut(&(symbol.to_string(), pool.to_string())) {
+            e.consecutive_failures = 0;
+            e.quarantined_until_ms = 0;
+        }
+    }
+
+    pub fn quarantined_count(&self, now_ms: u64) -> usize {
+        self.entries.values().filter(|e| now_ms < e.quarantined_until_ms).count()
+    }
+}
+
 pub static SHADOW_POOLS: &[PoolConfig] = &[
     PoolConfig { address: "e0554a476a092703abdb3ef35c80e0d76d32939f", asset_symbol: "ETH", is_base_token0: false, base_decimals: 18, quote_decimals: 6, fee_ppm: 100, quote_is_weth: false },
     PoolConfig { address: "88e6a0c2ddd26feeb64f039a2c41296fcb3f5640", asset_symbol: "ETH", is_base_token0: false, base_decimals: 18, quote_decimals: 6, fee_ppm: 500, quote_is_weth: false },
@@ -94,7 +158,7 @@ pub struct LiveCrossSnapshot {
     pub fetch_ms: u64,
 }
 
-pub(super) fn parse_l2_levels(book: &serde_json::Value, side_idx: usize) -> ([XLevel; MAX_L2_LEVELS], u8) {
+pub fn parse_l2_levels(book: &serde_json::Value, side_idx: usize) -> ([XLevel; MAX_L2_LEVELS], u8) {
     let mut levels = [XLevel::default(); MAX_L2_LEVELS];
     let mut count = 0u8;
     if let Some(side) = book.get("levels").and_then(|v| v.as_array()).and_then(|s| s.get(side_idx)).and_then(|v| v.as_array()) {
@@ -238,8 +302,15 @@ pub async fn fetch_live_cross_state(client: &reqwest::Client, eth_rpc: &str) -> 
         let mut pool_idx = 0u8;
         for (i, cfg) in SHADOW_POOLS.iter().enumerate() {
             if cfg.asset_symbol != coin || pool_idx as usize >= MAX_ETH_POOLS_PER_ASSET { continue; }
-            let pool = eth_pools_all[i];
-            if pool.active { eth_pools_live += 1; }
+            let mut pool = eth_pools_all[i];
+            if pool.active {
+                let mid = planner::eth_pool_mid_price(&pool);
+                if !mid.is_finite() || mid <= 0.0 || mid < mark * 0.6 || mid > mark * 1.4 {
+                    pool.active = false;
+                } else {
+                    eth_pools_live += 1;
+                }
+            }
             asset.eth_pools[pool_idx as usize] = pool;
             pool_idx += 1;
         }
@@ -312,4 +383,28 @@ pub async fn run_hl_eth_shadow(eth_rpc: &str, ticks: usize) -> Vec<ShadowTickRep
         if tick_idx + 1 < ticks { tokio::time::sleep(std::time::Duration::from_millis(800)).await; }
     }
     reports
+}
+
+
+#[cfg(test)]
+mod quarantine_tests {
+    use super::*;
+
+    #[test]
+    fn quarantine_backs_off_exponentially_and_recovers_on_success() {
+        let mut q = PoolQuarantine::default();
+        let pool = "a8e8c91faa15149f5f6e4a37846dcd58b88b3ec7";
+        assert!(!q.is_quarantined("ONDO", pool, 1_000));
+        assert_eq!(q.record_failure("ONDO", pool, "incomplete stable quote", 1_000), 0);
+        assert!(!q.is_quarantined("ONDO", pool, 1_000));
+        assert_eq!(q.record_failure("ONDO", pool, "incomplete stable quote", 2_000), 30_000);
+        assert!(q.is_quarantined("ONDO", pool, 10_000));
+        assert_eq!(q.quarantined_count(10_000), 1);
+        assert!(!q.is_quarantined("ONDO", pool, 32_001));
+        assert_eq!(q.record_failure("ONDO", pool, "incomplete stable quote", 33_000), 60_000);
+        assert!(q.is_quarantined("ONDO", pool, 90_000));
+        q.record_success("ONDO", pool);
+        assert!(!q.is_quarantined("ONDO", pool, 90_000));
+        assert_eq!(q.quarantined_count(90_000), 0);
+    }
 }

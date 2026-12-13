@@ -686,4 +686,36 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn flash_arb_supports_laminar_ramses_and_prjx_v3_callbacks() {
+        sol! { function setCallback(bytes4 sel) external; }
+        let mut sim = Sim::new();
+        let p_a = sim.deploy_v3_pool(WHYPE, USDC, 500, 1_050_000_000_000_000_000);
+        let p_b = sim.deploy_v3_pool(WHYPE, USDC, 500, 1_000_000_000_000_000_000);
+        // Test Laminar V3 (verified live on chain 999), Ramses V2, and PRJX V3 callbacks!
+        for sig in [
+            "laminarV3SwapCallback(int256,int256,bytes)",
+            "ramsesV2SwapCallback(int256,int256,bytes)",
+            "prjxV3SwapCallback(int256,int256,bytes)",
+            "hybraV3SwapCallback(int256,int256,bytes)",
+        ] {
+            let sel = alloy_primitives::FixedBytes::<4>::from_slice(&alloy_primitives::keccak256(sig.as_bytes())[..4]);
+            sim.ok(SEARCHER, p_a, setCallbackCall { sel }.abi_encode(), U256::ZERO);
+            let before = sim.balance(WHYPE, sim.arb);
+            let cd = encode::encode_execute(
+                WHYPE,
+                e18(10),
+                U256::from(1u64),
+                false, 0, 0, 0,
+                &[
+                    (1u8, p_a, WHYPE, USDC, true, 500u32, U256::ZERO, vec![]),
+                    (1u8, p_b, USDC, WHYPE, false, 500u32, U256::ZERO, vec![]),
+                ],
+            );
+            let r = sim.run(&cd);
+            assert!(r.status, "callback {sig} failed: 0x{}", alloy_primitives::hex::encode(&r.output));
+            assert!(sim.balance(WHYPE, sim.arb) > before, "callback {sig} should profit");
+        }
+    }
 }

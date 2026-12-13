@@ -11,6 +11,8 @@ use alloy_sol_types::{SolCall, sol};
 use serde_json::{Value, json};
 
 pub const LIVE_TAKER_BPS: f64 = 4.5;
+pub const LIVE_MAKER_ALO_BPS: f64 = 1.5;
+pub const QUOTE_NOTIONALS_USD: [f64; 3] = [100.0, 500.0, 2_000.0];
 pub const PRIORITY_WEI: u64 = 100_000_000;
 sol! {
     function quoteExactInput(bytes path,uint256 amountIn) external returns(uint256 amountOut,uint160[] pxs,uint32[] ticks,uint256 gasEstimate);
@@ -64,6 +66,26 @@ impl Request {
     }
     pub fn sell_base(&self) -> bool {
         self.direction == CrossDirection::SellEthBuyHl
+    }
+    /// Build a verified quote request for a specific target USD notional ($100, $500, $2,000).
+    pub fn for_notional(
+        cfg: &PoolConfig,
+        direction: CrossDirection,
+        target_notional_usd: f64,
+        ref_px: f64,
+        precision: u8,
+    ) -> Result<Self, String> {
+        if !target_notional_usd.is_finite() || target_notional_usd <= 0.0 || !ref_px.is_finite() || ref_px <= 0.0 {
+            return Err("invalid notional or price".into());
+        }
+        let synth = CrossPlan {
+            mode: CrossMode::DeltaNeutral,
+            direction,
+            optimal_size_base: target_notional_usd / ref_px,
+            optimal_size_usd: target_notional_usd,
+            ..CrossPlan::default()
+        };
+        Self::new(cfg, &synth, precision)
     }
     pub fn direct(&self) -> bool {
         self.path.len() == 43
@@ -139,6 +161,11 @@ pub struct Basis {
     pub funding_usd: f64,
     pub exit_reserve: f64,
     pub entry_net: f64,
+    pub entry_net_bps: f64,
+    pub maker_usd: f64,
+    pub maker_exit_reserve: f64,
+    pub entry_net_maker: f64,
+    pub entry_net_maker_bps: f64,
 }
 
 /// Deduct both taker fees and gas envelopes. Exit price, funding beyond an
@@ -188,11 +215,16 @@ pub fn price(req: &Request, q: StableQuote, book: &Value, asset: &CrossAsset, pa
     let gas_price = q.base_fee as f64 * 1.125 + PRIORITY_WEI as f64;
     let gas_usd = gas_limit as f64 * gas_price / 1e18 * params.eth_price_usd;
     let taker_usd = notional * asset.perp_taker_fee_bps.max(LIVE_TAKER_BPS) / BPS_DENOM;
+    let maker_usd = notional * LIVE_MAKER_ALO_BPS / BPS_DENOM;
     let adverse_usd = notional * params.adverse_bps / BPS_DENOM;
     let funding_usd = notional * asset.perp_funding_rate_8h_bps.abs() / (8. * BPS_DENOM);
     let exit_reserve = gas_usd + taker_usd + adverse_usd;
+    let maker_exit_reserve = gas_usd + maker_usd + adverse_usd;
     let entry_net = entry_spread - gas_usd - taker_usd - adverse_usd - funding_usd - exit_reserve;
-    if !entry_net.is_finite() || gas_usd <= 0. || adverse_usd < 0. || q.amount.is_zero() {
+    let entry_net_maker = entry_spread - gas_usd - maker_usd - adverse_usd - funding_usd - maker_exit_reserve;
+    let entry_net_bps = if notional > 0.0 { entry_net / notional * BPS_DENOM } else { 0.0 };
+    let entry_net_maker_bps = if notional > 0.0 { entry_net_maker / notional * BPS_DENOM } else { 0.0 };
+    if !entry_net.is_finite() || !entry_net_maker.is_finite() || gas_usd <= 0. || adverse_usd < 0. || q.amount.is_zero() {
         return Err("bad_costs");
     }
     Ok(Basis {
@@ -209,6 +241,11 @@ pub fn price(req: &Request, q: StableQuote, book: &Value, asset: &CrossAsset, pa
         funding_usd,
         exit_reserve,
         entry_net,
+        entry_net_bps,
+        maker_usd,
+        maker_exit_reserve,
+        entry_net_maker,
+        entry_net_maker_bps,
     })
 }
 
@@ -248,6 +285,26 @@ mod tests {
         for bad in [0, 9_499, 10_001] {
             book["time"] = json!(bad);
             assert_eq!(price(&req, q, &book, &a, &params, 10000).unwrap_err(), "stale_book");
+        }
+    }
+
+    #[test]
+    fn multi_size_quoting_and_maker_vs_taker_pnl() {
+        let mut a = CrossAsset::default();
+        a.set_symbol(b"UNI");
+        a.perp_taker_fee_bps = LIVE_TAKER_BPS;
+        let p = CrossChainParams { eth_price_usd: 2000., eth_gas_price_gwei: 1., adverse_bps: 3., ..CrossChainParams::default() };
+        let b = json!({"coin":"UNI","time":100_000,"levels":[[{"px":"5.10","sz":"5000"}],[{"px":"5.11","sz":"5000"}]]});
+        for &sz in &QUOTE_NOTIONALS_USD {
+            let req = Request::for_notional(&SHADOW_POOLS[3], CrossDirection::SellEthBuyHl, sz, 5.10, 2).unwrap();
+            assert!((req.quantity() * 5.10 - sz).abs() < 1.0, "size={sz}");
+            let out_usdc = ((req.quantity() * 5.15) * 1e6) as u128;
+            let q = StableQuote { block: 9, block_time: 100, base_fee: 100_000_000, amount: U256::from(out_usdc), gas: 160_000 };
+            let basis = price(&req, q, &b, &a, &p, 100_100).unwrap();
+            let diff = basis.entry_net_maker - basis.entry_net;
+            let expected = basis.notional * 6.0 / BPS_DENOM;
+            assert!((diff - expected).abs() < 1e-6, "diff={diff} expected={expected}");
+            assert!((basis.entry_net_maker_bps - basis.entry_net_bps - 6.0).abs() < 1e-4);
         }
     }
 }

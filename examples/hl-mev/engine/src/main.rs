@@ -7,7 +7,7 @@ use std::process;
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: hl-mev <backtest|dst|shadow|flash-shadow|lend-replay|hip-shadow|pack|wallet|deploy-executor|live|hl-eth-dst|hl-eth-shadow|hl-eth-live> [options]");
+        eprintln!("Usage: hl-mev <backtest|dst|shadow|flash-shadow|lend-replay|hip-shadow|pack|wallet|deploy-executor|live|hl-eth-dst|hl-eth-shadow|hl-eth-live|core-evm-shadow> [options]");
         process::exit(1);
     }
     // A custom RPC URL does not establish protected, ordered inclusion.
@@ -30,6 +30,7 @@ fn main() {
         "live" => cmd_live(&args[2..]),
         "hl-eth-shadow" => cmd_hl_eth_shadow(&args[2..]),
         "hl-eth-live" => cmd_hl_eth_live(&args[2..]),
+        "core-evm-shadow" => cmd_core_evm_shadow(&args[2..]),
         other => { eprintln!("Unknown command: {other}"); process::exit(1); }
     }
 }
@@ -356,5 +357,36 @@ fn cmd_lend_replay(args: &[String]) {
     match rt.block_on(hl_mev::oev::replay_auction(url, hash, local, catalog.as_deref().unwrap_or_default())) {
         Ok(report) => println!("{report}"),
         Err(e) => { eprintln!("lend-replay: {e}"); process::exit(1); }
+    }
+}
+
+fn cmd_core_evm_shadow(args: &[String]) {
+    let mut rpc = "https://rpc.hyperliquid.xyz/evm".to_string();
+    let mut catalog: Option<String> = None;
+    let mut ticks = 15usize;
+    let mut interval_ms = 1200u64;
+    let mut log_path: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--rpc" => { i += 1; rpc = args[i].clone(); }
+            "--catalog" => { i += 1; catalog = Some(args[i].clone()); }
+            "--ticks" => { i += 1; ticks = args[i].parse().expect("ticks"); }
+            "--interval-ms" => { i += 1; interval_ms = args[i].parse().expect("interval-ms"); }
+            "--log" => { i += 1; log_path = Some(args[i].clone()); }
+            _ => {}
+        }
+        i += 1;
+    }
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    if let Err(e) = rt.block_on(hl_mev::live::core_evm::run_core_evm_shadow(
+        &rpc,
+        catalog.as_deref(),
+        ticks,
+        interval_ms,
+        log_path.as_deref(),
+    )) {
+        eprintln!("core-evm-shadow error: {e}");
+        process::exit(1);
     }
 }

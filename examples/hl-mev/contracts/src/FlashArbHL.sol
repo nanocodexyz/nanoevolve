@@ -256,7 +256,7 @@ contract FlashArbHL {
     function _executeCallbackV2(Step[] calldata steps, uint256 amountIn) internal {
         if (steps.length < 2) revert BadRoute();
         Step calldata s0 = steps[0];
-        if (s0.kind != 0) revert BadRoute();
+        if (s0.kind != 0 && s0.kind != 3) revert BadRoute();
         (uint112 r0, uint112 r1,) = IUniswapV2Pair(s0.pool).getReserves();
         (uint256 reserveIn, uint256 reserveOut) = s0.zeroForOne
             ? (uint256(r0), uint256(r1))
@@ -302,8 +302,7 @@ contract FlashArbHL {
         return true;
     }
 
-    /// @notice UniV2 / HyperSwap V2 flash-swap callback (0 bps extra fee).
-    function uniswapV2Call(address sender, uint256 amount0, uint256 amount1, bytes calldata data) external {
+    function _handleV2Callback(address sender, uint256 amount0, uint256 amount1, bytes calldata data) internal {
         if (msg.sender != _expectedPool || msg.sender == address(0) || sender != address(this) || _flashMode != 1) {
             revert BadCaller();
         }
@@ -313,6 +312,31 @@ contract FlashArbHL {
         uint256 received = amount0 > 0 ? amount0 : amount1;
         _runStepsMem(tail, received);
         _transfer(tokenIn, msg.sender, owed);
+    }
+
+    /// @notice UniV2 flash-swap callback (0 bps extra fee).
+    function uniswapV2Call(address sender, uint256 amount0, uint256 amount1, bytes calldata data) external {
+        _handleV2Callback(sender, amount0, amount1, data);
+    }
+
+    /// @notice HyperSwap V2 flash-swap callback.
+    function hyperswapV2Call(address sender, uint256 amount0, uint256 amount1, bytes calldata data) external {
+        _handleV2Callback(sender, amount0, amount1, data);
+    }
+
+    /// @notice PancakeV2-fork flash-swap callback.
+    function pancakeCall(address sender, uint256 amount0, uint256 amount1, bytes calldata data) external {
+        _handleV2Callback(sender, amount0, amount1, data);
+    }
+
+    /// @notice Solidly / KittenSwap V2 volatile flash-swap callback (verified live on chain 999).
+    function hook(address sender, uint256 amount0, uint256 amount1, bytes calldata data) external {
+        _handleV2Callback(sender, amount0, amount1, data);
+    }
+
+    /// @notice Generic Solidly flash-swap callback.
+    function solidlyCall(address sender, uint256 amount0, uint256 amount1, bytes calldata data) external {
+        _handleV2Callback(sender, amount0, amount1, data);
     }
 
     /// @notice Direct owner-gated CoreWriter v1 dispatch with L1Read pre-check.
@@ -518,6 +542,45 @@ contract FlashArbHL {
     }
 
     function algebraSwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
+        _handleV3Callback(amount0Delta, amount1Delta, data);
+    }
+
+    /// @notice Laminar V3 swap callback (verified live on chain 999 factory 0x40059a6f...).
+    function laminarV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
+        _handleV3Callback(amount0Delta, amount1Delta, data);
+    }
+
+    /// @notice Ramses / CL-fork V2 & V3 swap callbacks.
+    function ramsesV2SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
+        _handleV3Callback(amount0Delta, amount1Delta, data);
+    }
+
+    function ramsesV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
+        _handleV3Callback(amount0Delta, amount1Delta, data);
+    }
+
+    /// @notice Hybra / KittenSwap / ProjectX / Gliquid / Nest V3 swap callbacks.
+    function hybraV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
+        _handleV3Callback(amount0Delta, amount1Delta, data);
+    }
+
+    function kittenswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
+        _handleV3Callback(amount0Delta, amount1Delta, data);
+    }
+
+    function prjxV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
+        _handleV3Callback(amount0Delta, amount1Delta, data);
+    }
+
+    function gliquidSwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
+        _handleV3Callback(amount0Delta, amount1Delta, data);
+    }
+
+    function nestV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
+        _handleV3Callback(amount0Delta, amount1Delta, data);
+    }
+
+    function swapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
         _handleV3Callback(amount0Delta, amount1Delta, data);
     }
 

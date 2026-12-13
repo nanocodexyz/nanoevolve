@@ -11,9 +11,6 @@ use alloy_primitives::U256;
 
 const GOLDEN_NUM: u64 = 618;
 const GOLDEN_DEN: u64 = 1000;
-const SIZE_ITERS: usize = MAX_SIZING_ITERS;
-/// Cap on sized input (2^80 wei).
-const MAX_SIZE: U256 = U256::from_limbs([0, 0, 0, 1u64 << 16]);
 
 /// 24-point log-grid scan points: from 1e14 wei (0.0001 HYPE) to ~500e18 wei (500 HYPE)
 /// Each step multiplies by ~2x. All constants, zero alloc.
