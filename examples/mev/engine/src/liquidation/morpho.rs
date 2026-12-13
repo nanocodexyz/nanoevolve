@@ -256,7 +256,7 @@ pub fn encode_execute_morpho_liquidation(
 /// Includes 4 original markets + 6 high-liquidation markets from 14-day mainnet scan
 /// (1,303 total liquidations). All oracle addresses verified on-chain via idToMarketParams(id).
 pub fn mainnet_seed_markets() -> Vec<MorphoMarket> {
-    use super::oracle::{TOKEN_CBBTC, TOKEN_DCOMP, TOKEN_EURCV, TOKEN_USDC, TOKEN_USDT, TOKEN_WBTC, TOKEN_WETH, TOKEN_WSTETH, TOKEN_YFI};
+    use super::oracle::{TOKEN_CBBTC, TOKEN_DCOMP, TOKEN_EURCV, TOKEN_EUSDE, TOKEN_LBTC, TOKEN_RLUSD, TOKEN_USDC, TOKEN_USDE, TOKEN_USDS, TOKEN_USDT, TOKEN_WBTC, TOKEN_WETH, TOKEN_WSTETH, TOKEN_YFI};
     let configs: &[(Address, Address, Address, Address, u128)] = &[
         // ── Original 4 markets (kept) ───────────────────────────────────────────────
         // wstETH / WETH 94.5% LLTV
@@ -284,6 +284,21 @@ pub fn mainnet_seed_markets() -> Vec<MorphoMarket> {
         // wstETH / USDT 86% LLTV — 21 liqs/14d
         // oracle=0x95DB30fa... verified via idToMarketParams
         (TOKEN_USDT, TOKEN_WSTETH, address!("95DB30fAb9A3754e42423000DF27732CB2396992"), MORPHO_ADAPTIVE_IRM, 860_000_000_000_000_000u128),
+        // ── 7 additional top-liquidation mainnet markets (verified on-chain via idToMarketParams + market()) ──
+        // WETH / USDC 86% LLTV — 20 liqs/14d
+        (TOKEN_USDC, TOKEN_WETH, address!("0f948cba8231db7898ef36a4212581ad7b1b4580"), MORPHO_ADAPTIVE_IRM, 860_000_000_000_000_000u128),
+        // cbBTC / USDT 86% LLTV — 12 liqs/14d
+        (TOKEN_USDT, TOKEN_CBBTC, address!("0e053750dfa4e809e5f7b119832c799c2aa138ac"), MORPHO_ADAPTIVE_IRM, 860_000_000_000_000_000u128),
+        // WBTC / RLUSD 86% LLTV — 10 liqs/14d
+        (TOKEN_RLUSD, TOKEN_WBTC, address!("f58725eb213161e9054c97f970dc80b2d0327e8d"), MORPHO_ADAPTIVE_IRM, 860_000_000_000_000_000u128),
+        // eUSDe / USDe 91.5% LLTV — 10 liqs/14d
+        (TOKEN_USDE, TOKEN_EUSDE, address!("ae4750d0813b5e37a51f7629beedd72af1f9ca35"), MORPHO_ADAPTIVE_IRM, 915_000_000_000_000_000u128),
+        // LBTC / USDC 86% LLTV — 9 liqs/14d
+        (TOKEN_USDC, TOKEN_LBTC, address!("dcc04ffacd7b49035ccdbbba59a5f955944129db"), MORPHO_ADAPTIVE_IRM, 860_000_000_000_000_000u128),
+        // cbBTC / EURCV 86% LLTV — 9 liqs/14d
+        (TOKEN_EURCV, TOKEN_CBBTC, address!("ba75fd248bf33d669d4c5adf25d3e32779656e47"), MORPHO_ADAPTIVE_IRM, 860_000_000_000_000_000u128),
+        // cbBTC / USDS 86% LLTV — 8 liqs/14d
+        (TOKEN_USDS, TOKEN_CBBTC, address!("a5aeb90f9f122989fe69ae6224ed923a0caf33b4"), MORPHO_ADAPTIVE_IRM, 860_000_000_000_000_000u128),
     ];
     configs
         .iter()
@@ -341,7 +356,7 @@ mod tests {
     #[test]
     fn mainnet_seed_markets_match_onchain_ids() {
         let markets = mainnet_seed_markets();
-        assert_eq!(markets.len(), 9);
+        assert_eq!(markets.len(), 16);
         let expected_ids = [
             b256!("c54d7acf14de29e0e5527cabd7a576506870346a78a11a6762e2cca66322ec41"), // wstETH/WETH 94.5%
             b256!("b323495f7e4148be5643a4ea4a8221eef163e4bccfdedc2a6f4696baacbc86cc"), // wstETH/USDC 86%

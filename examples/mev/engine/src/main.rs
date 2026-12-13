@@ -1693,7 +1693,7 @@ fn spawn_bg_state_worker(
             let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
                 return;
             };
-            let bg_rpc = ChainRpc { provider, rt };
+            let bg_rpc = ChainRpc { provider, fallbacks: Vec::new(), rt };
             while let Ok(job) = job_rx.recv() {
                 match job {
                     BgRefreshJob::ClTicks { block, v3, v4 } => {
@@ -2678,7 +2678,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     // Single persistent SharedBackend thread repinned per block (no thread-per-block churn).
     let backend = backend_at_block(&rpc, last);
     const SEND_CUTOFF_BEFORE_SLOT_MS: u64 = 1_500;
-    const LIVE_MAX_ROUTE_STEPS: usize = 32;
+    const LIVE_MAX_ROUTE_STEPS: usize = 6;
 
     eprintln!(
         "mevbot live: searcher {}, mode {:?}, start head {last}, pools={}, transfer_addrs={}, builders={builder_count} [{}], ws_nodes={} [{}], mev_share={mev_share_enabled}(refund={mev_share_refund_pct}%), max_bid_bps={max_bid_bps}, rival_frac={rival_frac:.2}, max_gas={max_gas_per_bundle}, mempool={mempool_enabled}, poll_ms={poll_ms}, max_pending_sim={max_sim_per_slot}",
@@ -3110,8 +3110,9 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                 }
             }
         }
+        let tob_arb_deadline_ms = now_ms().saturating_add(600).min(tob_cutoff_ms);
         for (mut cand_route, top_sig, first_sig) in tob_choices {
-            if tob_sent > 0 || now_ms() >= tob_cutoff_ms {
+            if tob_sent > 0 || now_ms() >= tob_arb_deadline_ms {
                 break;
             }
             let est_gross = u128::try_from(cand_route.expected_gross_profit).unwrap_or(0);
@@ -3156,7 +3157,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                     None => Executor::Initcode(initcode.clone()),
                 };
                 let verifier = BundleVerifier::new_with_caller(&backend, head_env.spec_id, next_env, &fc, exec_spec, U256::ZERO, addrs::WETH, next_gp, signer_addr)?;
-                if let Some((mut route, vr)) = verify_live_candidates(&verifier, &cands, tob_cutoff_ms) {
+                if let Some((mut route, vr)) = verify_live_candidates(&verifier, &cands, tob_arb_deadline_ms) {
                     let gas_cost = next_gp.saturating_mul(vr.gas_used as u128);
                     // Size builder bid from EVM-verified actual gross profit (net + coinbase + gas).
                     let actual_gross = (vr.profit_wei.max(0) as u128)

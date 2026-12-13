@@ -177,14 +177,16 @@ impl DiscoveryConfig {
 /// Batched, pinned-block JSON-RPC reads.
 pub struct ChainRpc {
     pub provider: RootProvider<Ethereum>,
+    pub fallbacks: Vec<RootProvider<Ethereum>>,
     pub rt: tokio::runtime::Runtime,
 }
 
 impl ChainRpc {
-    /// Connects to the first URL of a comma-separated list that answers eth_blockNumber.
+    /// Connects to all healthy URLs in a comma-separated list (first becomes primary, rest become head failover).
     pub fn connect(urls: &str) -> Result<Self, String> {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().map_err(|e| e.to_string())?;
         let mut errors = Vec::new();
+        let mut healthy: Vec<RootProvider<Ethereum>> = Vec::new();
         for url in urls.split(',').map(str::trim).filter(|u| !u.is_empty()) {
             let parsed = match url.parse() {
                 Ok(u) => u,
@@ -208,20 +210,31 @@ impl ChainRpc {
             let policy = OrRetryPolicyFn::new(RateLimitRetryPolicy::default(), |e: &alloy_transport::TransportError| matches!(e, alloy_transport::RpcError::Transport(_)));
             let client = RpcClient::builder().layer(RetryBackoffLayer::new_with_policy(5, 300, 10_000, policy)).transport(transport, false);
             let provider = RootProvider::<Ethereum>::new(client);
-            match rt.block_on(async { tokio::time::timeout(Duration::from_secs(15), provider.get_block_number()).await }) {
-                Ok(Ok(_)) => return Ok(Self { provider, rt }),
+            match rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), provider.get_block_number()).await }) {
+                Ok(Ok(_)) => healthy.push(provider),
                 Ok(Err(e)) => errors.push(e.to_string()),
                 Err(_) => errors.push("timeout".to_string()),
             }
         }
-        Err(format!("no RPC answered: {}", errors.join("; ")))
+        if healthy.is_empty() {
+            return Err(format!("no RPC answered: {}", errors.join("; ")));
+        }
+        let provider = healthy.remove(0);
+        Ok(Self { provider, fallbacks: healthy, rt })
     }
 
     pub fn head(&self) -> Result<u64, String> {
-        self.rt
-            .block_on(async { tokio::time::timeout(Duration::from_secs(15), self.provider.get_block_number()).await })
-            .map_err(|_| "head rpc timeout".to_string())?
-            .map_err(|e| e.to_string())
+        let mut last_err = "head rpc timeout".to_string();
+        for _attempt in 0..2 {
+            for p in std::iter::once(&self.provider).chain(self.fallbacks.iter()) {
+                match self.rt.block_on(async { tokio::time::timeout(Duration::from_secs(6), p.get_block_number()).await }) {
+                    Ok(Ok(n)) => return Ok(n),
+                    Ok(Err(e)) => last_err = e.to_string(),
+                    Err(_) => last_err = "head rpc timeout".to_string(),
+                }
+            }
+        }
+        Err(last_err)
     }
 
     /// Sends raw requests in concurrent JSON-RPC batches; a failed request yields None.

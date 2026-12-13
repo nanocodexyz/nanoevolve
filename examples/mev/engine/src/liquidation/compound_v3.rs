@@ -175,7 +175,17 @@ pub fn evaluate_slot_scaled(
         target_coll.saturating_mul(U256::from(c_price)).saturating_mul(U256::from(slot.discount_factor_wad)).saturating_mul(b_scale)
             / (c_scale.saturating_mul(U256::from(b_price)).saturating_mul(U256::from(WAD)))
     };
-    if base_amount.is_zero() {
+    // Reject sub-$10 dust reserves so 1-wei protocol dust never spams live eth_call reverts.
+    let min_base = if slot.base_asset == super::oracle::TOKEN_WETH || slot.base_asset == super::oracle::TOKEN_WSTETH {
+        U256::from(5_000_000_000_000_000u128) // 0.005 ETH/wstETH
+    } else if slot.base_decimals == 8 {
+        U256::from(10_000u128) // 0.0001 WBTC
+    } else if slot.base_decimals <= 6 {
+        U256::from(10u128) * pow10_u256(slot.base_decimals) // $10 USDC/USDT
+    } else {
+        U256::from(10u128) * pow10_u256(slot.base_decimals) // $10 USDS/DAI
+    };
+    if base_amount < min_base {
         return None;
     }
 
@@ -288,6 +298,18 @@ mod tests {
         let frac = evaluate_slot_scaled(&slot, None, None, 2_000).expect("must scale cleanly");
         assert_eq!(frac.expected_collateral_out, U256::from(WAD));
         assert_eq!(frac.base_amount, U256::from(2_850_000_000u128));
+    }
+
+    #[test]
+    fn dust_comet_reserve_is_filtered() {
+        let mut slot = mainnet_seed_slots()[0]; // COMET_USDC / WETH
+        slot.buy_open = true;
+        slot.protocol_reserves = 1_042_967_765u128; // real mainnet dust (~1e-9 WETH)
+        slot.exact_quote_base_unit = 1_000_000_000u128; // 1000 USDC
+        slot.exact_quote_col_out = 500_000_000_000_000_000u128; // 0.5 WETH
+        assert!(evaluate_slot(&slot, None, None).is_none(), "dust reserve must be filtered");
+        slot.protocol_reserves = 1_000_000_000_000_000_000u128; // 1 WETH (~$2000)
+        assert!(evaluate_slot(&slot, None, None).is_some(), "real 1 WETH reserve must pass");
     }
 
     #[test]

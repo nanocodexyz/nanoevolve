@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 pub use aave_v3::{AAVE_V3_ORACLE, AAVE_V3_POOL, AaveLiqPlan, AavePosition};
-pub use compound_v3::{COMET_USDC, COMET_USDT, COMET_WETH, CometCollateralSlot, CometLiqPlan};
+pub use compound_v3::{COMET_USDC, COMET_USDS, COMET_USDT, COMET_WBTC, COMET_WETH, COMET_WSTETH, CometCollateralSlot, CometLiqPlan};
 pub use morpho::{MORPHO_BLUE, MorphoLiqPlan, MorphoMarket, MorphoPosition};
 pub use oracle::{OracleFeed, OracleProtocol, OracleUpdate, OracleWatcher};
 
@@ -360,6 +360,13 @@ impl LiquidationEngine {
             cd[16..36].copy_from_slice(s.collateral_asset.as_slice());
             reqs.push(("eth_call", json!([{ "to": s.comet, "data": format!("0x{}", alloy_primitives::hex::encode(cd)) }, tag])));
             map.push((3, i));
+            if s.absorb_borrower != Address::ZERO {
+                let mut lcd = [0u8; 36];
+                lcd[..4].copy_from_slice(&compound_v3::SEL_IS_LIQUIDATABLE);
+                lcd[16..36].copy_from_slice(s.absorb_borrower.as_slice());
+                reqs.push(("eth_call", json!([{ "to": s.comet, "data": format!("0x{}", alloy_primitives::hex::encode(lcd)) }, tag])));
+                map.push((4, i));
+            }
         }
         let resps = rpc.batch(reqs);
         let mut reserves_i = vec![0i128; comets.len()];
@@ -385,6 +392,13 @@ impl LiquidationEngine {
                 }
                 3 => {
                     self.comet_slots[idx].protocol_reserves = u128::from_be_bytes(raw[16..32].try_into().unwrap_or([0u8; 16]));
+                }
+                4 => {
+                    // Clear stale absorb_borrower if no longer liquidatable on-chain.
+                    if raw[31] == 0 {
+                        self.comet_slots[idx].absorb_borrower = Address::ZERO;
+                        self.comet_slots[idx].absorb_collateral = 0;
+                    }
                 }
                 _ => {}
             }
@@ -1019,7 +1033,7 @@ impl LiquidationEngine {
                         }
                     }
                 }
-            } else if emitter == COMET_USDC || emitter == COMET_WETH || emitter == COMET_USDT {
+            } else if emitter == COMET_USDC || emitter == COMET_WETH || emitter == COMET_USDT || emitter == COMET_USDS || emitter == COMET_WBTC || emitter == COMET_WSTETH {
                 if topic0 == compound_v3::TOPIC_ABSORB_COLLATERAL {
                     // AbsorbCollateral(address indexed absorber, address indexed borrower, address indexed asset, uint256 collateralAbsorbed, uint256 usdValue)
                     let Some(borrower_bytes) = indexed_topic(*topic0_arr, topics, 2) else { continue };

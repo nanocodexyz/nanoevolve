@@ -47,6 +47,10 @@ pub const TOKEN_YFI: Address = address!("0bc529c00C6401aEF6D220BE8C6Ea1667F6Ad93
 pub const TOKEN_EURCV: Address = address!("5F7827FDeb7c20b443265Fc2F40845B715385Ff2");
 /// dCOMP (Morpho-collateralized COMP position) - used in Morpho dCOMP/USDC market.
 pub const TOKEN_DCOMP: Address = address!("91d14789071e5E195FFC9F745348736677De3292");
+pub const TOKEN_RLUSD: Address = address!("8292Bb45bf1Ee4d140127049757C2E0fF06317eD");
+pub const TOKEN_EUSDE: Address = address!("90D2af7d622ca3141efA4d8f1F24d86E5974Cc8F");
+pub const TOKEN_LBTC: Address = address!("8236a87084f8B84306f72007F36F2618A5634494");
+pub const TOKEN_USDS: Address = address!("dC035D45d973E3EC169d2276DDab16f1e407384F");
 
 /// Supported on-chain oracle protocol families.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
