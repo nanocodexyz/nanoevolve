@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compiles FlashArbHL and MocksHL strictly with Solar (no solc).
+# Compiles FlashArbHL, FlashLiquidatorHL, and MocksHL strictly with Solar (no solc).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -8,9 +8,10 @@ OUT="$HERE/out"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-mkdir -p "$OUT" "$TMP/arb" "$TMP/mocks" "$TMP/probe"
+mkdir -p "$OUT" "$TMP/arb" "$TMP/liq" "$TMP/mocks" "$TMP/probe"
 cd "$HERE"
 "$SOLAR" --evm-version prague -O gas --emit abi,bin,bin-runtime --out-dir "$TMP/arb" src/FlashArbHL.sol
+"$SOLAR" --evm-version prague -O gas --emit abi,bin,bin-runtime --out-dir "$TMP/liq" src/FlashLiquidatorHL.sol
 "$SOLAR" --evm-version prague -O gas --emit abi,bin,bin-runtime --out-dir "$TMP/mocks" test/MocksHL.sol
 
 for lens in FlashProbeHL RangeLens LendingProbeHL LendingCurveHL BlueProbeHL; do
@@ -26,6 +27,9 @@ NORMALIZE='{abi: .abi,
 jq ".contracts | to_entries[] | select(.key | endswith(\":FlashArbHL\")) | .value | $NORMALIZE" \
   "$TMP/arb/combined.json" > "$OUT/FlashArbHL.json"
 
+jq ".contracts | to_entries[] | select(.key | endswith(\":FlashLiquidatorHL\")) | .value | $NORMALIZE" \
+  "$TMP/liq/combined.json" > "$OUT/FlashLiquidatorHL.json"
+
 jq ".contracts | to_entries
     | map(select(.value.bin != null and (.value.bin | length) > 0)
           | {key: (.key | split(\":\") | last), value: (.value | $NORMALIZE)})
@@ -35,4 +39,10 @@ BYTES=$(jq -r '.deployedBytecode | (length - 2) / 2' "$OUT/FlashArbHL.json")
 INIT=$(jq -r '.bytecode | (length - 2) / 2' "$OUT/FlashArbHL.json")
 test "$BYTES" -gt 0 && test "$INIT" -gt "$BYTES"
 echo "FlashArbHL: initcode $INIT bytes, runtime $BYTES bytes -> $OUT/FlashArbHL.json"
+
+LIQ_BYTES=$(jq -r '.deployedBytecode | (length - 2) / 2' "$OUT/FlashLiquidatorHL.json")
+LIQ_INIT=$(jq -r '.bytecode | (length - 2) / 2' "$OUT/FlashLiquidatorHL.json")
+test "$LIQ_BYTES" -gt 0 && test "$LIQ_BYTES" -lt 10000 && test "$LIQ_INIT" -gt "$LIQ_BYTES"
+echo "FlashLiquidatorHL: initcode $LIQ_INIT bytes, runtime $LIQ_BYTES bytes -> $OUT/FlashLiquidatorHL.json"
+
 echo "MocksHL: $(jq -r 'keys | join(", ")' "$OUT/MocksHL.json") -> $OUT/MocksHL.json"

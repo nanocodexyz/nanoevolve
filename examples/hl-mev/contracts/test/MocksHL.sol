@@ -426,3 +426,43 @@ contract MockBlueLiquidation {
         MockToken(D).transferFrom(msg.sender, address(this), paid);
     }
 }
+
+/// Generic Morpho Blue liquidation mock for evm2 FlashLiquidatorHL testing.
+/// Sends seized collateral first, invokes onMorphoLiquidate(repaidAssets, data), then pulls repaidAssets.
+contract MockMorphoBlueLiq {
+    struct MarketParams {
+        address loanToken;
+        address collateralToken;
+        address oracle;
+        address irm;
+        uint256 lltv;
+    }
+
+    uint256 public nextSeized;
+    uint256 public nextRepaid;
+
+    function configure(uint256 seized, uint256 repaid) external {
+        nextSeized = seized;
+        nextRepaid = repaid;
+    }
+
+    function liquidate(
+        MarketParams calldata mp,
+        address,
+        uint256 seizedAssets,
+        uint256 repaidShares,
+        bytes calldata data
+    ) external returns (uint256 seized, uint256 repaid) {
+        require((seizedAssets == 0) != (repaidShares == 0), "xor");
+        seized = nextSeized;
+        repaid = nextRepaid;
+        MockToken(mp.collateralToken).transfer(msg.sender, seized);
+        (bool ok, bytes memory reason) = msg.sender.call(
+            abi.encodeWithSignature("onMorphoLiquidate(uint256,bytes)", repaid, data)
+        );
+        if (!ok) {
+            assembly { revert(add(reason, 32), mload(reason)) }
+        }
+        MockToken(mp.loanToken).transferFrom(msg.sender, address(this), repaid);
+    }
+}

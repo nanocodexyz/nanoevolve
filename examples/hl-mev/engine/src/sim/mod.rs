@@ -30,6 +30,8 @@ const WHYPE: Address = address!("0x5555555555555555555555555555555555555555");
 const USDC: Address = address!("0xb88339cb7199b77e23db6e890353e22632ba630f");
 
 const ARB_JSON: &str = include_str!("../../../contracts/out/FlashArbHL.json");
+#[cfg(test)]
+const FLASH_LIQ_JSON: &str = include_str!("../../../contracts/out/FlashLiquidatorHL.json");
 const MOCKS_JSON: &str = include_str!("../../../contracts/out/MocksHL.json");
 
 sol! {
@@ -717,5 +719,173 @@ mod tests {
             assert!(r.status, "callback {sig} failed: 0x{}", alloy_primitives::hex::encode(&r.output));
             assert!(sim.balance(WHYPE, sim.arb) > before, "callback {sig} should profit");
         }
+    }
+
+    #[test]
+    fn flash_liquidator_hl_end_to_end_unwrap_native_hype() {
+        use crate::live::morpho_liq::{
+            MORPHO_BLUE_ADDR, MarketParams, approveMorphoCall, encode_liquidate_morpho,
+            encode_liquidate_morpho_2hop,
+        };
+        sol! {
+            function configure(uint256 seized, uint256 repaid) external;
+            function onMorphoLiquidate(uint256 repaidAssets, bytes calldata data) external;
+            function rescue(address token, address to, uint256 amount) external;
+        }
+
+        let mocks: serde_json::Value = serde_json::from_str(MOCKS_JSON).expect("mocks json");
+        let liq_json: serde_json::Value = serde_json::from_str(FLASH_LIQ_JSON).expect("liq json");
+        let rt_bytes = code_of(&liq_json, "deployedBytecode");
+        assert!(rt_bytes.len() > 100 && rt_bytes.len() < 10_000, "runtime bytecode must be <10KB, got {}", rt_bytes.len());
+
+        let mut db = InMemoryDB::default();
+        for who in [SEARCHER, EXECUTOR] {
+            db.insert_account_info(&who, AccountInfo::default().with_balance(e18(1_000_000)));
+        }
+        let tok_rt = code_of(&mocks["MockToken"], "deployedBytecode");
+        db.insert_account_info(
+            &WHYPE,
+            AccountInfo::default()
+                .with_code(Bytecode::new_legacy(tok_rt.clone()))
+                .with_balance(e18(10_000)),
+        );
+        db.insert_account_info(&USDC, AccountInfo::default().with_code(Bytecode::new_legacy(tok_rt)));
+        // Inject MockMorphoBlueLiq at the real HyperEVM Morpho Blue singleton address.
+        let morpho_rt = code_of(&mocks["MockMorphoBlueLiq"], "deployedBytecode");
+        db.insert_account_info(
+            &MORPHO_BLUE_ADDR,
+            AccountInfo::default().with_code(Bytecode::new_legacy(morpho_rt)),
+        );
+        let mut block = BlockEnvExt::default();
+        block.beneficiary = address!("0x4838b106fce9647bdf1e7877bf73ce8b0bad5f97");
+        block.number = U256::from(53_791_000u64);
+        let spec = SpecId::PRAGUE;
+        let mut version = evm2::Version::new(spec);
+        version.chain_id = 999;
+        let config = evm2::ExecutionConfig::<BaseEvmTypes>::for_spec_and_version(spec, version);
+        let evm = Evm::new_with_execution_config(config, spec, block, ethereum_tx_registry(spec), db, Precompiles::base(spec));
+        let mut sim = Sim { evm, arb: Address::ZERO };
+
+        // Deploy collateral token (vkHYPE) and V3 pool (t0=WHYPE, t1=vkHYPE) at 1.00 rate.
+        let vkhype = sim.deploy_code(SEARCHER, code_of(&mocks["MockToken"], "bytecode"));
+        let v3_pool = sim.deploy_v3_pool(WHYPE, vkhype, 500, 1_000_000_000_000_000_000);
+        sim.ok(SEARCHER, WHYPE, mintCall { to: v3_pool, amount: e18(5_000) }.abi_encode(), U256::ZERO);
+        sim.ok(SEARCHER, vkhype, mintCall { to: MORPHO_BLUE_ADDR, amount: e18(5_000) }.abi_encode(), U256::ZERO);
+
+        // Deploy FlashLiquidatorHL as SEARCHER (owner) and pre-approve Morpho once.
+        let liq = sim.deploy_code(SEARCHER, code_of(&liq_json, "bytecode"));
+        sim.ok(SEARCHER, liq, approveMorphoCall { token: WHYPE }.abi_encode(), U256::ZERO);
+
+        // Configure liquidation: seize 104.38 vkHYPE, repay 100.00 WHYPE -> 4.38 WHYPE profit.
+        let seized = U256::from(104_380_000_000_000_000_000u128);
+        let repaid = e18(100);
+        let expected_profit = seized - repaid;
+        sim.ok(SEARCHER, MORPHO_BLUE_ADDR, configureCall { seized, repaid }.abi_encode(), U256::ZERO);
+
+        let mp = MarketParams {
+            loanToken: WHYPE,
+            collateralToken: vkhype,
+            oracle: Address::with_last_byte(0x40),
+            irm: Address::with_last_byte(0xd4),
+            lltv: U256::from(860_000_000_000_000_000u64),
+        };
+        let borrower = address!("0x000000000000000000000000000000000000b001");
+
+        let pre_hype = sim.evm.read_account_info(&SEARCHER).expect("db").unwrap().balance;
+        let cd = encode_liquidate_morpho(
+            mp.clone(),
+            borrower,
+            U256::ZERO,
+            U256::from(100_000_000u64),
+            v3_pool,
+            false, // sell token1 (vkHYPE) -> token0 (WHYPE)
+            e18(1),
+            true,  // unwrap WHYPE profit -> native HYPE to owner
+        );
+        let res = sim.send(SEARCHER, liq, cd, U256::ZERO);
+        assert!(res.status, "liquidateMorpho failed: 0x{}", alloy_primitives::hex::encode(&res.output));
+        let post_hype = sim.evm.read_account_info(&SEARCHER).expect("db").unwrap().balance;
+        assert_eq!(post_hype - pre_hype, expected_profit, "owner must receive unwrapped native HYPE profit");
+        assert_eq!(sim.balance(WHYPE, MORPHO_BLUE_ADDR), repaid, "Morpho must be repaid exact repaidAssets");
+        assert_eq!(sim.balance(WHYPE, liq), U256::ZERO, "liquidator should retain zero dust");
+        assert_eq!(sim.balance(vkhype, liq), U256::ZERO, "liquidator should retain zero collateral dust");
+        assert!(res.total_gas_spent < 200_000, "hot-path liquidation gas should be ultra-lean (<200k), got {}", res.total_gas_spent);
+        println!("[evm2] FlashLiquidatorHL 1-hop liquidateMorpho+unwrap gas_used={}", res.total_gas_spent);
+
+        // Verify InsufficientProfit reverts cleanly when minProfit > actual profit.
+        let cd_fail = encode_liquidate_morpho(
+            mp.clone(),
+            borrower,
+            U256::ZERO,
+            U256::from(100_000_000u64),
+            v3_pool,
+            false,
+            e18(10),
+            true,
+        );
+        let r_fail = sim.send(SEARCHER, liq, cd_fail, U256::ZERO);
+        assert!(!r_fail.status, "must revert when profit < minProfit");
+        assert_eq!(&r_fail.output[..4], &InsufficientProfit::SELECTOR);
+
+        // Verify spoofed onMorphoLiquidate reverts with BadCaller.
+        let r_spoof = sim.send(
+            SEARCHER,
+            liq,
+            onMorphoLiquidateCall { repaidAssets: e18(1), data: Bytes::new() }.abi_encode(),
+            U256::ZERO,
+        );
+        assert!(!r_spoof.status, "spoofed callback must revert");
+        assert_eq!(&r_spoof.output[..4], &BadCaller::SELECTOR);
+
+        // Verify non-owner call reverts with NotOwner.
+        let r_non_owner = sim.send(
+            EXECUTOR,
+            liq,
+            approveMorphoCall { token: WHYPE }.abi_encode(),
+            U256::ZERO,
+        );
+        assert!(!r_non_owner.status, "non-owner must revert");
+        assert_eq!(&r_non_owner.output[..4], &NotOwner::SELECTOR);
+
+        // Verify 2-hop non-WHYPE liquidation (coll -> WHYPE -> USDC) sends ERC20 profit to owner.
+        let ubtc = sim.deploy_code(SEARCHER, code_of(&mocks["MockToken"], "bytecode"));
+        let pool1 = sim.deploy_v3_pool(WHYPE, ubtc, 500, 1_000_000_000_000_000_000);
+        let pool2 = sim.deploy_v3_pool(WHYPE, USDC, 500, 1_000_000_000_000_000_000);
+        sim.ok(SEARCHER, WHYPE, mintCall { to: pool1, amount: e18(5_000) }.abi_encode(), U256::ZERO);
+        sim.ok(SEARCHER, USDC, mintCall { to: pool2, amount: e18(5_000) }.abi_encode(), U256::ZERO);
+        sim.ok(SEARCHER, ubtc, mintCall { to: MORPHO_BLUE_ADDR, amount: e18(5_000) }.abi_encode(), U256::ZERO);
+        sim.ok(SEARCHER, liq, approveMorphoCall { token: USDC }.abi_encode(), U256::ZERO);
+        sim.ok(SEARCHER, MORPHO_BLUE_ADDR, configureCall { seized: e18(105), repaid: e18(100) }.abi_encode(), U256::ZERO);
+
+        let mp2 = MarketParams {
+            loanToken: USDC,
+            collateralToken: ubtc,
+            oracle: Address::with_last_byte(0xf3),
+            irm: Address::with_last_byte(0xd4),
+            lltv: U256::from(860_000_000_000_000_000u64),
+        };
+        let pre_usdc = sim.balance(USDC, SEARCHER);
+        let cd2 = encode_liquidate_morpho_2hop(
+            mp2,
+            borrower,
+            e18(105),
+            U256::ZERO,
+            pool1,
+            false, // ubtc (t1) -> WHYPE (t0)
+            pool2,
+            WHYPE,
+            true,  // WHYPE (t0) -> USDC (t1)
+            e18(1),
+            false,
+        );
+        let r2 = sim.send(SEARCHER, liq, cd2, U256::ZERO);
+        assert!(r2.status, "2-hop liquidateMorpho2Hop failed: 0x{}", alloy_primitives::hex::encode(&r2.output));
+        assert_eq!(sim.balance(USDC, SEARCHER) - pre_usdc, e18(5), "owner must receive 5 USDC profit");
+
+        // Verify rescue works for ERC20.
+        sim.ok(SEARCHER, WHYPE, mintCall { to: liq, amount: e18(3) }.abi_encode(), U256::ZERO);
+        let pre_w = sim.balance(WHYPE, SEARCHER);
+        sim.ok(SEARCHER, liq, rescueCall { token: WHYPE, to: SEARCHER, amount: e18(3) }.abi_encode(), U256::ZERO);
+        assert_eq!(sim.balance(WHYPE, SEARCHER) - pre_w, e18(3));
     }
 }

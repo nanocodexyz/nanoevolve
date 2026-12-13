@@ -7,7 +7,7 @@ use std::process;
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: hl-mev <backtest|dst|shadow|flash-shadow|lend-replay|hip-shadow|pack|wallet|deploy-executor|live|hl-eth-dst|hl-eth-shadow|hl-eth-live|core-evm-shadow> [options]");
+        eprintln!("Usage: hl-mev <backtest|dst|shadow|flash-shadow|lend-replay|hip-shadow|pack|wallet|deploy-executor|live|hl-eth-dst|hl-eth-shadow|hl-eth-live|core-evm-shadow|morpho-liq-live> [options]");
         process::exit(1);
     }
     // A custom RPC URL does not establish protected, ordered inclusion.
@@ -31,6 +31,7 @@ fn main() {
         "hl-eth-shadow" => cmd_hl_eth_shadow(&args[2..]),
         "hl-eth-live" => cmd_hl_eth_live(&args[2..]),
         "core-evm-shadow" => cmd_core_evm_shadow(&args[2..]),
+        "morpho-liq-live" => cmd_morpho_liq_live(&args[2..]),
         other => { eprintln!("Unknown command: {other}"); process::exit(1); }
     }
 }
@@ -388,5 +389,41 @@ fn cmd_core_evm_shadow(args: &[String]) {
     )) {
         eprintln!("core-evm-shadow error: {e}");
         process::exit(1);
+    }
+}
+
+fn cmd_morpho_liq_live(args: &[String]) {
+    let mut cfg = hl_mev::live::morpho_liq::MorphoLiqConfig::default();
+    if let Some(v) = arg_val(args, "--rpc") { cfg.rpc = v; }
+    if let Some(v) = arg_val(args, "--liquidator") {
+        cfg.liquidator = Some(v.parse().expect("valid --liquidator address"));
+    }
+    if let Some(v) = arg_val(args, "--mode") {
+        cfg.mode = match v.as_str() {
+            "dry" => hl_mev::live::morpho_liq::LiqMode::Dry,
+            "send" => hl_mev::live::morpho_liq::LiqMode::Send,
+            other => {
+                eprintln!("morpho-liq-live: invalid --mode {other} (expected dry|send)");
+                process::exit(2);
+            }
+        };
+    }
+    if let Some(v) = arg_val(args, "--data-dir") { cfg.data_dir = v; }
+    if let Some(v) = arg_val(args, "--poll-ms") { cfg.poll_ms = v.parse().expect("valid --poll-ms"); }
+    if let Some(v) = arg_val(args, "--lookback-blocks") { cfg.lookback_blocks = v.parse().expect("valid --lookback-blocks"); }
+    if let Some(v) = arg_val(args, "--max-gas-gwei") { cfg.max_gas_gwei = v.parse().expect("valid --max-gas-gwei"); }
+    if let Some(v) = arg_val(args, "--bid-share-bps") { cfg.bid_share_bps = v.parse().expect("valid --bid-share-bps"); }
+    if let Some(v) = arg_val(args, "--ticks") { cfg.ticks = v.parse().expect("valid --ticks"); }
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    match rt.block_on(hl_mev::live::morpho_liq::run_morpho_liq_live(&cfg)) {
+        Ok(sum) => println!(
+            "[morpho-liq] done: ticks={} borrowers={} active={} closest_hf={:?} opps={} sent={} ok={}",
+            sum.ticks, sum.total_borrowers, sum.active_borrowers_last_tick, sum.closest_hf, sum.opportunities_seen, sum.txs_sent, sum.txs_succeeded
+        ),
+        Err(e) => {
+            eprintln!("morpho-liq-live error: {e}");
+            process::exit(1);
+        }
     }
 }

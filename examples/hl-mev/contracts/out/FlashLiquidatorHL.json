@@ -1,0 +1,567 @@
+{
+  "abi": [
+    {
+      "type": "constructor",
+      "inputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "error",
+      "name": "BadCaller",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "BadPool",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "InsufficientProfit",
+      "inputs": [
+        {
+          "name": "loanBalance",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "required",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ]
+    },
+    {
+      "type": "error",
+      "name": "NotOwner",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "Reentrant",
+      "inputs": []
+    },
+    {
+      "type": "error",
+      "name": "TransferFailed",
+      "inputs": []
+    },
+    {
+      "type": "function",
+      "name": "MORPHO",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address",
+          "internalType": "address"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "WHYPE",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address",
+          "internalType": "address"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "algebraSwapCallback",
+      "inputs": [
+        {
+          "name": "amount0Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "amount1Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "data",
+          "type": "bytes",
+          "internalType": "bytes"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "approveMorpho",
+      "inputs": [
+        {
+          "name": "token",
+          "type": "address",
+          "internalType": "address"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "hybraV3SwapCallback",
+      "inputs": [
+        {
+          "name": "amount0Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "amount1Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "data",
+          "type": "bytes",
+          "internalType": "bytes"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "hyperswapV3SwapCallback",
+      "inputs": [
+        {
+          "name": "amount0Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "amount1Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "data",
+          "type": "bytes",
+          "internalType": "bytes"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "kittenswapV3SwapCallback",
+      "inputs": [
+        {
+          "name": "amount0Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "amount1Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "data",
+          "type": "bytes",
+          "internalType": "bytes"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "laminarV3SwapCallback",
+      "inputs": [
+        {
+          "name": "amount0Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "amount1Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "data",
+          "type": "bytes",
+          "internalType": "bytes"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "liquidateMorpho",
+      "inputs": [
+        {
+          "name": "mp",
+          "type": "tuple",
+          "internalType": "struct MarketParams",
+          "components": [
+            {
+              "name": "loanToken",
+              "type": "address",
+              "internalType": "address"
+            },
+            {
+              "name": "collateralToken",
+              "type": "address",
+              "internalType": "address"
+            },
+            {
+              "name": "oracle",
+              "type": "address",
+              "internalType": "address"
+            },
+            {
+              "name": "irm",
+              "type": "address",
+              "internalType": "address"
+            },
+            {
+              "name": "lltv",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ]
+        },
+        {
+          "name": "borrower",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "seizedAssets",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "repaidShares",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "swapPool",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "zeroForOne",
+          "type": "bool",
+          "internalType": "bool"
+        },
+        {
+          "name": "minProfit",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "unwrapWhypeToOwner",
+          "type": "bool",
+          "internalType": "bool"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "liquidateMorpho2Hop",
+      "inputs": [
+        {
+          "name": "mp",
+          "type": "tuple",
+          "internalType": "struct MarketParams",
+          "components": [
+            {
+              "name": "loanToken",
+              "type": "address",
+              "internalType": "address"
+            },
+            {
+              "name": "collateralToken",
+              "type": "address",
+              "internalType": "address"
+            },
+            {
+              "name": "oracle",
+              "type": "address",
+              "internalType": "address"
+            },
+            {
+              "name": "irm",
+              "type": "address",
+              "internalType": "address"
+            },
+            {
+              "name": "lltv",
+              "type": "uint256",
+              "internalType": "uint256"
+            }
+          ]
+        },
+        {
+          "name": "borrower",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "seizedAssets",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "repaidShares",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "swapPool",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "zeroForOne",
+          "type": "bool",
+          "internalType": "bool"
+        },
+        {
+          "name": "swapPool2",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "midToken",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "zeroForOne2",
+          "type": "bool",
+          "internalType": "bool"
+        },
+        {
+          "name": "minProfit",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "unwrapWhypeToOwner",
+          "type": "bool",
+          "internalType": "bool"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "onMorphoLiquidate",
+      "inputs": [
+        {
+          "name": "repaidAssets",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "data",
+          "type": "bytes",
+          "internalType": "bytes"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "owner",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address",
+          "internalType": "address"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "pancakeV3SwapCallback",
+      "inputs": [
+        {
+          "name": "amount0Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "amount1Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "data",
+          "type": "bytes",
+          "internalType": "bytes"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "prjxV3SwapCallback",
+      "inputs": [
+        {
+          "name": "amount0Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "amount1Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "data",
+          "type": "bytes",
+          "internalType": "bytes"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "ramsesV2SwapCallback",
+      "inputs": [
+        {
+          "name": "amount0Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "amount1Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "data",
+          "type": "bytes",
+          "internalType": "bytes"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "ramsesV3SwapCallback",
+      "inputs": [
+        {
+          "name": "amount0Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "amount1Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "data",
+          "type": "bytes",
+          "internalType": "bytes"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "rescue",
+      "inputs": [
+        {
+          "name": "token",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "to",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "amount",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "swapCallback",
+      "inputs": [
+        {
+          "name": "amount0Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "amount1Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "data",
+          "type": "bytes",
+          "internalType": "bytes"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
+      "name": "uniswapV3SwapCallback",
+      "inputs": [
+        {
+          "name": "amount0Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "amount1Delta",
+          "type": "int256",
+          "internalType": "int256"
+        },
+        {
+          "name": "data",
+          "type": "bytes",
+          "internalType": "bytes"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "receive",
+      "stateMutability": "payable"
+    }
+  ],
+  "bytecode": "0x346068573360c05261084e80606c60e03960c05160601b61022a5160a01b60a01c1761022a5260c05160601b6102a25160a01b60a01c176102a25260c05160601b6104ab5160a01b60a01c176104ab5260c05160601b61059a5160a01b60a01c1761059a5260e0f35b5f5ffd36604657005b6390b8ec185b5f526004601cfd5b3d5f5f3e3d5ffd5b636f3541f6600b565b63b2c02722600b565b6011602052634e487b715f526024601cfd5b156005575b005b60043610609e575f3560e01c8063654b64871160dd578063cf7ea1961160a2578063cf7ea19614610254578063e81f56f4146104de578063fa461e33146104de578063fa483e72146104de578063fa85398b146104de575b5f5ffd5b8063654b6487146104de578063791b375a146101da5780637a3c276a1461020b57806384ff0e43146104de5780638da5cb5b14610144575f5ffd5b806303fcd000146101a457806320ff430b1461053e57806323a69e75146104de5780632c8958f6146104de57806334baf4b2146104de5780633acb5624146101645780634a265f59146104de57806359f613a4146101845780635c713a6e146104de575f5ffd5b34609e577300000000000000000000000000000000000000005f5260205ff35b34609e576107285b7368e37de8d93d3496ae143f2e900490f6280c57cd90565b34609e577355555555555555555555555555555555555555555f5260205ff35b608060405260243610341760043560a01c17609e576105955b610583730000000000000000000000000000000000000000330391565b6101843610341760a43560a01c176101043560a01c1760016101243511176001610164351117609e576105b96101bd565b6101e43610341760a43560a01c176101043560a01c1760016101243511176101443560a01c176101643560a01c17600161018435111760016101c4351117609e576106de6101bd565b6080604052604436103417609e5761028360245b356004810190602436031081356020830136031017609e5790565b80356020820161075861016c565b9294906103675b8160015d73fffd8963efd1fc6a506488495d951d516396168019840273fffd8963efd1fc6a506488495d951d5263988d250160601b60601c6040516040810180604052602082529060200194855263128acb0860e01b81526004810160a08082013083528860208401528960408401528460608401529160800152602081015f8152602090915260209195905e5060405f60e4855f865af1156013573d604011609e575f5160205160015c60601b60601c601b57819003909402909301608060f81b8114602d575f0393505050565b505b6370a082315f523060205260205f6024601c845afa156013573d602011609e576004355f51938101818110602d578085106108375750909203801560445790156103c957735555555555555555555555555555555555555555821461046f575b730000000000000000000000000000000000000000909160445b6040516080810180604052604482526020820163a9059cbb60e01b81529160240194855293602001949094525f5f6044865f865af13d603f8101601f19168501604052808552805f602087013e90156005571561057d57916105745b90602081518113609e57015180600110609e575f1090565b92979095610463610298565b50505090929192610369565b5a632e1a7d4d5f52816020527355555555555555555555555555555555555555553b15609e575f5f6024601c5f73555555555555555555555555555555555555555586f1156013575073000000000000000000000000000000000000000060605160805f935f935af115600557005b6080604052606436103417609e576104f66044610268565b803590602001602435600435604460015c60601b60601c3303601b573315601b575f60015d82820392915f12909202019260201391358060a01c909217609e573391906103e3565b608060405260643610341760043560a01c1760243560a01c17609e576107116101bd565b5060605160805f935f935af115600557005b15600557509050565b92505050565b6330cd7471600b565b63ed3ba6a6600b565b576080610100604482525f1960a063095ea7b360e01b81529260240161080b61016c565b57610164355f1080610144355f5f5f610124355f105b6101043560e43560c43560a43560a0600460445f5c61058c57861560245760015f5d60208201358060a01c8335908160a01c17609e5760806101c060405261012081526020018281528160208201528960408201528a60608201528b60808201528c60a08201528d60c08201528e60e08201528f6101008201525a60408601358060a01c6060880135908160a01c17609e5760405163d8eabcb860e01b815260048101610120810196815260208101978852966020019283529160200190815296608001358097602001528860a08601528960c08601528a60e086015293610100016101209052602083015f6101208501526101209093526101209190925e60405f610264845f61072f61016c565b576101443580156024576101643580156024576101c4355f10610184355f10610124355f106101a43593919294906105cf565b5760443560243560043580156105625760446103e3565b5f5260205ff35b86f11560135750503d604011609e575f5c600203601b575f5f5d9b505050505050505050505050565b3303601b575f5c600103601b5760025f5d906101201390358060a01c9091176040830135908160a01c176060840135908160a01c17608085013590600182111760a0860135908160a01c1760c0870135908160a01c1760e0880135906001821117610100890135986101200135906001821117609e57935f10905f10935f106370a082315f523060205260205f6024601c8b5afa156013573d602011609e575f5184156104575792979095610291610298565b8152602001525f5f6044845f6004355af13d808352805f602085013e901560055715604457603f61043f565b93602052505050604052634e88422a5f526044601cfd",
+  "deployedBytecode": "0x36604657005b6390b8ec185b5f526004601cfd5b3d5f5f3e3d5ffd5b636f3541f6600b565b63b2c02722600b565b6011602052634e487b715f526024601cfd5b156005575b005b60043610609e575f3560e01c8063654b64871160dd578063cf7ea1961160a2578063cf7ea19614610254578063e81f56f4146104de578063fa461e33146104de578063fa483e72146104de578063fa85398b146104de575b5f5ffd5b8063654b6487146104de578063791b375a146101da5780637a3c276a1461020b57806384ff0e43146104de5780638da5cb5b14610144575f5ffd5b806303fcd000146101a457806320ff430b1461053e57806323a69e75146104de5780632c8958f6146104de57806334baf4b2146104de5780633acb5624146101645780634a265f59146104de57806359f613a4146101845780635c713a6e146104de575f5ffd5b34609e577300000000000000000000000000000000000000005f5260205ff35b34609e576107285b7368e37de8d93d3496ae143f2e900490f6280c57cd90565b34609e577355555555555555555555555555555555555555555f5260205ff35b608060405260243610341760043560a01c17609e576105955b610583730000000000000000000000000000000000000000330391565b6101843610341760a43560a01c176101043560a01c1760016101243511176001610164351117609e576105b96101bd565b6101e43610341760a43560a01c176101043560a01c1760016101243511176101443560a01c176101643560a01c17600161018435111760016101c4351117609e576106de6101bd565b6080604052604436103417609e5761028360245b356004810190602436031081356020830136031017609e5790565b80356020820161075861016c565b9294906103675b8160015d73fffd8963efd1fc6a506488495d951d516396168019840273fffd8963efd1fc6a506488495d951d5263988d250160601b60601c6040516040810180604052602082529060200194855263128acb0860e01b81526004810160a08082013083528860208401528960408401528460608401529160800152602081015f8152602090915260209195905e5060405f60e4855f865af1156013573d604011609e575f5160205160015c60601b60601c601b57819003909402909301608060f81b8114602d575f0393505050565b505b6370a082315f523060205260205f6024601c845afa156013573d602011609e576004355f51938101818110602d578085106108375750909203801560445790156103c957735555555555555555555555555555555555555555821461046f575b730000000000000000000000000000000000000000909160445b6040516080810180604052604482526020820163a9059cbb60e01b81529160240194855293602001949094525f5f6044865f865af13d603f8101601f19168501604052808552805f602087013e90156005571561057d57916105745b90602081518113609e57015180600110609e575f1090565b92979095610463610298565b50505090929192610369565b5a632e1a7d4d5f52816020527355555555555555555555555555555555555555553b15609e575f5f6024601c5f73555555555555555555555555555555555555555586f1156013575073000000000000000000000000000000000000000060605160805f935f935af115600557005b6080604052606436103417609e576104f66044610268565b803590602001602435600435604460015c60601b60601c3303601b573315601b575f60015d82820392915f12909202019260201391358060a01c909217609e573391906103e3565b608060405260643610341760043560a01c1760243560a01c17609e576107116101bd565b5060605160805f935f935af115600557005b15600557509050565b92505050565b6330cd7471600b565b63ed3ba6a6600b565b576080610100604482525f1960a063095ea7b360e01b81529260240161080b61016c565b57610164355f1080610144355f5f5f610124355f105b6101043560e43560c43560a43560a0600460445f5c61058c57861560245760015f5d60208201358060a01c8335908160a01c17609e5760806101c060405261012081526020018281528160208201528960408201528a60608201528b60808201528c60a08201528d60c08201528e60e08201528f6101008201525a60408601358060a01c6060880135908160a01c17609e5760405163d8eabcb860e01b815260048101610120810196815260208101978852966020019283529160200190815296608001358097602001528860a08601528960c08601528a60e086015293610100016101209052602083015f6101208501526101209093526101209190925e60405f610264845f61072f61016c565b576101443580156024576101643580156024576101c4355f10610184355f10610124355f106101a43593919294906105cf565b5760443560243560043580156105625760446103e3565b5f5260205ff35b86f11560135750503d604011609e575f5c600203601b575f5f5d9b505050505050505050505050565b3303601b575f5c600103601b5760025f5d906101201390358060a01c9091176040830135908160a01c176060840135908160a01c17608085013590600182111760a0860135908160a01c1760c0870135908160a01c1760e0880135906001821117610100890135986101200135906001821117609e57935f10905f10935f106370a082315f523060205260205f6024601c8b5afa156013573d602011609e575f5184156104575792979095610291610298565b8152602001525f5f6044845f6004355af13d808352805f602085013e901560055715604457603f61043f565b93602052505050604052634e88422a5f526044601cfd"
+}

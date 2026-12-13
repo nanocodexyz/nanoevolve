@@ -9,6 +9,7 @@ pub mod observe;
 pub mod snapshot;
 pub mod discovery;
 pub mod executor;
+pub mod morpho_liq;
 
 use crate::graph::PoolGraph;
 use crate::limits::*;
