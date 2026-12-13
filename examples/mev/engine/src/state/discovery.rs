@@ -157,9 +157,9 @@ impl DiscoveryConfig {
     pub fn live_expanded() -> Self {
         Self {
             lookback_blocks: 256,
-            cap_v2: 500,
-            cap_v3: 500,
-            cap_v4: 250,
+            cap_v2: 400,
+            cap_v3: 600,
+            cap_v4: 450,
             cap_curve: 120,
             cap_balancer: 60,
             cap_vault: 60,
@@ -1554,8 +1554,25 @@ pub fn discover(rpc: &ChainRpc, block: Option<u64>, cfg: &DiscoveryConfig) -> Re
     raws.extend(hydrate_curve(rpc, head, &top(&cands, &[Family::CurveStable, Family::CurveCrypto, Family::CurveTri], cfg.cap_curve)));
     raws.extend(hydrate_balancer(rpc, head, &top(&cands, &[Family::Balancer], cfg.cap_balancer)));
     raws.extend(hydrate_vault(rpc, head, &top(&cands, &[Family::Vault], cfg.cap_vault)));
-    // Most active first, then by address for a deterministic order.
-    raws.sort_by(|a, b| b.score.cmp(&a.score).then(a.entry.address.cmp(&b.entry.address)));
+    // Count how many hydrated pools touch each token: degree-1 tokens can never form an arb cycle.
+    // Prioritizing multi-pool (degree >= 2) pools prevents dead-end V2 memecoins from exhausting MAX_TOKENS (512)
+    // and evicting active UniV4 / UniV3 / Curve / Fluid / liquidation pools.
+    let mut tok_deg: HashMap<Address, usize> = HashMap::new();
+    for r in &raws {
+        for &a in &r.addrs[..r.n] {
+            *tok_deg.entry(a).or_insert(0) += 1;
+        }
+    }
+    let is_cycle_capable = |r: &Raw| -> bool {
+        matches!(r.entry.kind, VenueKind::CurveStable | VenueKind::CurveCrypto | VenueKind::BalancerV2 | VenueKind::Erc4626 | VenueKind::LitePsm | VenueKind::FluidDex)
+            || r.addrs[..r.n].iter().all(|a| tok_deg.get(a).copied().unwrap_or(0) >= 2)
+    };
+    // Cycle-capable multi-venue pools first (most active first), then single-pool fallbacks if slots remain.
+    raws.sort_by(|a, b| {
+        is_cycle_capable(b).cmp(&is_cycle_capable(a))
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| a.entry.address.cmp(&b.entry.address))
+    });
     let mut tokens: Vec<Address> = raws.iter().flat_map(|r| r.addrs[..r.n].iter().copied()).collect();
     tokens.sort();
     tokens.dedup();

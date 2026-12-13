@@ -3105,7 +3105,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                     continue;
                 }
                 tob_active += 1;
-                if tob_choices.len() < 3 && now_ms() < tob_cutoff_ms {
+                if tob_choices.len() < 1 && now_ms() < tob_cutoff_ms {
                     tob_choices.push((r, r_sig, f_sig));
                 }
             }
@@ -3995,7 +3995,18 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                         Some((victim_hash, &target_raw)), Some(&repl_uuid),
                                         |tier_bps| {
                                             let mut r = v_route;
-                                            r.bid_bps = tier_bps;
+                                            // Leave >=15% gas cushion above v_gas_cost so mid-block pool drift or +12.5% basefee
+                                            // bump does not trip FlashArb InsufficientProfit when landing at tx[15..60].
+                                            let v_gross_total = (v_re.profit_wei.max(0) as u128)
+                                                .saturating_add(v_bid_wei)
+                                                .saturating_add(v_gas_cost);
+                                            let cushioned_gas = v_gas_cost.saturating_mul(115) / 100;
+                                            let safe_cap_bps = if v_gross_total > cushioned_gas {
+                                                ((v_gross_total - cushioned_gas).saturating_mul(10_000) / v_gross_total).min(max_bid_bps as u128) as u16
+                                            } else {
+                                                tier_bps
+                                            };
+                                            r.bid_bps = tier_bps.min(safe_cap_bps).max(1);
                                             r.min_profit = U256::from(v_gas_cost);
                                             encode_execute_and_bid(&r)
                                         },
