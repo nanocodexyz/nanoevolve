@@ -510,9 +510,9 @@ pub fn run_adversarial_market_dst(
                 };
                 if let Ok(body) = encode_mev_send_bundle(&ms_req) {
                     let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-                    let wired_pct = v["params"][0]["validity"]["refund"][0]["percent"].as_u64();
+                    let has_invalid_refund = v["params"][0].get("validity").is_some();
                     let builders_len = v["params"][0]["privacy"]["builders"].as_array().map(|a| a.len());
-                    if wired_pct != Some(refund_pct as u64)
+                    if has_invalid_refund
                         || builders_len != Some(MEV_SHARE_BUILDERS.len())
                         || v["params"][0]["privacy"].get("hints").is_some()
                     {

@@ -188,9 +188,8 @@ impl BuilderSet {
             BuilderKind::BobaBuilder,
             BuilderKind::Beaverbuild,
             BuilderKind::Flashbots,
-            BuilderKind::MevBlocker,
         ] {
-            s.push(k, k.default_url().expect("known builder has url")).expect("12 <= MAX_BUILDERS");
+            s.push(k, k.default_url().expect("known builder has url")).expect("11 <= MAX_BUILDERS");
         }
         s
     }
@@ -1262,9 +1261,8 @@ mod v2_tests {
         assert_eq!(BuilderKind::BuilderNetEu.default_url(), Some("https://direct-eu.buildernet.org"));
         assert_eq!(BuilderKind::MevBlocker.default_url(), Some("https://rpc.mevblocker.io"));
         let all = BuilderSet::fanout_all();
-        assert_eq!(all.len(), 12);
+        assert_eq!(all.len(), 11);
         assert!(all.iter().any(|e| e.kind == BuilderKind::BuilderNetEu && e.url == BUILDERNET_EU_URL));
-        assert!(all.iter().any(|e| e.kind == BuilderKind::MevBlocker && e.url == MEV_BLOCKER_URL));
         let cli = BuilderSet::from_cli("titan,buildernet-eu,mevblocker").unwrap();
         assert_eq!(cli.len(), 3);
     }

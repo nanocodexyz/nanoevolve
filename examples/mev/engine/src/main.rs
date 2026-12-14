@@ -2353,9 +2353,11 @@ fn build_live_candidates(route: PlannedRoute, gas_floor: U256) -> Vec<PlannedRou
     cands.push(full);
 
     // If stacked multi-cycle, extract the first sub-cycle as a fast fallback.
+    // Never cut mid-split: FLAG_SPLIT_LEG steps carry per-leg amount_override inside a single cycle.
     let mut first_end = route.step_count;
     for s_idx in 1..route.step_count {
-        if !route.steps[s_idx].amount_override.is_zero() {
+        let is_split = (route.steps[s_idx].flags & mevbot::venues::encode::FLAG_SPLIT_LEG) != 0;
+        if !is_split && !route.steps[s_idx].amount_override.is_zero() {
             first_end = s_idx;
             break;
         }
@@ -2389,7 +2391,9 @@ fn build_live_candidates(route: PlannedRoute, gas_floor: U256) -> Vec<PlannedRou
     ninety.amount_in = ninety.amount_in * U256::from(9u64) / U256::from(10u64);
     for s in 0..ninety.step_count {
         if !ninety.steps[s].amount_override.is_zero() {
-            ninety.steps[s].amount_override = ninety.steps[s].amount_override * U256::from(9u64) / U256::from(10u64);
+            let is_mid_split = s > 0 && (ninety.steps[s].flags & mevbot::venues::encode::FLAG_SPLIT_LEG) != 0;
+            let (num, den) = if is_mid_split { (88u64, 100u64) } else { (9u64, 10u64) };
+            ninety.steps[s].amount_override = ninety.steps[s].amount_override * U256::from(num) / U256::from(den);
         }
     }
     ninety.min_profit = gas_floor;
@@ -2402,7 +2406,9 @@ fn build_live_candidates(route: PlannedRoute, gas_floor: U256) -> Vec<PlannedRou
     half.amount_in = half.amount_in / U256::from(2u64);
     for s in 0..half.step_count {
         if !half.steps[s].amount_override.is_zero() {
-            half.steps[s].amount_override = half.steps[s].amount_override / U256::from(2u64);
+            let is_mid_split = s > 0 && (half.steps[s].flags & mevbot::venues::encode::FLAG_SPLIT_LEG) != 0;
+            let (num, den) = if is_mid_split { (48u64, 100u64) } else { (1u64, 2u64) };
+            half.steps[s].amount_override = half.steps[s].amount_override * U256::from(num) / U256::from(den);
         }
     }
     half.min_profit = gas_floor;
@@ -3095,6 +3101,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         let tob_routes = po.route_count;
         let mut tob_active = 0usize; // routes not suppressed by phantom cache
         let mut tob_choices: Vec<(mevbot::types::PlannedRoute, u64, u64)> = Vec::with_capacity(3);
+        let mut tob_seen_pools: [Address; 3] = [Address::ZERO; 3];
         if po.route_count > 0 {
             for ri in 0..po.route_count.min(MAX_CALLS_PER_PLAN) {
                 let r = po.routes[ri];
@@ -3107,12 +3114,15 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                     continue;
                 }
                 tob_active += 1;
-                if tob_choices.len() < 1 && now_ms() < tob_cutoff_ms {
+                let p0 = primary_pool_of_route(&r);
+                let dup_pool = tob_seen_pools[..tob_choices.len()].contains(&p0);
+                if !dup_pool && tob_choices.len() < 3 && now_ms() < tob_cutoff_ms {
+                    tob_seen_pools[tob_choices.len()] = p0;
                     tob_choices.push((r, r_sig, f_sig));
                 }
             }
         }
-        let tob_arb_deadline_ms = now_ms().saturating_add(600).min(tob_cutoff_ms);
+        let tob_arb_deadline_ms = now_ms().saturating_add(900).min(tob_cutoff_ms);
         for (mut cand_route, top_sig, first_sig) in tob_choices {
             if tob_sent > 0 || now_ms() >= tob_arb_deadline_ms {
                 break;
@@ -3375,12 +3385,174 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                 continue;
                             }
                             let decoded_sig = mevbot::landing::mev_share::decode_redacted_hint(hint, &tracked_pool_addrs);
-                            if let mevbot::landing::mev_share::RedactedHintKind::ChainlinkSvrTransmit { aggregator, selector, .. } = decoded_sig.kind {
-                                if liquidations_enabled {
-                                    eprintln!(
-                                        "mev-share svr_hint blk {head} hash={:#x} aggregator={:?} sel={:?}",
-                                        hint.hash, aggregator, selector
-                                    );
+                            // Chainlink SVR OEV auction execution via MEV-Share: decode oracle price from logs or calldata
+                            // (or scan actionable positions on redacted SVR transmits) and submit atomic FlashLiquidatorV2 backruns.
+                            if liquidations_enabled {
+                                let mut svr_oracle_upd = None;
+                                for hlog in &hint.logs {
+                                    if let Some(upd) = liq_engine.oracle.inspect_mev_share_event(
+                                        hint.hash, hlog.address, &hlog.topics, hlog.data.as_ref(),
+                                    ) {
+                                        svr_oracle_upd = Some(upd);
+                                        break;
+                                    }
+                                }
+                                if svr_oracle_upd.is_none() {
+                                    for htx in &hint.txs {
+                                        if let (Some(to), Some(cd)) = (htx.to, htx.call_data.as_ref()) {
+                                            if let Some(upd) = liq_engine.oracle.inspect_pending_tx(hint.hash, to, cd.as_ref()) {
+                                                svr_oracle_upd = Some(upd);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                let is_svr_hint = matches!(
+                                    decoded_sig.kind,
+                                    mevbot::landing::mev_share::RedactedHintKind::ChainlinkSvrTransmit { .. }
+                                );
+                                if svr_oracle_upd.is_some() || is_svr_hint {
+                                    let n_svr_liq = if let Some(ref upd) = svr_oracle_upd {
+                                        liq_engine.scan_oracle_backrun(upd, &graph, &hybrid, next_bf, &mut liq_cands)
+                                    } else {
+                                        liq_engine.scan_tob(&graph, &hybrid, next_bf, &mut liq_cands)
+                                    };
+                                    if n_svr_liq > 0 {
+                                        if let Some(liq_exec) = liquidator_addr {
+                                            let top_liq = liq_cands[0];
+                                            let svr_target = (head + 1)
+                                                .max(hint.state_block.map(|s| s.saturating_add(1)).unwrap_or(0));
+                                            if svr_target <= head.saturating_add(2) {
+                                                let svr_max_blk = svr_target.saturating_add(2);
+                                                let liq_gas_cost = next_bf.saturating_mul(top_liq.estimated_gas as u128);
+                                                let liq_bid_bps = if adversarial_enabled {
+                                                    adversarial_bidder.bid_for_builder(
+                                                        &competitor_tracker,
+                                                        &auction,
+                                                        &BidContext {
+                                                            block_number: svr_target,
+                                                            slot_elapsed_ms: now_ms().saturating_sub(head_ts_ms),
+                                                            pool: top_liq.primary_pool,
+                                                            kind: OpportunityKind::Liquidation,
+                                                            gross_profit_wei: top_liq.estimated_gross_weth,
+                                                            gas_cost_wei: liq_gas_cost,
+                                                            observed_rival_wei: 0,
+                                                            min_bid_bps,
+                                                            max_bid_bps,
+                                                        },
+                                                        BuilderKind::Flashbots,
+                                                    ).bid_bps
+                                                } else {
+                                                    auction.optimal_backrun_bid_bps(
+                                                        top_liq.estimated_gross_weth, liq_gas_cost, 0, min_bid_bps, max_bid_bps,
+                                                    )
+                                                };
+                                                if liq_bid_bps != mevbot::landing::auction::NO_PROFITABLE_BID_BPS {
+                                                    let liq_bid_wei = AuctionModel::bid_wei_for_bps(top_liq.estimated_gross_weth, liq_bid_bps);
+                                                    let liq_net_wei = top_liq.estimated_gross_weth.saturating_sub(liq_gas_cost).saturating_sub(liq_bid_wei);
+                                                    let svr_max_fee = next_bf.saturating_mul(145) / 100;
+                                                    let svr_gas_limit = (top_liq.estimated_gas * 13 / 10).min(MAX_TX_GAS);
+                                                    let svr_upfront = svr_max_fee.saturating_mul(svr_gas_limit as u128);
+                                                    if liq_net_wei > 0 && U256::from(svr_upfront) <= live_eth_bal {
+                                                        let liq_cd = top_liq.encode_calldata(U256::from(liq_gas_cost), liq_bid_bps);
+                                                        let svr_sim = SimVerification {
+                                                            target_block: svr_target,
+                                                            sim_ok: true,
+                                                            net_profit_wei: liq_net_wei.min(i128::MAX as u128) as i128,
+                                                            gas_used: top_liq.estimated_gas,
+                                                            bid_wei: liq_bid_wei,
+                                                            executor_has_profit_guard: true,
+                                                        };
+                                                        let svr_intent = BundleIntent {
+                                                            target_block: svr_target,
+                                                            current_head: head,
+                                                            base_fee_wei: next_bf,
+                                                            max_fee_per_gas_wei: svr_max_fee,
+                                                            gas_limit: svr_gas_limit,
+                                                        };
+                                                        if let Ok(permit) = guard.authorize_send(now_ms() / 1_000, &svr_intent, &svr_sim) {
+                                                            if let Ok(signed_liq) = sign_eip1559(&guard, &signer, &TxParams {
+                                                                chain_id: 1,
+                                                                nonce: live_nonce,
+                                                                gas_limit: svr_gas_limit,
+                                                                max_fee_per_gas: svr_max_fee,
+                                                                max_priority_fee_per_gas: 0,
+                                                                to: liq_exec,
+                                                                value: U256::ZERO,
+                                                                input: liq_cd,
+                                                            }) {
+                                                                let svr_req = mevbot::landing::mev_share::MevShareBundleRequest::from_signed(
+                                                                    hint.hash,
+                                                                    &signed_liq,
+                                                                    svr_target,
+                                                                    svr_max_blk,
+                                                                    mev_share_refund_pct,
+                                                                    signer_addr,
+                                                                );
+                                                                match rpc.rt.block_on(ms_client.send_bundle(&guard, &permit, &svr_req)) {
+                                                                    Ok(res) => {
+                                                                        total_liq_oracle += 1;
+                                                                        ms_stream.record_bundle(res.accepted);
+                                                                        let bundle_id = count * 1000 + 700 + mev_share_slot_sent as u64;
+                                                                        let _ = ledger.append(&LedgerRecord::bundle_submitted(
+                                                                            now_ms() / 1_000,
+                                                                            bundle_id,
+                                                                            svr_target,
+                                                                            res.bundle_hash.clone(),
+                                                                            &[hint.hash, signed_liq.hash],
+                                                                            liq_bid_wei,
+                                                                            svr_sim.net_profit_wei,
+                                                                            u8::from(res.accepted),
+                                                                            send_mode == SendMode::Live,
+                                                                        ));
+                                                                        if res.accepted || res.dry_run {
+                                                                            tracker.track(permit, PendingBundle {
+                                                                                bundle_id,
+                                                                                target_block: svr_max_blk,
+                                                                                tx_hashes: [hint.hash, signed_liq.hash, B256::ZERO, B256::ZERO],
+                                                                                tx_count: 2,
+                                                                                expected_net_profit_wei: svr_sim.net_profit_wei,
+                                                                                bid_wei: liq_bid_wei,
+                                                                                pre_eth_balance: live_eth_bal.saturating_to::<u128>(),
+                                                                                pre_weth_balance: 0,
+                                                                                is_mev_share: true,
+                                                                                primary_pool: top_liq.primary_pool,
+                                                                                opp_kind: OpportunityKind::Liquidation,
+                                                                                bid_bps: liq_bid_bps,
+                                                                                alt_our_hashes: [B256::ZERO; 3],
+                                                                                alt_our_count: 0,
+                                                                            });
+                                                                            mev_share_slot_sent += 1;
+                                                                            ms_sent_this_block += 1;
+                                                                        } else {
+                                                                            guard.finish_bundle(permit);
+                                                                        }
+                                                                        eprintln!(
+                                                                            "mev-share svr_liq blk {head}->{svr_target}..{svr_max_blk} hint={:#x} proto={:?} est_gross={:.6} ETH bid={}bps accepted={} ({}ms) detail={:?}",
+                                                                            hint.hash, top_liq.protocol,
+                                                                            top_liq.estimated_gross_weth as f64 / 1e18,
+                                                                            liq_bid_bps, res.accepted, res.latency_ms, res.detail
+                                                                        );
+                                                                    }
+                                                                    Err(e) => {
+                                                                        guard.finish_bundle(permit);
+                                                                        eprintln!("mev-share svr_liq blk {head} send failed: {e}");
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                guard.finish_bundle(permit);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if let mevbot::landing::mev_share::RedactedHintKind::ChainlinkSvrTransmit { aggregator, selector, .. } = decoded_sig.kind {
+                                        eprintln!(
+                                            "mev-share svr_hint blk {head} hash={:#x} aggregator={:?} sel={:?} liq_cands=0",
+                                            hint.hash, aggregator, selector
+                                        );
+                                    }
                                 }
                             }
                             if !hint.touches_tracked_pool(&tracked_pool_addrs) {

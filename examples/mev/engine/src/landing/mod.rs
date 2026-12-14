@@ -324,9 +324,9 @@ mod tests {
         assert_eq!(s.iter().next().unwrap().kind, BuilderKind::Titan);
         assert_eq!(s.iter().next().unwrap().url, TITAN_URL);
         let all = BuilderSet::fanout_all();
-        assert_eq!(all.len(), 12);
+        assert_eq!(all.len(), 11);
         assert!(all.len() <= crate::limits::MAX_BUILDERS);
-        assert_eq!(BuilderSet::from_cli("all").unwrap().len(), 12);
+        assert_eq!(BuilderSet::from_cli("all").unwrap().len(), 11);
         assert_eq!(BuilderSet::from_cli("titan").unwrap().len(), 1);
         assert_eq!(BuilderSet::from_cli("quasar,titan,eureka,https://custom.example").unwrap().len(), 4);
         assert!(BuilderSet::from_cli("").is_err());

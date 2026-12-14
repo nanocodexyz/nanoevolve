@@ -47,13 +47,14 @@ pub const MEV_SHARE_SEND_TIMEOUT_MS: u64 = 2_500;
 /// Builders requested via MEV-Share privacy hints.
 pub const MEV_SHARE_BUILDERS: &[&str] = &[
     "flashbots",
-    "titan",
-    "buildernet",
-    "quasar",
-    "beaverbuild",
-    "eureka",
-    "btcs",
-    "bombora",
+    "beaverbuild.org",
+    "rsync",
+    "Titan",
+    "Quasar",
+    "Eureka",
+    "BTCS",
+    "Bombora",
+    "bobthebuilder",
 ];
 
 /// Chainlink OCR2/SVR DualAggregator transmit & forward selectors for OEV auctions.
@@ -1016,6 +1017,7 @@ enum MevBodyItem<'a> {
     },
 }
 
+#[allow(dead_code)]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MevRefund {
@@ -1023,6 +1025,7 @@ struct MevRefund {
     percent: u8,
 }
 
+#[allow(dead_code)]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MevRefundConfig {
@@ -1030,6 +1033,7 @@ struct MevRefundConfig {
     percent: u8,
 }
 
+#[allow(dead_code)]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MevValidity {
@@ -1051,7 +1055,8 @@ struct MevSendBundleParams<'a> {
     version: &'static str,
     inclusion: MevInclusion,
     body: [MevBodyItem<'a>; 2],
-    validity: MevValidity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    validity: Option<MevValidity>,
     privacy: MevPrivacy,
 }
 
@@ -1142,19 +1147,16 @@ pub fn encode_mev_send_bundle(req: &MevShareBundleRequest) -> Result<Vec<u8>, La
     if hex_body.is_empty() || hex_body.len() % 2 != 0 || !hex_body.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(LandingError::BadTx("backrun_raw_hex invalid hex"));
     }
-    let refund_config = if req.searcher_address.is_zero() {
-        None
-    } else {
-        Some([MevRefundConfig {
-            address: format!("{:#x}", req.searcher_address),
-            percent: 100,
-        }])
-    };
+    let _ = (&req.searcher_address, req.refund_percent);
     let builders: Vec<&'static str> = MEV_SHARE_BUILDERS
         .iter()
         .copied()
         .filter(|b| !b.trim().is_empty())
         .collect();
+    // Per flashbots/mev-share-node/mevshare/bundle_validation.go, any bundle starting with a
+    // { "hash": ... } backrun target MUST NOT set validity.refund (otherwise Flashbots rejects
+    // with "invalid bundle constraints"). Omit validity cleanly; the orderflow originator's own
+    // Protect refund rule governs the kickback automatically.
     let params = MevSendBundleParams {
         version: "v0.1",
         inclusion: MevInclusion {
@@ -1165,10 +1167,7 @@ pub fn encode_mev_send_bundle(req: &MevShareBundleRequest) -> Result<Vec<u8>, La
             MevBodyItem::Hash { hash: format!("{:#x}", req.victim_hash) },
             MevBodyItem::Tx { tx: trimmed_tx, can_revert: false },
         ],
-        validity: MevValidity {
-            refund: [MevRefund { body_idx: 0, percent: req.refund_percent }],
-            refund_config,
-        },
+        validity: None,
         privacy: MevPrivacy { builders },
     };
     serde_json::to_vec(&MevRpcRequest {
@@ -1413,9 +1412,7 @@ mod tests {
         assert_eq!(v["params"][0]["inclusion"]["block"], "0x195cede");
         assert_eq!(v["params"][0]["inclusion"]["maxBlock"], "0x195cee0");
         assert_eq!(v["params"][0]["body"][1]["canRevert"], false);
-        assert_eq!(v["params"][0]["validity"]["refund"][0]["bodyIdx"], 0);
-        assert_eq!(v["params"][0]["validity"]["refund"][0]["percent"], 90);
-        assert_eq!(v["params"][0]["validity"]["refundConfig"][0]["percent"], 100);
+        assert!(v["params"][0].get("validity").is_none());
         assert_eq!(v["params"][0]["privacy"]["builders"], serde_json::json!(MEV_SHARE_BUILDERS));
         assert!(v["params"][0]["privacy"].get("hints").is_none());
         assert!(v["params"][0]["privacy"]["builders"].as_array().is_some_and(|a| !a.is_empty()));
@@ -1674,8 +1671,8 @@ mod tests {
         };
         let body = encode_mev_send_bundle(&req).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["params"][0]["validity"]["refund"][0]["percent"], 85);
-        assert!(v["params"][0]["validity"].get("refundConfig").is_none());
+        assert!(v["params"][0].get("validity").is_none());
+        assert_eq!(v["params"][0]["privacy"]["builders"], serde_json::json!(MEV_SHARE_BUILDERS));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

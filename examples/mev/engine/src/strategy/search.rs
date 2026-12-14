@@ -9,7 +9,7 @@ use super::sizing::{
     BASE_GAS, MAX_SPLIT_LEGS, SHORT_ROUTE_COLD_GAS_MARGIN, V4_BATCH_HOP_SAVINGS, optimal_bid_bps_net,
     optimize_split_hop, pool_state, simulate_cycle, size_cycle, step_gas,
 };
-use crate::venues::encode::{FLAG_NATIVE, FLAG_SPLIT_LEG, apply_v4_batch_flags};
+use crate::venues::encode::{FLAG_NATIVE, FLAG_SPLIT_LEG, FLAG_V4_NATIVE, apply_v4_batch_flags};
 use super::{
     CAND_DEAD, CAND_FRESH, CAND_SIZED, CAND_USED, CandidateCycle, DEAD_EDGE_COST, LAYER_TOP_K, MAX_BEAM_WIDTH,
     MAX_RESIZES_CAP, NO_EDGE, SearchArena, SelectedCycle, StrategyParams, VenueMath,
@@ -8201,7 +8201,7 @@ fn build_step(graph: &PoolGraph, e: &Edge, amount_override: U256) -> SwapStep {
             s.tick_spacing = v.tick_spacing;
             s.pool_id = v.pool_id;
             s.hooks = v.hooks;
-            s.flags = if v.currency0_is_eth { 4 } else { 0 };
+            s.flags = if v.currency0_is_eth { FLAG_V4_NATIVE } else { 0 };
         }
         PoolData::CurveStable(v) => s.flags = v.flags,
         PoolData::CurveCrypto(v) => s.flags = v.flags,
@@ -8648,7 +8648,15 @@ fn assemble_route<M: VenueMath>(
                             gas += sg;
                             bid_gas += sg;
                             let is_final_leg = li + 1 == sres.leg_count;
-                            let ovr = if is_final_leg { U256::ZERO } else { leg.amount_in };
+                            let ovr = if is_final_leg {
+                                U256::ZERO
+                            } else if q > 0 {
+                                // Leave a 5 bps cushion on intermediate split legs so tiny AMM rounding
+                                // variance on earlier hops never exceeds live carry (final leg absorbs splitRem).
+                                leg.amount_in * U256::from(9_995u64) / U256::from(10_000u64)
+                            } else {
+                                leg.amount_in
+                            };
                             let mut st = build_step(graph, le, ovr);
                             if !is_final_leg {
                                 st.flags |= FLAG_SPLIT_LEG;

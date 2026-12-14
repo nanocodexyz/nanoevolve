@@ -1993,7 +1993,7 @@ mod tests {
             + exp.cap_balancer_v3
             + exp.cap_maverick_v2
             + usize::from(exp.lite_psm);
-        assert!(exp.allow_v4_hooks, "live_expanded enables UniV4 hooked pools");
+        assert!(!exp.allow_v4_hooks, "live_expanded disables arbitrary UniV4 hooked pools");
         assert!(cap_sum <= MAX_POOLS, "expanded caps {cap_sum} exceed MAX_POOLS {MAX_POOLS}");
         assert!(exp.cap_v3 > def.cap_v3 && exp.cap_v4 > def.cap_v4 && exp.cap_curve > def.cap_curve);
         assert!(def.v2_factories.contains(&(super::PANCAKE_V2_FACTORY, 2500)));
