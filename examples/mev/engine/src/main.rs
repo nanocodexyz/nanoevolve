@@ -2896,7 +2896,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
             if liq_touched > 0 || count % 5 == 0 {
                 liq_engine.refresh_comet_live(&rpc, head);
             }
-            if count % 10 == 0 {
+            if count % 60 == 0 {
                 liq_engine.refresh_from_rpc(&rpc, head);
             }
         }

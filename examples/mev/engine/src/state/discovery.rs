@@ -194,7 +194,7 @@ impl DiscoveryConfig {
             cap_ekubo: 160,
             cap_balancer_v3: 120,
             cap_maverick_v2: 100,
-            allow_v4_hooks: true,
+            allow_v4_hooks: false,
             tick_words: 4,
             ..Self::default()
         }
