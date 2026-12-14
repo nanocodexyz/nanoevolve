@@ -3365,13 +3365,23 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                         if mev_share_seen.len() > 2048 {
                             mev_share_seen.clear();
                         }
+                        let mut ms_sent_this_block = 0usize;
                         for hi in 0..mev_share_hints_buf.len() {
-                            if now_ms() >= send_cutoff_ms || ws_ingestor.latest_head() > head {
+                            if ms_sent_this_block >= 4 || now_ms() >= send_cutoff_ms || ws_ingestor.latest_head() > head {
                                 break;
                             }
                             let hint = &mev_share_hints_buf[hi];
                             if !mev_share_seen.insert(hint.hash) {
                                 continue;
+                            }
+                            let decoded_sig = mevbot::landing::mev_share::decode_redacted_hint(hint, &tracked_pool_addrs);
+                            if let mevbot::landing::mev_share::RedactedHintKind::ChainlinkSvrTransmit { aggregator, selector, .. } = decoded_sig.kind {
+                                if liquidations_enabled {
+                                    eprintln!(
+                                        "mev-share svr_hint blk {head} hash={:#x} aggregator={:?} sel={:?}",
+                                        hint.hash, aggregator, selector
+                                    );
+                                }
                             }
                             if !hint.touches_tracked_pool(&tracked_pool_addrs) {
                                 continue;
@@ -3407,12 +3417,17 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                 continue;
                             }
                             let mut ms_route = cand.route;
-                            let ms_gross = u128::try_from(ms_route.expected_gross_profit).unwrap_or(0);
-                            let ms_gas_est = ms_route.estimated_gas.clamp(150_000, MAX_TX_GAS);
-                            let ms_gas_cost = next_bf.saturating_mul(ms_gas_est as u128);
-                            if ms_gross <= ms_gas_cost {
+                            if ms_route.flash_token != addrs::WETH {
                                 continue;
                             }
+                            let ms_gross = u128::try_from(ms_route.expected_gross_profit).unwrap_or(0);
+                            let ms_inc = u128::try_from(cand.incremental_gross_wei).unwrap_or(0);
+                            let ms_gas_est = ms_route.estimated_gas.clamp(150_000, MAX_TX_GAS);
+                            let ms_gas_cost = next_bf.saturating_mul(ms_gas_est as u128);
+                            if ms_gross <= ms_gas_cost || ms_inc <= ms_gas_cost.saturating_mul(2) {
+                                continue;
+                            }
+                            ms_sent_this_block += 1;
                             let ms_primary_pool = primary_pool_of_route(&ms_route);
                             let ms_bid_bps = if adversarial_enabled {
                                 adversarial_bidder.bid_for_builder(

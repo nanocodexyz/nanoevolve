@@ -880,6 +880,18 @@ impl AaveV3UserAccountData {
     pub fn health_factor_f64(&self) -> f64 {
         u256_to_f64(self.health_factor_wad) / (WAD_U128 as f64)
     }
+
+    pub fn hf(&self) -> f64 {
+        self.health_factor_f64()
+    }
+
+    pub fn debt_usd(&self) -> f64 {
+        u256_to_f64(self.total_debt_base) / 1e8
+    }
+
+    pub fn collateral_usd(&self) -> f64 {
+        u256_to_f64(self.total_collateral_base) / 1e8
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1951,15 +1963,37 @@ pub async fn run_morpho_liq_live(cfg: &MorphoLiqConfig) -> Result<MorphoLiqSumma
         ..Default::default()
     };
     let mut cooldowns: HashMap<(B256, Address), Instant> = HashMap::new();
+    let aave_watch_path = Path::new(&cfg.data_dir).join("hl_aave_borrowers.json");
+    let (hyperlend_watch, hypurrfi_watch): (Vec<Address>, Vec<Address>) = fs::read_to_string(&aave_watch_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .map(|v| {
+            let parse_list = |key: &str| -> Vec<Address> {
+                v.get(key)
+                    .and_then(|a| a.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().and_then(|s| s.parse::<Address>().ok()))
+                            .filter(|a| !a.is_zero())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            (parse_list("hyperlend"), parse_list("hypurrfi"))
+        })
+        .unwrap_or_default();
+    let mut aave_cooldowns: HashMap<Address, Instant> = HashMap::new();
     let mode_label = match cfg.mode {
         LiqMode::Dry => "DRY",
         LiqMode::Send => "SEND",
     };
     println!(
-        "[morpho-liq v2] started mode={mode_label} markets={} (ALL loanTokens enabled!) hydrated_v3_pools={} borrowers={} liquidator={:?}",
+        "[morpho-liq v2] started mode={mode_label} markets={} (ALL loanTokens enabled!) hydrated_v3_pools={} morpho_borrowers={} hyperlend_watch={} hypurrfi_watch={} liquidator={:?}",
         markets.len(),
         route_v3_states.len(),
         summary.total_borrowers,
+        hyperlend_watch.len(),
+        hypurrfi_watch.len(),
         cfg.liquidator,
     );
 
@@ -2413,6 +2447,138 @@ pub async fn run_morpho_liq_live(cfg: &MorphoLiqConfig) -> Result<MorphoLiqSumma
                             Err(e) => eprintln!("  [SEND-ERR] eth_sendRawTransaction: {e}"),
                         }
                     }
+                }
+            }
+        }
+
+        // Live HyperLend (non-auction PGA, 3.6x gas edge) + HypurrFi Aave V3 scan every 3 ticks!
+        if tick_idx % 3 == 0 && (!hyperlend_watch.is_empty() || !hypurrfi_watch.is_empty()) {
+            let mut aave_hits: Vec<AaveV3UserAccountData> = Vec::new();
+            if !hyperlend_watch.is_empty() {
+                let slice_end = hyperlend_watch.len().min(60);
+                if let Ok(rows) = scan_aave_v3_borrowers(&mut rpc, AaveV3Protocol::HyperLend, &hyperlend_watch[..slice_end]).await {
+                    if tick_idx % 30 == 0 {
+                        if let Some(top) = rows.first() {
+                            println!(
+                                "[hyperlend-v2] tick={tick_idx} blk={block_num} watched={slice_end} active={} closest_user={:#x} hf={:.6} debt=${:.2}",
+                                rows.len(), top.user, top.hf(), top.debt_usd()
+                            );
+                        }
+                    }
+                    for r in rows {
+                        if r.is_liquidatable() && r.debt_usd() >= 25.0 {
+                            aave_hits.push(r);
+                        }
+                    }
+                }
+            }
+            if !hypurrfi_watch.is_empty() {
+                let slice_end = hypurrfi_watch.len().min(40);
+                if let Ok(rows) = scan_aave_v3_borrowers(&mut rpc, AaveV3Protocol::HypurrFi, &hypurrfi_watch[..slice_end]).await {
+                    for r in rows {
+                        if r.is_liquidatable() && r.debt_usd() >= 25.0 {
+                            aave_hits.push(r);
+                        }
+                    }
+                }
+            }
+            for hit in aave_hits {
+                if let Some(prev) = aave_cooldowns.get(&hit.user) {
+                    if prev.elapsed() < Duration::from_secs(10) {
+                        continue;
+                    }
+                }
+                summary.opportunities_seen += 1;
+                println!(
+                    "  [AAVE-OPP] proto={:?} user={:#x} hf={:.6} debt=${:.2} coll=${:.2}",
+                    hit.protocol, hit.user, hit.hf(), hit.debt_usd(), hit.collateral_usd()
+                );
+                let pool_addr = hit.protocol.pool_addr();
+                let mut live_hype_bal_aave: u128 = 0;
+                if let Some(ref s) = signer {
+                    if let Ok(bv) = rpc.call_raw("eth_getBalance", serde_json::json!([format!("{:#x}", s.address()), "latest"])).await {
+                        if let Some(hs) = bv.as_str() {
+                            live_hype_bal_aave = parse_hex_u128(hs);
+                        }
+                    }
+                }
+                for m in &markets {
+                    let Some(ref route) = m.swap_route else { continue; };
+                    if route.packed_steps.is_empty() { continue; }
+                    let debt_to_cover = U256::MAX;
+                    let Ok(probe_cd) = encode_liquidate_aave_v3(
+                        pool_addr,
+                        m.params.collateralToken,
+                        m.params.loanToken,
+                        hit.user,
+                        debt_to_cover,
+                        &route.packed_steps,
+                        U256::from(1u64),
+                    ) else { continue; };
+                    let Ok(gas_used) = simulate_liquidation(&mut rpc, sender_addr, cfg.liquidator, &probe_cd).await else {
+                        continue;
+                    };
+                    let est_bonus_usd = (hit.debt_usd() * 0.5 * 0.08).max(1.0);
+                    let est_gross_hype_wei = ((est_bonus_usd / ref_prices.hype_usd.max(1.0)) * 1e18) as u128;
+                    let Some(bid) = compute_adversarial_gas_bid(
+                        est_gross_hype_wei,
+                        gas_used,
+                        base_fee_wei,
+                        cfg.max_gas_gwei,
+                        cfg.bid_share_bps,
+                        live_hype_bal_aave,
+                    ) else { continue; };
+                    let Some(min_profit_loan) = ref_prices.hype_wei_to_loan_amount(
+                        m.params.loanToken,
+                        m.loan_decimals,
+                        bid.min_profit_wei,
+                    ) else { continue; };
+                    let Ok(exec_cd) = encode_liquidate_aave_v3(
+                        pool_addr,
+                        m.params.collateralToken,
+                        m.params.loanToken,
+                        hit.user,
+                        debt_to_cover,
+                        &route.packed_steps,
+                        min_profit_loan,
+                    ) else { continue; };
+                    println!(
+                        "  [AAVE-VERIFIED] proto={:?} user={:#x} pair={} gas={} maxFee={:.3}gwei estGross={:.4}H",
+                        hit.protocol, hit.user, m.name, gas_used,
+                        bid.max_fee_per_gas as f64 / 1e9,
+                        est_gross_hype_wei as f64 / 1e18
+                    );
+                    if cfg.mode == LiqMode::Send {
+                        if let (Some(s), Some(liq_addr)) = (&signer, cfg.liquidator) {
+                            let nonce_val: u64 = rpc
+                                .call_raw("eth_getTransactionCount", serde_json::json!([format!("{:#x}", s.address()), "pending"]))
+                                .await
+                                .ok()
+                                .and_then(|v| v.as_str().map(parse_hex_u64))
+                                .unwrap_or(0);
+                            if let Ok(raw_bytes) = sign_eip1559_raw(
+                                s,
+                                nonce_val,
+                                liq_addr,
+                                (gas_used.saturating_mul(130) / 100).min(2_800_000),
+                                bid.max_fee_per_gas,
+                                bid.max_priority_fee_per_gas,
+                                exec_cd,
+                            ) {
+                                let raw_hex = format!("0x{}", alloy_primitives::hex::encode(&raw_bytes));
+                                aave_cooldowns.insert(hit.user, Instant::now());
+                                match rpc.call_raw("eth_sendRawTransaction", serde_json::json!([raw_hex])).await {
+                                    Ok(res) => {
+                                        summary.txs_sent += 1;
+                                        let tx_hash = res.as_str().unwrap_or("").to_string();
+                                        println!("  [AAVE-SENT] proto={:?} user={:#x} tx={tx_hash}", hit.protocol, hit.user);
+                                    }
+                                    Err(e) => eprintln!("  [AAVE-SEND-ERR] {e}"),
+                                }
+                            }
+                        }
+                    }
+                    break;
                 }
             }
         }
