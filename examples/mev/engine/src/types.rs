@@ -20,6 +20,12 @@ pub enum VenueKind {
     RingV2 = 8,
     /// Fluid DexT1: dual collateral + debt constant-product reserves at 1e12 internal precision.
     FluidDex = 9,
+    /// Ekubo Core singleton: Q64.128 concentrated liquidity with 1.000001 tick base.
+    Ekubo = 10,
+    /// Balancer V3 Vault: weighted & stable pools with live token rates and scaled18 balances.
+    BalancerV3 = 11,
+    /// Maverick V2: discrete price-bin AMM with asymmetric directional fees.
+    MaverickV2 = 12,
 }
 
 #[repr(u8)]
@@ -27,7 +33,13 @@ pub enum VenueKind {
 pub enum FlashSource {
     MorphoBlue = 0,
     BalancerV2 = 1,
+    UniV4 = 2,
+    Auto = 3,
+    BalancerV3 = 4,
 }
+
+/// Alias matching the shared ABI contract naming.
+pub type FlashLoanProvider = FlashSource;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TokenId(pub u16);
@@ -113,6 +125,12 @@ impl UniV4State {
     pub fn effective_fee_ppm(&self) -> u32 {
         let f = if self.swap_fee_ppm > 0 { self.swap_fee_ppm } else { self.fee_ppm };
         if f < 1_000_000 { f } else { 0 }
+    }
+
+    /// True when this UniV4 pool attaches a non-zero hooks contract (requires evm2 verification).
+    #[inline]
+    pub fn is_hooked(&self) -> bool {
+        self.hooks != Address::ZERO
     }
 }
 
@@ -300,6 +318,131 @@ impl LitePsmState {
     }
 }
 
+/// Ekubo Core pool state: Q64.128 sqrt ratio, 1.000001 tick base, Q0.64 swap fee.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct EkuboState {
+    pub pool_id: B256,
+    /// Packed PoolKey.config = extension (20B) | fee_x64 (8B) | tick_spacing (4B).
+    pub config: B256,
+    pub extension: Address,
+    /// Current sqrt(token1 / token0) * 2^128 (Q64.128).
+    pub sqrt_ratio_x128: U256,
+    pub liquidity: u128,
+    pub tick: i32,
+    /// Swap fee in Q0.64 (2^64 = 100%).
+    pub fee_x64: u64,
+    pub tick_spacing: u32,
+    pub token0_is_eth: bool,
+    pub tick_count: u16,
+    #[serde(with = "ticks_serde")]
+    pub ticks: [TickEntry; MAX_TICKS_PER_POOL],
+}
+
+impl EkuboState {
+    #[inline]
+    pub fn fee_ppm(&self) -> u32 {
+        (((self.fee_x64 as u128).saturating_mul(1_000_000)) >> 64) as u32
+    }
+
+    #[inline]
+    pub fn fee_x64_from_ppm(fee_ppm: u32) -> u64 {
+        (((fee_ppm as u128) << 64) / 1_000_000) as u64
+    }
+
+    /// Pack PoolKey.config = extension (20B) || fee_x64 (8B) || tick_spacing (4B).
+    #[inline]
+    pub fn pack_config(extension: Address, fee_x64: u64, tick_spacing: u32) -> B256 {
+        let mut b = [0u8; 32];
+        b[0..20].copy_from_slice(extension.as_slice());
+        b[20..28].copy_from_slice(&fee_x64.to_be_bytes());
+        b[28..32].copy_from_slice(&tick_spacing.to_be_bytes());
+        B256::from(b)
+    }
+}
+
+impl Default for EkuboState {
+    fn default() -> Self {
+        Self {
+            pool_id: B256::ZERO,
+            config: B256::ZERO,
+            extension: Address::ZERO,
+            sqrt_ratio_x128: U256::ZERO,
+            liquidity: 0,
+            tick: 0,
+            fee_x64: 0,
+            tick_spacing: 0,
+            token0_is_eth: false,
+            tick_count: 0,
+            ticks: [TickEntry::default(); MAX_TICKS_PER_POOL],
+        }
+    }
+}
+
+/// Balancer V3 Vault pool state: weighted or stable invariant with live token rates and scaled18 balances.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct BalancerV3State {
+    pub n_tokens: u8,
+    pub tokens: [TokenId; MAX_CURVE_COINS],
+    pub token_addrs: [Address; MAX_CURVE_COINS],
+    /// Raw token balances in native decimals.
+    pub balances: [U256; MAX_CURVE_COINS],
+    /// Live 18-decimal scaled balances = raw * decimal_scaling_factors * token_rates / 1e18.
+    pub balances_scaled18: [U256; MAX_CURVE_COINS],
+    /// Decimal scaling factors (10^(18 - decimals)).
+    pub decimal_scaling_factors: [U256; MAX_CURVE_COINS],
+    /// Live yield-bearing token rates (1e18 = 1.0).
+    pub token_rates: [U256; MAX_CURVE_COINS],
+    /// Normalized weights scaled by 1e18 (sum = 1e18) for weighted pools.
+    pub weights: [U256; MAX_CURVE_COINS],
+    /// Static swap fee percentage scaled by 1e18.
+    pub swap_fee: U256,
+    pub is_stable: bool,
+    /// Amplification parameter * 1000 (AMP_PRECISION = 1000) for stable pools.
+    pub amp: U256,
+    /// True if the pool attaches Balancer V3 hooks (requires evm2 verification).
+    #[serde(default)]
+    pub has_hooks: bool,
+}
+
+/// One populated Maverick V2 price tick/bin holding (reserve_a, reserve_b) over [tick*spacing, (tick+1)*spacing].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaverickBinEntry {
+    pub tick: i32,
+    pub reserve_a: u128,
+    pub reserve_b: u128,
+}
+
+/// Maverick V2 pool state: discrete concentrated-liquidity bins with directional fees.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct MaverickV2State {
+    pub active_tick: i32,
+    pub tick_spacing: i32,
+    /// Directional swap fee for tokenA -> tokenB in 1e18 WAD.
+    pub fee_a_in: u64,
+    /// Directional swap fee for tokenB -> tokenA in 1e18 WAD.
+    pub fee_b_in: u64,
+    pub dec0: u8,
+    pub dec1: u8,
+    pub bin_count: u16,
+    #[serde(with = "mav_bins_serde")]
+    pub bins: [MaverickBinEntry; MAX_MAVERICK_BINS],
+}
+
+impl Default for MaverickV2State {
+    fn default() -> Self {
+        Self {
+            active_tick: 0,
+            tick_spacing: 10,
+            fee_a_in: 500_000_000_000_000,
+            fee_b_in: 500_000_000_000_000,
+            dec0: 18,
+            dec1: 18,
+            bin_count: 0,
+            bins: [MaverickBinEntry::default(); MAX_MAVERICK_BINS],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum PoolData {
     UniV2(UniV2State),
@@ -312,6 +455,9 @@ pub enum PoolData {
     LitePsm(LitePsmState),
     RingV2(RingV2State),
     FluidDex(FluidDexState),
+    Ekubo(EkuboState),
+    BalancerV3(BalancerV3State),
+    MaverickV2(MaverickV2State),
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -325,6 +471,19 @@ pub struct PoolEntry {
     pub token1_addr: Address,
     pub active: bool,
     pub data: PoolData,
+}
+
+impl PoolEntry {
+    /// True when this pool attaches custom hooks/extensions whose swap math must be verified on evm2.
+    #[inline]
+    pub fn needs_evm_verify(&self) -> bool {
+        match &self.data {
+            PoolData::UniV4(s) => s.is_hooked(),
+            PoolData::Ekubo(s) => s.extension != Address::ZERO,
+            PoolData::BalancerV3(s) => s.has_hooks,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -458,6 +617,21 @@ mod ticks_serde {
         let v = Vec::<TickEntry>::deserialize(d)?;
         let mut out = [TickEntry::default(); MAX_TICKS_PER_POOL];
         let n = v.len().min(MAX_TICKS_PER_POOL);
+        out[..n].copy_from_slice(&v[..n]);
+        Ok(out)
+    }
+}
+
+mod mav_bins_serde {
+    use super::{MAX_MAVERICK_BINS, MaverickBinEntry};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(arr: &[MaverickBinEntry; MAX_MAVERICK_BINS], s: S) -> Result<S::Ok, S::Error> {
+        arr.as_slice().serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[MaverickBinEntry; MAX_MAVERICK_BINS], D::Error> {
+        let v = Vec::<MaverickBinEntry>::deserialize(d)?;
+        let mut out = [MaverickBinEntry::default(); MAX_MAVERICK_BINS];
+        let n = v.len().min(MAX_MAVERICK_BINS);
         out[..n].copy_from_slice(&v[..n]);
         Ok(out)
     }

@@ -1,10 +1,13 @@
 //! Read-only live experiment. An observation never counts as a fill or as PnL.
 //! A signal is sealed before its identical calldata is tested against later state.
-use super::cycles::{Cycles, FeeEnvelope};
+//! Upgraded with tick-hydrated discovery, real ERC-20 balance caps, online PGA telemetry,
+//! and shock-threshold filtering to slash InsufficientProfit reverts.
+use super::cycles::{Cycles, FeeEnvelope, ShockFilterConfig};
 use super::discovery::{LiveFlashLiquidity, build_rpc_client, discover_with_seeds};
 use super::executor::route_to_flash_calldata;
 use super::snapshot::{Observation, Sampler, Stamp};
 use crate::graph::PoolGraph;
+use crate::landing::pga::{BlockLane, OnlinePgaEstimator};
 use crate::limits::{MAX_EVM_VERIFY, addrs};
 use crate::types::PlannedRoute;
 use crate::venues::encode::FlashSource;
@@ -81,10 +84,6 @@ fn write_event(file: &mut std::fs::File, mut row: Value) -> Result<(), String> {
     writeln!(file, "{row}").map_err(|e| format!("observation log: {e}"))
 }
 
-/// A shadow ticket is sealed *after* an economic preflight, never chosen by
-/// looking at the next state. Only one attempt per burst, even when a common
-/// pool appears on many paths. Missing observations are charged the full cap.
-/// None of this journal is used by the receipt ledger.
 #[derive(Default)]
 struct Paper {
     ticket: Option<Signal>,
@@ -112,8 +111,6 @@ impl Paper {
             if let Some(p) = self.ticket.take() {
                 let (status, amount) = candidates.iter().zip(outcomes).find(|(s, _)| s.id == p.id).map_or(("missing", U256::ZERO), |(_, r)| *r);
                 let cost = p.fees.min_profit - 1;
-                // Charge full reserved gas for every hypothetical submission,
-                // including a gap, a reorg or a revert. A simulation, not PnL.
                 let net = if status == "next_state" && amount > U256::from(cost) { (amount - U256::from(cost)).to_string() } else { format!("-{cost}") };
                 close = Some(json!({"event":"paper_result","preflight":self.last,"observed":stamped,"id":p.id,
                     "verdict":status,"max_cost_wei":cost,"sim_net_wei":net}));
@@ -144,7 +141,6 @@ impl Paper {
 }
 
 /// Only eth_call and discovery reads. No key, transaction sender or order client.
-/// Keep the fast path separate from HTTP/ABI/JSON work.
 pub async fn run(rpc: &str, dir: &Path, blocks: usize, max_pools: usize, seeds: &[Address]) -> Result<(), String> {
     if !(2..=240).contains(&max_pools) || seeds.len() > 512 {
         return Err("expected 2..240 pools, at most 512 seeds".into());
@@ -159,9 +155,40 @@ pub async fn run(rpc: &str, dir: &Path, blocks: usize, max_pools: usize, seeds: 
         return Err("no WHYPE cycles".into());
     }
     let sampler = Sampler::new(&g)?;
+    let shock_min_usd: f64 = std::env::var("HL_SHOCK_MIN_USD")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(20.0);
+    let hype_usd: f64 = std::env::var("HL_HYPE_USD")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(50.0);
+    let shock_filter = if shock_min_usd > 0.0 {
+        ShockFilterConfig::shock_snipe(hype_usd, shock_min_usd)
+    } else {
+        ShockFilterConfig::disabled()
+    };
+    let mut pga = OnlinePgaEstimator::default();
+
     let pools: Vec<_> = g.pools[..g.pool_count].iter().flatten().map(|p| p.address).collect();
-    write_event(&mut log, json!({"event":"start","pools":pools,"head":stats.head_block,"paths":cycles.len(),"truncated":cycles.truncated}))?;
-    println!("flash-shadow: {} pools {} paths truncated={} (read only)", g.pool_count, cycles.len(), cycles.truncated);
+    write_event(
+        &mut log,
+        json!({
+            "event":"start",
+            "pools":pools,
+            "head":stats.head_block,
+            "paths":cycles.len(),
+            "truncated":cycles.truncated,
+            "hydrated_tick_pools":stats.hydrated_tick_pools,
+            "hydrated_ticks":stats.total_hydrated_ticks,
+            "quarantined_pools":stats.quarantined_pools,
+            "shock_min_usd":shock_min_usd
+        }),
+    )?;
+    println!(
+        "flash-shadow v2: {} pools ({} tick-hydrated/{} ticks, {} quarantined) {} paths shock>=${:.0} (read only)",
+        g.pool_count, stats.hydrated_tick_pools, stats.total_hydrated_ticks, stats.quarantined_pools, cycles.len(), shock_min_usd
+    );
     let mut pending: Vec<Signal> = Vec::with_capacity(MAX_EVM_VERIFY);
     let mut last: Option<Stamp> = None;
     let mut paper = Paper::new();
@@ -173,7 +200,6 @@ pub async fn run(rpc: &str, dir: &Path, blocks: usize, max_pools: usize, seeds: 
         if dir.join("KILL").exists() || dir.join("KILL_SWITCH").exists() {
             break;
         }
-        // Reserve headroom under the public 100 reads/minute allowance for discovery.
         if recent.len() == 84 {
             let first = recent.pop_front().expect("nonempty");
             next = next.max(first + Duration::from_secs(60));
@@ -205,6 +231,8 @@ pub async fn run(rpc: &str, dir: &Path, blocks: usize, max_pools: usize, seeds: 
         let latency = begin.elapsed().as_millis() as u64;
         errors = 0;
         let stamp = snapshot.stamp;
+        pga.observe_block_tips(stamp.block, BlockLane::Small, stamp.base_fee, Vec::new(), Vec::new());
+
         let mut outcomes = [("", U256::ZERO); MAX_EVM_VERIFY];
         if let Some(sent) = last {
             for (i, (s, trial)) in pending.iter().zip(&snapshot.trials).enumerate() {
@@ -228,9 +256,6 @@ pub async fn run(rpc: &str, dir: &Path, blocks: usize, max_pools: usize, seeds: 
                 write_event(&mut log, row)?;
             }
             if stamp.block == sent.block && stamp.hash == sent.hash {
-                // A full round trip may already have consumed most of
-                // the slot. Recheck the ticket immediately, still subject
-                // to the same rolling RPC budget as every other request.
                 if paper.ticket.is_some() {
                     next = tokio::time::Instant::now();
                 }
@@ -244,7 +269,6 @@ pub async fn run(rpc: &str, dir: &Path, blocks: usize, max_pools: usize, seeds: 
                 }
             }
         }
-        // Finite runs drain the final sealed batch but never plan extra rows.
         if blocks != 0 && num >= blocks {
             if let Some(held) = paper.ticket.as_ref() {
                 pending.push(held.clone());
@@ -257,7 +281,7 @@ pub async fn run(rpc: &str, dir: &Path, blocks: usize, max_pools: usize, seeds: 
         last = Some(stamp);
         num += 1;
         let t = Instant::now();
-        let plan = cycles.rank(&g, stamp.base_fee);
+        let plan = cycles.rank_with_filter(&g, stamp.base_fee, &shock_filter, None);
         let micros = t.elapsed().as_micros() as u64;
         if let Some(held) = paper.ticket.as_ref() {
             pending.push(held.clone());
@@ -281,17 +305,14 @@ pub async fn run(rpc: &str, dir: &Path, blocks: usize, max_pools: usize, seeds: 
         write_event(
             &mut log,
             json!({"event":"sample","stamp":stamp,"latency_ms":latency,"plan_us":micros,
-            "visits":plan.visits,"truncated":plan.truncated,"excluded":snapshot.excluded,"skipped":skipped,"viable":plan.viable,"encode_failed":failed,"replayed":replayed,"deferred":deferred,"held":paper.ticket.as_ref().map(|s|s.id),"signals":pending}),
+            "visits":plan.visits,"truncated":plan.truncated,"excluded":snapshot.excluded,"skipped":skipped,
+            "viable":plan.viable,"shock_filtered":plan.shock_filtered,"encode_failed":failed,"replayed":replayed,
+            "deferred":deferred,"held":paper.ticket.as_ref().map(|s|s.id),"signals":pending}),
         )?;
         if num % 60 == 1 || !pending.is_empty() {
             println!(
-                "flash-shadow: blk={} samples={} missing_pools={} plan={}us fetch={}ms signals={}",
-                stamp.block,
-                num,
-                snapshot.excluded,
-                micros,
-                latency,
-                pending.len()
+                "flash-shadow: blk={} samples={} missing_pools={} plan={}us fetch={}ms signals={} shock_filtered={}",
+                stamp.block, num, snapshot.excluded, micros, latency, pending.len(), plan.shock_filtered
             );
         }
         if blocks != 0 && num >= blocks && pending.is_empty() {
@@ -386,12 +407,8 @@ mod paper_tests {
             for _ in 0..5_000 {
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
                 let j = (seed >> 32) % 100;
-                if j > 6 {
-                    b += 1;
-                }
-                if j == 99 {
-                    b += 1;
-                }
+                if j > 6 { b += 1; }
+                if j == 99 { b += 1; }
                 let row = match j {
                     0..=3 => p.fail("timeout"),
                     4..=14 => p.assess(stamp(b), &signals, &[("same_state", U256::from(200))]),

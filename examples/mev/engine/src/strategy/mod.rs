@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 
 pub use fast_math::FastVenueMath;
 pub use hot_reload::{HotStrategy, ParamsReloader, ReloadOutcome};
-pub use search::plan;
+pub use search::{MultiRootCycle, SEARCH_ROOTS, find_multi_root_cycles, plan, select_flash_source};
+pub use sizing::{MAX_SPLIT_LEGS, SplitHopResult, SplitLeg, optimize_split_hop};
 
 /// Maximum beam width the arena is provisioned for.
 pub const MAX_BEAM_WIDTH: usize = 128;
@@ -502,7 +503,6 @@ pub struct SearchArena {
 impl SearchArena {
     /// Allocate on the heap once (startup). The only heap allocation of the planner's lifetime.
     pub fn new_boxed() -> Box<Self> {
-        // Build the large overlay directly on the heap (a stack temporary would be ~9 MiB).
         let mut v: Vec<Option<PoolEntry>> = Vec::with_capacity(MAX_POOLS);
         for _ in 0..MAX_POOLS {
             v.push(None);
@@ -518,55 +518,108 @@ impl SearchArena {
         };
         let opt_prefix = alloc_opt_buf();
         let opt_work = alloc_opt_buf();
-        let scale_cache_eff: Box<[[f64; MAX_EDGES]; 8]> = vec![[f64::INFINITY; MAX_EDGES]; 8]
-            .into_boxed_slice()
-            .try_into()
-            .unwrap_or_else(|_| panic!("scale_cache_eff length"));
-        Box::new(Self {
-            dist: [0.0; MAX_TOKENS],
-            parent_edge: [NO_EDGE; MAX_TOKENS],
-            parent_tok: [u16::MAX; MAX_TOKENS],
-            in_queue: [false; MAX_TOKENS],
-            queue: [0; MAX_TOKENS * 2],
-            relax_count: [0; MAX_TOKENS],
-            bk_dist: [f64::INFINITY; MAX_TOKENS],
-            bk_edge: [NO_EDGE; MAX_TOKENS],
-            bk_hops: [0; MAX_TOKENS],
-            fwd_dist: [f64::INFINITY; MAX_TOKENS],
-            fwd_edge: [NO_EDGE; MAX_TOKENS],
-            fwd_hops: [0; MAX_TOKENS],
-            fwd1: [NO_EDGE; MAX_TOKENS],
-            fwd_top: [[NO_EDGE; 8]; MAX_TOKENS],
-            back1: [NO_EDGE; MAX_TOKENS],
-            back2: [NO_EDGE; MAX_TOKENS],
-            back_top: [[NO_EDGE; 8]; MAX_TOKENS],
-            tok_unit: [U256::ZERO; MAX_TOKENS],
-            tok_deep: [false; MAX_TOKENS],
-            layer_dist: [[f64::INFINITY; MAX_TOKENS]; MAX_HOPS + 1],
-            layer_edge: [[NO_EDGE; MAX_TOKENS]; MAX_HOPS + 1],
-            layer_dist_k: [[[f64::INFINITY; LAYER_TOP_K]; MAX_TOKENS]; MAX_HOPS + 1],
-            layer_edge_k: [[[NO_EDGE; LAYER_TOP_K]; MAX_TOKENS]; MAX_HOPS + 1],
-            layer_prev_k: [[[0; LAYER_TOP_K]; MAX_TOKENS]; MAX_HOPS + 1],
-            beam_cur: [BeamNode::EMPTY; MAX_BEAM_WIDTH],
-            beam_next: [BeamNode::EMPTY; MAX_BEAM_WIDTH],
-            cands: CandidateSet::new(),
-            order: [0; MAX_CANDIDATES],
-            overlay,
-            dirty_pools: [PoolId(0); MAX_STEPS_PER_TX],
-            dirty_count: 0,
-            pool_epoch: [0; MAX_POOLS],
-            touched_mark: [false; MAX_POOLS],
-            eff: [f64::INFINITY; MAX_EDGES],
-            scale_cache_key: [(0, 0); 8],
-            scale_cache_len: 0,
-            scale_cache_eff,
-            selected: [SelectedCycle::EMPTY; MAX_CYCLES_PER_PLAN],
-            selected_count: 0,
-            opt_pool_idx: [u8::MAX; MAX_POOLS],
-            opt_pids: [PoolId(0); MAX_STEPS_PER_TX],
-            opt_prefix,
-            opt_work,
-        })
+        let scale_cache_eff: Box<[[f64; MAX_EDGES]; 8]> = {
+            let mut uninit = Box::<[[f64; MAX_EDGES]; 8]>::new_uninit();
+            let p = uninit.as_mut_ptr() as *mut f64;
+            unsafe {
+                for k in 0..(8 * MAX_EDGES) {
+                    p.add(k).write(f64::INFINITY);
+                }
+                uninit.assume_init()
+            }
+        };
+        let mut uninit = Box::<Self>::new_uninit();
+        let ptr = uninit.as_mut_ptr();
+        unsafe {
+            let dist_p = std::ptr::addr_of_mut!((*ptr).dist) as *mut f64;
+            let pe_p = std::ptr::addr_of_mut!((*ptr).parent_edge) as *mut u16;
+            let pt_p = std::ptr::addr_of_mut!((*ptr).parent_tok) as *mut u16;
+            let iq_p = std::ptr::addr_of_mut!((*ptr).in_queue) as *mut bool;
+            let rc_p = std::ptr::addr_of_mut!((*ptr).relax_count) as *mut u16;
+            let bkd_p = std::ptr::addr_of_mut!((*ptr).bk_dist) as *mut f64;
+            let bke_p = std::ptr::addr_of_mut!((*ptr).bk_edge) as *mut u16;
+            let bkh_p = std::ptr::addr_of_mut!((*ptr).bk_hops) as *mut u8;
+            let fwdd_p = std::ptr::addr_of_mut!((*ptr).fwd_dist) as *mut f64;
+            let fwde_p = std::ptr::addr_of_mut!((*ptr).fwd_edge) as *mut u16;
+            let fwdh_p = std::ptr::addr_of_mut!((*ptr).fwd_hops) as *mut u8;
+            let fwd1_p = std::ptr::addr_of_mut!((*ptr).fwd1) as *mut u16;
+            let fwdt_p = std::ptr::addr_of_mut!((*ptr).fwd_top) as *mut [u16; 8];
+            let back1_p = std::ptr::addr_of_mut!((*ptr).back1) as *mut u16;
+            let back2_p = std::ptr::addr_of_mut!((*ptr).back2) as *mut u16;
+            let backt_p = std::ptr::addr_of_mut!((*ptr).back_top) as *mut [u16; 8];
+            let tu_p = std::ptr::addr_of_mut!((*ptr).tok_unit) as *mut U256;
+            let td_p = std::ptr::addr_of_mut!((*ptr).tok_deep) as *mut bool;
+            for i in 0..MAX_TOKENS {
+                dist_p.add(i).write(0.0);
+                pe_p.add(i).write(NO_EDGE);
+                pt_p.add(i).write(u16::MAX);
+                iq_p.add(i).write(false);
+                rc_p.add(i).write(0);
+                bkd_p.add(i).write(f64::INFINITY);
+                bke_p.add(i).write(NO_EDGE);
+                bkh_p.add(i).write(0);
+                fwdd_p.add(i).write(f64::INFINITY);
+                fwde_p.add(i).write(NO_EDGE);
+                fwdh_p.add(i).write(0);
+                fwd1_p.add(i).write(NO_EDGE);
+                fwdt_p.add(i).write([NO_EDGE; 8]);
+                back1_p.add(i).write(NO_EDGE);
+                back2_p.add(i).write(NO_EDGE);
+                backt_p.add(i).write([NO_EDGE; 8]);
+                tu_p.add(i).write(U256::ZERO);
+                td_p.add(i).write(false);
+            }
+            let q_p = std::ptr::addr_of_mut!((*ptr).queue) as *mut u16;
+            for i in 0..(MAX_TOKENS * 2) {
+                q_p.add(i).write(0);
+            }
+            let ld_p = std::ptr::addr_of_mut!((*ptr).layer_dist) as *mut f64;
+            let le_p = std::ptr::addr_of_mut!((*ptr).layer_edge) as *mut u16;
+            for i in 0..((MAX_HOPS + 1) * MAX_TOKENS) {
+                ld_p.add(i).write(f64::INFINITY);
+                le_p.add(i).write(NO_EDGE);
+            }
+            let ldk_p = std::ptr::addr_of_mut!((*ptr).layer_dist_k) as *mut f64;
+            let lek_p = std::ptr::addr_of_mut!((*ptr).layer_edge_k) as *mut u16;
+            let lpk_p = std::ptr::addr_of_mut!((*ptr).layer_prev_k) as *mut u8;
+            for i in 0..((MAX_HOPS + 1) * MAX_TOKENS * LAYER_TOP_K) {
+                ldk_p.add(i).write(f64::INFINITY);
+                lek_p.add(i).write(NO_EDGE);
+                lpk_p.add(i).write(0);
+            }
+            let bc_p = std::ptr::addr_of_mut!((*ptr).beam_cur) as *mut BeamNode;
+            let bn_p = std::ptr::addr_of_mut!((*ptr).beam_next) as *mut BeamNode;
+            for i in 0..MAX_BEAM_WIDTH {
+                bc_p.add(i).write(BeamNode::EMPTY);
+                bn_p.add(i).write(BeamNode::EMPTY);
+            }
+            std::ptr::addr_of_mut!((*ptr).cands).write(CandidateSet::new());
+            std::ptr::addr_of_mut!((*ptr).order).write([0; MAX_CANDIDATES]);
+            std::ptr::addr_of_mut!((*ptr).overlay).write(overlay);
+            std::ptr::addr_of_mut!((*ptr).dirty_pools).write([PoolId(0); MAX_STEPS_PER_TX]);
+            std::ptr::addr_of_mut!((*ptr).dirty_count).write(0);
+            let ep_p = std::ptr::addr_of_mut!((*ptr).pool_epoch) as *mut u16;
+            let tm_p = std::ptr::addr_of_mut!((*ptr).touched_mark) as *mut bool;
+            let op_p = std::ptr::addr_of_mut!((*ptr).opt_pool_idx) as *mut u8;
+            for i in 0..MAX_POOLS {
+                ep_p.add(i).write(0);
+                tm_p.add(i).write(false);
+                op_p.add(i).write(u8::MAX);
+            }
+            let eff_p = std::ptr::addr_of_mut!((*ptr).eff) as *mut f64;
+            for i in 0..MAX_EDGES {
+                eff_p.add(i).write(f64::INFINITY);
+            }
+            std::ptr::addr_of_mut!((*ptr).scale_cache_key).write([(0, 0); 8]);
+            std::ptr::addr_of_mut!((*ptr).scale_cache_len).write(0);
+            std::ptr::addr_of_mut!((*ptr).scale_cache_eff).write(scale_cache_eff);
+            std::ptr::addr_of_mut!((*ptr).selected).write([SelectedCycle::EMPTY; MAX_CYCLES_PER_PLAN]);
+            std::ptr::addr_of_mut!((*ptr).selected_count).write(0);
+            std::ptr::addr_of_mut!((*ptr).opt_pids).write([PoolId(0); MAX_STEPS_PER_TX]);
+            std::ptr::addr_of_mut!((*ptr).opt_prefix).write(opt_prefix);
+            std::ptr::addr_of_mut!((*ptr).opt_work).write(opt_work);
+            uninit.assume_init()
+        }
     }
 
     /// Reset only the dirty overlay slots: O(dirty), never O(MAX_POOLS).
@@ -1433,5 +1486,186 @@ mod tests {
             println!("[real] pools={} edges={} touched={} route_count={} steps={} gross={:.6} evaluated={} allocs={} p50={:.3}ms min={:.3}ms",
                 graph.pool_count, graph.edge_count, touched.len(), warm.route_count, warm.routes[0].step_count, gross, warm.cycles_evaluated, allocs, samples[n/2] as f64/1e6, samples[0] as f64/1e6);
         });
+    }
+
+    #[test]
+    fn limits_caps_and_stack_safe_allocation() {
+        assert_eq!(MAX_TOKENS, 2048);
+        assert_eq!(MAX_POOLS, 4096);
+        assert_eq!(MAX_EDGES, 16384);
+        let mut g = PoolGraph::new_boxed();
+        let _arena = SearchArena::new_boxed();
+        let _upd = crate::state::updater::GraphUpdater::new_boxed();
+        for i in 0..600usize {
+            let mut b = [0u8; 20];
+            b[0] = 0xCC;
+            b[16..].copy_from_slice(&(i as u32).to_be_bytes());
+            g.register_token(Address::from(b), 18);
+        }
+        assert_eq!(g.token_count, 600);
+    }
+
+    #[test]
+    fn eip1153_gas_model_recalibration() {
+        assert_eq!(sizing::TRANSIENT_GAS_SAVINGS, 25_000);
+        assert_eq!(sizing::BASE_GAS, 105_000);
+        assert_eq!(sizing::SHORT_ROUTE_COLD_GAS_MARGIN, 0);
+        assert_eq!(sizing::step_gas(VenueKind::Ekubo), 75_000);
+        assert_eq!(sizing::step_gas(VenueKind::BalancerV3), 95_000);
+        assert_eq!(sizing::step_gas(VenueKind::MaverickV2), 115_000);
+    }
+
+    #[test]
+    fn convex_split_order_routing_beats_single_pool_and_emits_split_flag() {
+        let mut g = PoolGraph::new_boxed();
+        let weth = g.register_token(addrs::WETH, 18);
+        let usdc = g.register_token(addrs::USDC, 6);
+        let e18 = 10u128.pow(18);
+        let e6 = 10u128.pow(6);
+
+        let mut par_edges = [0u16; 4];
+        for k in 0..4usize {
+            let r0 = (25 + k as u128 * 5) * e18;
+            let r1 = (25 + k as u128 * 5) * 3_000 * e6;
+            let pid = g.add_pool(PoolEntry {
+                id: PoolId(0),
+                kind: VenueKind::UniV2,
+                address: Address::repeat_byte(0x50 + k as u8),
+                token0: weth,
+                token1: usdc,
+                token0_addr: addrs::WETH,
+                token1_addr: addrs::USDC,
+                active: true,
+                data: PoolData::UniV2(UniV2State { reserve0: r0, reserve1: r1, fee_ppm: 500 }),
+            });
+            let ei = g.outgoing_edges(weth).iter().copied().find(|&e| g.edges[e as usize].pool_id == pid).unwrap();
+            par_edges[k] = ei;
+        }
+        g.add_pool(PoolEntry {
+            id: PoolId(0),
+            kind: VenueKind::UniV2,
+            address: Address::repeat_byte(0x77),
+            token0: weth,
+            token1: usdc,
+            token0_addr: addrs::WETH,
+            token1_addr: addrs::USDC,
+            active: true,
+            data: PoolData::UniV2(UniV2State { reserve0: 5_000 * e18, reserve1: 14_000_000 * e6, fee_ppm: 500 }),
+        });
+
+        let math = FastVenueMath;
+        refresh_edge_rates(&mut g, &math);
+        let arena = SearchArena::new_boxed();
+        let total_in = U256::from(20 * e18);
+        let split = optimize_split_hop(&g, &arena.overlay, &math, &par_edges, total_in, U256::ZERO);
+        assert!(split.leg_count >= 2 && split.leg_count <= MAX_SPLIT_LEGS, "leg_count={}", split.leg_count);
+        assert!(split.total_out > split.single_best_out, "split {} must beat single {}", split.total_out, split.single_best_out);
+        let sum_in: U256 = split.legs[..split.leg_count].iter().fold(U256::ZERO, |a, l| a + l.amount_in);
+        assert_eq!(sum_in, total_in, "exact conservation of split input");
+
+        let mut arena2 = SearchArena::new_boxed();
+        let mut params = StrategyParams::default();
+        params.max_cycles_per_tx = 1;
+        params.spfa_gate = false;
+        let ctx = PlanContext {
+            block_number: 1,
+            base_fee_wei: 1_000_000_000,
+            priority_fee_wei: 1_000_000_000,
+            max_flash_weth: U256::from(500 * e18),
+            ..Default::default()
+        };
+        let out = plan(&g, &ctx, &params, &math, &mut arena2);
+        assert!(out.route_count >= 1, "expected planned route");
+        let r0 = &out.routes[0];
+        let split_steps = r0.steps[..r0.step_count]
+            .iter()
+            .filter(|s| (s.flags & crate::venues::encode::FLAG_SPLIT_LEG) != 0)
+            .count();
+        assert!(split_steps >= 1, "expected >=1 FLAG_SPLIT_LEG start/continue step in route, got {split_steps}");
+        assert!(r0.step_count >= 3, "expected expanded split route >=3 steps, got {}", r0.step_count);
+    }
+
+    #[test]
+    fn multi_root_cycle_search_finds_non_weth_usdc_cycle() {
+        let mut g = PoolGraph::new_boxed();
+        let weth = g.register_token(addrs::WETH, 18);
+        let usdc = g.register_token(addrs::USDC, 6);
+        let usdt = g.register_token(addrs::USDT, 6);
+        let e18 = 10u128.pow(18);
+        let e6 = 10u128.pow(6);
+
+        g.add_pool(PoolEntry {
+            id: PoolId(0),
+            kind: VenueKind::UniV2,
+            address: Address::repeat_byte(0x81),
+            token0: weth,
+            token1: usdc,
+            token0_addr: addrs::WETH,
+            token1_addr: addrs::USDC,
+            active: true,
+            data: PoolData::UniV2(UniV2State { reserve0: 1_000 * e18, reserve1: 3_000_000 * e6, fee_ppm: 10_000 }),
+        });
+        g.add_pool(PoolEntry {
+            id: PoolId(0),
+            kind: VenueKind::UniV2,
+            address: Address::repeat_byte(0x82),
+            token0: usdc,
+            token1: usdt,
+            token0_addr: addrs::USDC,
+            token1_addr: addrs::USDT,
+            active: true,
+            data: PoolData::UniV2(UniV2State { reserve0: 1_000_000 * e6, reserve1: 1_005_000 * e6, fee_ppm: 500 }),
+        });
+        g.add_pool(PoolEntry {
+            id: PoolId(0),
+            kind: VenueKind::UniV2,
+            address: Address::repeat_byte(0x83),
+            token0: usdc,
+            token1: usdt,
+            token0_addr: addrs::USDC,
+            token1_addr: addrs::USDT,
+            active: true,
+            data: PoolData::UniV2(UniV2State { reserve0: 1_005_000 * e6, reserve1: 1_000_000 * e6, fee_ppm: 500 }),
+        });
+
+        let math = FastVenueMath;
+        refresh_edge_rates(&mut g, &math);
+        let mut arena = SearchArena::new_boxed();
+        let ctx = PlanContext {
+            block_number: 1,
+            base_fee_wei: 1_000_000_000,
+            priority_fee_wei: 1_000_000_000,
+            max_flash_weth: U256::from(500 * e18),
+            ..Default::default()
+        };
+        let params = StrategyParams::default();
+        let found = find_multi_root_cycles(&g, &arena.overlay, &math, &ctx, &params);
+        assert!(!found.is_empty(), "multi-root search must find USDC/USDT cycle");
+        assert!(found.iter().any(|c| c.root_token == addrs::USDC || c.root_token == addrs::USDT));
+        assert!(found[0].profit_weth > U256::ZERO);
+        assert_ne!(found[0].profit_to_weth_edge, NO_EDGE);
+
+        let out = plan(&g, &ctx, &params, &math, &mut arena);
+        assert!(out.route_count >= 1, "plan() must surface non-WETH root cycle");
+        assert!(out.routes[0].flash_token == addrs::USDC || out.routes[0].flash_token == addrs::USDT);
+        assert_eq!(out.routes[0].bid_bps, 0);
+        assert_eq!(out.routes[0].flash_source, FlashSource::Auto);
+    }
+
+    #[test]
+    fn flash_source_selection_prefers_v4_balv3_and_auto() {
+        let e18 = 10u128.pow(18);
+        let v2_step = SwapStep { kind: VenueKind::UniV2, ..SwapStep::default() };
+        let v4_step = SwapStep { kind: VenueKind::UniV4, ..SwapStep::default() };
+        let b2_step = SwapStep { kind: VenueKind::BalancerV2, ..SwapStep::default() };
+        let b3_step = SwapStep { kind: VenueKind::BalancerV3, ..SwapStep::default() };
+
+        assert_eq!(select_flash_source(addrs::WETH, U256::from(10 * e18), &[v2_step], false), FlashSource::MorphoBlue);
+        assert_eq!(select_flash_source(addrs::WETH, U256::from(10 * e18), &[v2_step], true), FlashSource::BalancerV2);
+        assert_eq!(select_flash_source(addrs::WETH, U256::from(10 * e18), &[b2_step], true), FlashSource::BalancerV3);
+        assert_eq!(select_flash_source(addrs::WETH, U256::from(10 * e18), &[v4_step, v4_step], false), FlashSource::UniV4);
+        assert_eq!(select_flash_source(addrs::WETH, U256::from(10 * e18), &[b3_step], false), FlashSource::BalancerV3);
+        assert_eq!(select_flash_source(addrs::WETH, U256::from(300 * e18), &[v2_step], false), FlashSource::Auto);
+        assert_eq!(select_flash_source(addrs::USDC, U256::from(100_000_000_000u128), &[v2_step], false), FlashSource::Auto);
     }
 }

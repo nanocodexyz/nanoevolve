@@ -3,7 +3,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SOLAR="${SOLAR:-solar}"
+SOLAR="${SOLAR:-$(command -v solar || echo /home/hand/.local/bin/solar)}"
 OUT="$HERE/out"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT

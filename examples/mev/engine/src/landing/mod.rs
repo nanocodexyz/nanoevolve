@@ -7,27 +7,40 @@
 //! (ReceiptConfirmed / BundleMissed) -> [auction::AuctionModel::observe].
 
 pub mod auction;
+pub mod autopsy;
 pub mod competitor;
 pub mod ledger;
 pub mod live_loop;
+pub mod mempool;
 pub mod mev_share;
 pub mod safety;
 pub mod titan;
 pub mod ws;
 
-pub use auction::{AuctionModel, BidOutcome};
+pub use auction::{AuctionModel, BidOutcome, BidPaymentSplit, optimize_bid_payment_split};
+pub use autopsy::{
+    AutopsyReport, AutopsyStats, CompetitorAutopsyEngine, LandedBlockSnapshot, LandedTxTrace,
+    MissRootCause, MissedBundleSpec, WinningRivalProfile,
+};
 pub use competitor::{
     AdversarialBidder, BidContext, BuilderBid, BuilderBidSchedule, CompetitorObservation,
-    CompetitorTracker, OpportunityKind, RivalPrediction,
+    CompetitorTracker, OpportunityKind, RivalPrediction, RivalTraceObservation,
 };
-pub use ledger::{Ledger, LedgerRecord, LedgerStats, MissReason};
+pub use ledger::{
+    Ledger, LedgerRecord, LedgerStats, MissReason, OnChainReceipt, ReconcileOutcome,
+    SearcherTxManifest, reconcile_searcher_receipt,
+};
 pub use live_loop::{
     LiveSlotDriver, LiveSlotIo, PendingBundle, PendingBundleTracker, ReceiptInfo,
     identify_block_builder,
 };
-pub mod mempool;
+pub use mempool::PoolSnapshot;
 pub use safety::{BundleIntent, GuardDenial, SafetyConfig, SafetyGuard, SendMode, SendPermit, SimVerification};
-pub use titan::{BuilderKind, BuilderSet, FlashbotsAuth, LandingClient, SearcherSigner};
+pub use titan::{
+    BuilderKind, BuilderSet, ComboBundleBuilder, ComboBundlePlan, EscalationConfig,
+    EscalationDecision, FlashbotsAuth, LandingClient, MidSlotEscalator, MultiVictimBundleBuilder,
+    MultiVictimBundlePlan, MultiVictimPair, SearcherSigner,
+};
 
 #[cfg(test)]
 mod tests {
@@ -295,6 +308,8 @@ mod tests {
             ("competitor.rs", include_str!("competitor.rs")),
             ("safety.rs", include_str!("safety.rs")),
             ("ledger.rs", include_str!("ledger.rs")),
+            ("autopsy.rs", include_str!("autopsy.rs")),
+            ("mev_share.rs", include_str!("mev_share.rs")),
         ] {
             assert!(!src.contains(forbidden), "{name} must not contain {forbidden}");
             assert!(!src.contains(alt), "{name} must not contain {alt}");
@@ -309,9 +324,9 @@ mod tests {
         assert_eq!(s.iter().next().unwrap().kind, BuilderKind::Titan);
         assert_eq!(s.iter().next().unwrap().url, TITAN_URL);
         let all = BuilderSet::fanout_all();
-        assert_eq!(all.len(), 10);
+        assert_eq!(all.len(), 12);
         assert!(all.len() <= crate::limits::MAX_BUILDERS);
-        assert_eq!(BuilderSet::from_cli("all").unwrap().len(), 10);
+        assert_eq!(BuilderSet::from_cli("all").unwrap().len(), 12);
         assert_eq!(BuilderSet::from_cli("titan").unwrap().len(), 1);
         assert_eq!(BuilderSet::from_cli("quasar,titan,eureka,https://custom.example").unwrap().len(), 4);
         assert!(BuilderSet::from_cli("").is_err());
@@ -559,7 +574,7 @@ mod tests {
     #[test]
     fn optimal_bid_is_grid_argmax_in_range_and_net_positive() {
         let m = AuctionModel::default();
-        assert_eq!(BID_GRID_POINTS, 491);
+        assert_eq!(BID_GRID_POINTS, 996);
         let gross = ETH / 25; // 0.04 ETH
         let gas = ETH / 500;
         let best = m.optimal_bid_bps(gross, gas, 0);

@@ -8,20 +8,29 @@ use crate::limits::*;
 use crate::types::*;
 use alloy_primitives::U256;
 
-/// Gas overhead of the flash-loan wrapper plus executor dispatch.
-pub const BASE_GAS: u64 = 130_000;
+/// EIP-1153 transient-storage savings (tstore/tload replacing cold SSTORE/SLOAD guards).
+pub const TRANSIENT_GAS_SAVINGS: u64 = 25_000;
+/// Gas overhead of the flash-loan wrapper plus executor dispatch (recalibrated for EIP-1153).
+pub const BASE_GAS: u64 = 105_000;
+/// Short-route cold gas margin (0 after EIP-1153 recalibration; replaces inflated 260k margin).
+pub const SHORT_ROUTE_COLD_GAS_MARGIN: u64 = 0;
+/// Gas saved per consecutive UniV4 hop executed inside a single PoolManager.unlock batch.
+pub const V4_BATCH_HOP_SAVINGS: u64 = 35_000;
+/// Maximum parallel pools in a single convex split-order hop.
+pub const MAX_SPLIT_LEGS: usize = 4;
 /// Cap on any sized input (2^100 wei), keeps every profit representable as i128.
 const MAX_SIZE_BITS: usize = 100;
 const GOLDEN_NUM: u64 = 618;
 const GOLDEN_DEN: u64 = 1000;
 const BID_ITERS: usize = 32;
+const SPLIT_OPT_ITERS: usize = 24;
 
 #[inline]
 pub fn step_gas(kind: VenueKind) -> u32 {
     match kind {
         VenueKind::UniV2 => 100_000,
-        VenueKind::UniV3 => 140_000,
-        VenueKind::UniV4 => 120_000,
+        VenueKind::UniV3 => 130_000,
+        VenueKind::UniV4 => 110_000,
         VenueKind::CurveStable => 160_000,
         VenueKind::CurveCrypto => 200_000,
         VenueKind::BalancerV2 => 130_000,
@@ -29,7 +38,13 @@ pub fn step_gas(kind: VenueKind) -> u32 {
         VenueKind::LitePsm => 90_000,
         // wrap + V2 swap + unwrap
         VenueKind::RingV2 => 220_000,
-        VenueKind::FluidDex => 145_000,
+        VenueKind::FluidDex => 135_000,
+        // Singleton Core + transient flash accounting
+        VenueKind::Ekubo => 75_000,
+        // Singleton Vault + transient unlock accounting
+        VenueKind::BalancerV3 => 95_000,
+        // Discrete bin traversal
+        VenueKind::MaverickV2 => 115_000,
     }
 }
 
@@ -272,4 +287,319 @@ pub fn optimal_bid_bps_net(gross: f64, gas: f64, p: &StrategyParams) -> u16 {
     let best = s.clamp(p.base_bid_bps as i32, p.max_bid_bps as i32);
     assert!(best >= p.base_bid_bps as i32 && best <= p.max_bid_bps as i32);
     best as u16
+}
+
+
+/// One leg of a convex multi-pool split hop.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SplitLeg {
+    pub edge_idx: u16,
+    pub amount_in: U256,
+    pub amount_out: U256,
+}
+
+/// Output of optimize_split_hop: 1..=MAX_SPLIT_LEGS parallel legs whose inputs sum to total_in.
+#[derive(Clone, Copy, Debug)]
+pub struct SplitHopResult {
+    pub leg_count: usize,
+    pub legs: [SplitLeg; MAX_SPLIT_LEGS],
+    pub total_in: U256,
+    pub total_out: U256,
+    pub single_best_out: U256,
+    pub evals: u32,
+}
+
+impl Default for SplitHopResult {
+    fn default() -> Self {
+        Self {
+            leg_count: 0,
+            legs: [SplitLeg::default(); MAX_SPLIT_LEGS],
+            total_in: U256::ZERO,
+            total_out: U256::ZERO,
+            single_best_out: U256::ZERO,
+            evals: 0,
+        }
+    }
+}
+
+/// Convex multi-pool split-order optimizer across up to MAX_SPLIT_LEGS (4) parallel pools
+/// sharing the same (from_token, to_token) pair.
+///
+/// Uses KKT marginal-rate equalization via strictly monotone pairwise flow transfer from the
+/// lowest-marginal active pool to the highest-marginal pool. Zero heap allocations; bounded loops;
+/// guarantees total_out >= single_best_out and exact conservation sum(amount_in) == total_in.
+pub fn optimize_split_hop<M: VenueMath>(
+    graph: &PoolGraph,
+    overlay: &[Option<PoolEntry>; MAX_POOLS],
+    math: &M,
+    candidate_edges: &[u16],
+    total_in: U256,
+    min_gain_per_extra_leg: U256,
+) -> SplitHopResult {
+    let mut res = SplitHopResult { total_in, ..Default::default() };
+    if candidate_edges.is_empty() || total_in.is_zero() {
+        return res;
+    }
+
+    let probe_q = (total_in / U256::from(4u64)).max(U256::from(1u64));
+    let mut sel_edges = [0u16; MAX_SPLIT_LEGS];
+    let mut sel_pools = [PoolId(u16::MAX); MAX_SPLIT_LEGS];
+    let mut sel_scores = [U256::ZERO; MAX_SPLIT_LEGS];
+    let mut k = 0usize;
+
+    for &ei in candidate_edges {
+        if (ei as usize) >= graph.edge_count {
+            continue;
+        }
+        let e = &graph.edges[ei as usize];
+        if !e.active {
+            continue;
+        }
+        let pool = pool_state(graph, overlay, e.pool_id);
+        if !pool.active {
+            continue;
+        }
+        let mut dup = false;
+        for j in 0..k {
+            if sel_pools[j] == e.pool_id {
+                dup = true;
+                break;
+            }
+        }
+        if dup {
+            continue;
+        }
+        let q = math.quote(pool, e, probe_q);
+        res.evals += 1;
+        if q.is_zero() {
+            continue;
+        }
+        if k < MAX_SPLIT_LEGS {
+            sel_edges[k] = ei;
+            sel_pools[k] = e.pool_id;
+            sel_scores[k] = q;
+            k += 1;
+        } else {
+            let mut worst = 0usize;
+            for j in 1..MAX_SPLIT_LEGS {
+                if sel_scores[j] < sel_scores[worst] {
+                    worst = j;
+                }
+            }
+            if q > sel_scores[worst] {
+                sel_edges[worst] = ei;
+                sel_pools[worst] = e.pool_id;
+                sel_scores[worst] = q;
+            }
+        }
+    }
+
+    if k == 0 {
+        return res;
+    }
+
+    let mut best_single_idx = 0usize;
+    let mut best_single_out = U256::ZERO;
+    for i in 0..k {
+        let e = &graph.edges[sel_edges[i] as usize];
+        let o = math.quote(pool_state(graph, overlay, e.pool_id), e, total_in);
+        res.evals += 1;
+        if o > best_single_out {
+            best_single_out = o;
+            best_single_idx = i;
+        }
+    }
+    res.single_best_out = best_single_out;
+
+    if k == 1 || total_in < U256::from(100u64) {
+        res.leg_count = 1;
+        res.legs[0] = SplitLeg { edge_idx: sel_edges[best_single_idx], amount_in: total_in, amount_out: best_single_out };
+        res.total_out = best_single_out;
+        return res;
+    }
+
+    let mut alloc = [U256::ZERO; MAX_SPLIT_LEGS];
+    let mut outs = [U256::ZERO; MAX_SPLIT_LEGS];
+    let eq_share = total_in / U256::from(k as u64);
+    let eq_rem = total_in - eq_share * U256::from(k as u64);
+    let mut eq_sum = U256::ZERO;
+    for i in 0..k {
+        alloc[i] = if i == best_single_idx { eq_share + eq_rem } else { eq_share };
+        let e = &graph.edges[sel_edges[i] as usize];
+        outs[i] = math.quote(pool_state(graph, overlay, e.pool_id), e, alloc[i]);
+        res.evals += 1;
+        eq_sum = eq_sum.saturating_add(outs[i]);
+    }
+    if best_single_out > eq_sum {
+        for i in 0..k {
+            alloc[i] = U256::ZERO;
+            outs[i] = U256::ZERO;
+        }
+        alloc[best_single_idx] = total_in;
+        outs[best_single_idx] = best_single_out;
+    }
+
+    let h_base = (total_in / U256::from(2048u64)).max(U256::from(1u64));
+    let quote_i = |idx: usize, x: U256, evals: &mut u32| -> U256 {
+        if x.is_zero() {
+            return U256::ZERO;
+        }
+        let e = &graph.edges[sel_edges[idx] as usize];
+        *evals += 1;
+        math.quote(pool_state(graph, overlay, e.pool_id), e, x)
+    };
+
+    for _iter in 0..SPLIT_OPT_ITERS {
+        let mut p_hi = 0usize;
+        let mut m_hi = -1.0_f64;
+        let mut p_lo = 0usize;
+        let mut m_lo = f64::INFINITY;
+        let mut has_lo = false;
+
+        for i in 0..k {
+            if alloc[i] < total_in {
+                let h = h_base.min(total_in - alloc[i]);
+                let o_up = quote_i(i, alloc[i] + h, &mut res.evals);
+                let mr = u256_to_f64(o_up.saturating_sub(outs[i])) / u256_to_f64(h);
+                if mr > m_hi {
+                    m_hi = mr;
+                    p_hi = i;
+                }
+            }
+            if !alloc[i].is_zero() {
+                let hb = h_base.min(alloc[i]);
+                let o_dn = quote_i(i, alloc[i] - hb, &mut res.evals);
+                let mr = u256_to_f64(outs[i].saturating_sub(o_dn)) / u256_to_f64(hb);
+                if mr < m_lo {
+                    m_lo = mr;
+                    p_lo = i;
+                    has_lo = true;
+                }
+            }
+        }
+
+        if !has_lo || p_hi == p_lo || !(m_hi > m_lo * 1.0001) {
+            break;
+        }
+
+        let max_d = alloc[p_lo];
+        let cur_pair = outs[p_hi].saturating_add(outs[p_lo]);
+        let mut lo_d = U256::ZERO;
+        let mut hi_d = max_d;
+        let mut best_d = U256::ZERO;
+        let mut best_pair = cur_pair;
+        let mut best_o_hi = outs[p_hi];
+        let mut best_o_lo = outs[p_lo];
+
+        for _b in 0..8 {
+            if hi_d <= lo_d + U256::from(1u64) {
+                break;
+            }
+            let mid = lo_d + (hi_d - lo_d) / U256::from(2u64);
+            if mid.is_zero() {
+                break;
+            }
+            let xh = alloc[p_hi] + mid;
+            let xl = alloc[p_lo] - mid;
+            let oh = quote_i(p_hi, xh, &mut res.evals);
+            let ol = quote_i(p_lo, xl, &mut res.evals);
+            let pair = oh.saturating_add(ol);
+            if pair > best_pair {
+                best_pair = pair;
+                best_d = mid;
+                best_o_hi = oh;
+                best_o_lo = ol;
+            }
+            let hm = h_base.min(xl.max(U256::from(1u64))).min((total_in - xh).max(U256::from(1u64)));
+            let mh = if xh + hm <= total_in {
+                let oh2 = quote_i(p_hi, xh + hm, &mut res.evals);
+                u256_to_f64(oh2.saturating_sub(oh)) / u256_to_f64(hm)
+            } else {
+                0.0
+            };
+            let ml = if xl >= hm {
+                let ol2 = quote_i(p_lo, xl - hm, &mut res.evals);
+                u256_to_f64(ol.saturating_sub(ol2)) / u256_to_f64(hm)
+            } else {
+                f64::INFINITY
+            };
+            if mh > ml {
+                lo_d = mid;
+            } else {
+                hi_d = mid;
+            }
+        }
+
+        let oh_full = quote_i(p_hi, alloc[p_hi] + max_d, &mut res.evals);
+        if oh_full > best_pair {
+            best_pair = oh_full;
+            best_d = max_d;
+            best_o_hi = oh_full;
+            best_o_lo = U256::ZERO;
+        }
+
+        if best_d.is_zero() || best_pair <= cur_pair {
+            break;
+        }
+        alloc[p_hi] += best_d;
+        alloc[p_lo] -= best_d;
+        outs[p_hi] = best_o_hi;
+        outs[p_lo] = best_o_lo;
+    }
+
+    let min_leg = total_in / U256::from(50u64);
+    let mut dust = U256::ZERO;
+    let mut main_idx = best_single_idx;
+    let mut main_amt = U256::ZERO;
+    for i in 0..k {
+        if alloc[i] > main_amt {
+            main_amt = alloc[i];
+            main_idx = i;
+        }
+    }
+    for i in 0..k {
+        if i != main_idx && !alloc[i].is_zero() && alloc[i] < min_leg {
+            dust += alloc[i];
+            alloc[i] = U256::ZERO;
+            outs[i] = U256::ZERO;
+        }
+    }
+    if !dust.is_zero() {
+        alloc[main_idx] += dust;
+        outs[main_idx] = quote_i(main_idx, alloc[main_idx], &mut res.evals);
+    }
+
+    let mut legs = [SplitLeg::default(); MAX_SPLIT_LEGS];
+    let mut lc = 0usize;
+    let mut sum_out = U256::ZERO;
+    for i in 0..k {
+        if !alloc[i].is_zero() && !outs[i].is_zero() {
+            legs[lc] = SplitLeg { edge_idx: sel_edges[i], amount_in: alloc[i], amount_out: outs[i] };
+            sum_out = sum_out.saturating_add(outs[i]);
+            lc += 1;
+        }
+    }
+    let extra_legs = lc.saturating_sub(1);
+    let required_gain = min_gain_per_extra_leg.saturating_mul(U256::from(extra_legs as u64));
+    if lc <= 1 || sum_out <= best_single_out.saturating_add(required_gain) {
+        res.leg_count = 1;
+        res.legs[0] = SplitLeg { edge_idx: sel_edges[best_single_idx], amount_in: total_in, amount_out: best_single_out };
+        res.total_out = best_single_out;
+        return res;
+    }
+
+    for i in 1..lc {
+        let key = legs[i];
+        let mut j = i;
+        while j > 0 && legs[j - 1].amount_in < key.amount_in {
+            legs[j] = legs[j - 1];
+            j -= 1;
+        }
+        legs[j] = key;
+    }
+
+    res.leg_count = lc;
+    res.legs = legs;
+    res.total_out = sum_out;
+    res
 }

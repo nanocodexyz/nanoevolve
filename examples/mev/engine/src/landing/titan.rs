@@ -15,7 +15,7 @@
 //!   JSON) allocates; everything else is fixed-capacity.
 
 use super::safety::{GuardDenial, SafetyGuard, SendPermit};
-use crate::limits::{MAX_BUILDERS, MAX_CALLS_PER_PLAN};
+use crate::limits::MAX_BUILDERS;
 use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_network::TxSignerSync;
@@ -44,6 +44,17 @@ pub const BTCS_URL: &str = "https://rpc.btcs.com";
 pub const BOMBORA_URL: &str = "https://rpc.bombora.build";
 pub const BOBTHEBUILDER_URL: &str = "https://rpc.bobthebuilder.xyz";
 pub const BOBABUILDER_URL: &str = "https://boba-builder.com/searcher/bundle";
+pub const BUILDERNET_EU_URL: &str = "https://direct-eu.buildernet.org";
+pub const MEV_BLOCKER_URL: &str = "https://rpc.mevblocker.io";
+
+/// Maximum transactions allowed in one multi-victim / atomic combo bundle (4 [victim, arb] pairs).
+pub const MAX_BUNDLE_TXS: usize = 8;
+/// Maximum disjoint [victim, arb] pairs packed into one multi-victim bundle.
+pub const MAX_MULTI_VICTIM_PAIRS: usize = 4;
+/// Default slot-elapsed threshold (ms) for mid-slot replacementUuid bid escalation.
+pub const MID_SLOT_ESCALATION_MS: u64 = 9_200;
+/// Hard bound on escalation re-submissions per bundle per slot.
+pub const MAX_ESCALATIONS_PER_SLOT: u8 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LandingError {
@@ -59,7 +70,7 @@ pub enum LandingError {
     NoBuilders,
     #[error("builder url must be https (http only for loopback)")]
     InsecureBuilderUrl,
-    #[error("bundle must hold 1..={MAX_CALLS_PER_PLAN} transactions")]
+    #[error("bundle must hold 1..={MAX_BUNDLE_TXS} transactions")]
     BadBundleSize,
     #[error("invalid transaction parameters: {0}")]
     BadTx(&'static str),
@@ -88,15 +99,18 @@ pub enum BuilderKind {
     Bombora = 8,
     BobTheBuilder = 9,
     BobaBuilder = 10,
+    BuilderNetEu = 11,
+    MevBlocker = 12,
 }
 
 impl BuilderKind {
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 13;
 
     pub fn default_url(self) -> Option<&'static str> {
         match self {
             Self::Titan => Some(TITAN_URL),
             Self::BuilderNet => Some(BUILDERNET_URL),
+            Self::BuilderNetEu => Some(BUILDERNET_EU_URL),
             Self::Quasar => Some(QUASAR_URL),
             Self::Beaverbuild => Some(BEAVERBUILD_URL),
             Self::Flashbots => Some(FLASHBOTS_URL),
@@ -105,6 +119,7 @@ impl BuilderKind {
             Self::Bombora => Some(BOMBORA_URL),
             Self::BobTheBuilder => Some(BOBTHEBUILDER_URL),
             Self::BobaBuilder => Some(BOBABUILDER_URL),
+            Self::MevBlocker => Some(MEV_BLOCKER_URL),
             Self::Custom => None,
         }
     }
@@ -113,6 +128,7 @@ impl BuilderKind {
         match self {
             Self::Titan => "titan",
             Self::BuilderNet => "buildernet",
+            Self::BuilderNetEu => "buildernet-eu",
             Self::Quasar => "quasar",
             Self::Beaverbuild => "beaverbuild",
             Self::Flashbots => "flashbots",
@@ -121,6 +137,7 @@ impl BuilderKind {
             Self::Bombora => "bombora",
             Self::BobTheBuilder => "bobthebuilder",
             Self::BobaBuilder => "bobabuilder",
+            Self::MevBlocker => "mevblocker",
             Self::Custom => "custom",
         }
     }
@@ -164,14 +181,16 @@ impl BuilderSet {
             BuilderKind::Quasar,
             BuilderKind::Eureka,
             BuilderKind::BuilderNet,
+            BuilderKind::BuilderNetEu,
             BuilderKind::Btcs,
             BuilderKind::Bombora,
             BuilderKind::BobTheBuilder,
             BuilderKind::BobaBuilder,
             BuilderKind::Beaverbuild,
             BuilderKind::Flashbots,
+            BuilderKind::MevBlocker,
         ] {
-            s.push(k, k.default_url().expect("known builder has url")).expect("10 <= MAX_BUILDERS");
+            s.push(k, k.default_url().expect("known builder has url")).expect("12 <= MAX_BUILDERS");
         }
         s
     }
@@ -201,7 +220,9 @@ impl BuilderSet {
                     "titan" => BuilderKind::Titan,
                     "quasar" => BuilderKind::Quasar,
                     "eureka" => BuilderKind::Eureka,
-                    "buildernet" => BuilderKind::BuilderNet,
+                    "buildernet" | "buildernet-us" | "buildernet_us" => BuilderKind::BuilderNet,
+                    "buildernet-eu" | "buildernet_eu" => BuilderKind::BuilderNetEu,
+                    "mevblocker" | "mev-blocker" | "mev_blocker" => BuilderKind::MevBlocker,
                     "btcs" => BuilderKind::Btcs,
                     "bombora" => BuilderKind::Bombora,
                     "bobthebuilder" | "bob" => BuilderKind::BobTheBuilder,
@@ -436,7 +457,7 @@ pub fn sign_eip1559_create(
 pub struct BundleRequest {
     pub block_number: u64,
     txs: Vec<String>,
-    hashes: [B256; MAX_CALLS_PER_PLAN],
+    hashes: [B256; MAX_BUNDLE_TXS],
     /// Optional Flashbots/Titan/Beaverbuild replacement UUID for atomic in-slot bid escalation.
     pub replacement_uuid: Option<String>,
 }
@@ -446,8 +467,8 @@ impl BundleRequest {
         assert!(block_number > 0, "target block must be set");
         Self {
             block_number,
-            txs: Vec::with_capacity(MAX_CALLS_PER_PLAN),
-            hashes: [B256::ZERO; MAX_CALLS_PER_PLAN],
+            txs: Vec::with_capacity(MAX_BUNDLE_TXS),
+            hashes: [B256::ZERO; MAX_BUNDLE_TXS],
             replacement_uuid: None,
         }
     }
@@ -467,7 +488,7 @@ impl BundleRequest {
     }
 
     pub fn push(&mut self, tx: &SignedTx) -> Result<(), LandingError> {
-        if self.txs.len() >= MAX_CALLS_PER_PLAN {
+        if self.txs.len() >= MAX_BUNDLE_TXS {
             return Err(LandingError::BadBundleSize);
         }
         self.hashes[self.txs.len()] = tx.hash;
@@ -480,7 +501,7 @@ impl BundleRequest {
     pub fn push_raw(&mut self, hash: B256, raw: &[u8]) -> Result<(), LandingError> {
         assert!(!raw.is_empty(), "raw transaction bytes must not be empty");
         assert!(hash != B256::ZERO, "transaction hash must not be zero");
-        if self.txs.len() >= MAX_CALLS_PER_PLAN {
+        if self.txs.len() >= MAX_BUNDLE_TXS {
             return Err(LandingError::BadBundleSize);
         }
         self.hashes[self.txs.len()] = hash;
@@ -675,7 +696,7 @@ impl LandingClient {
 
     /// The exact `eth_sendBundle` request body.
     pub fn send_body(bundle: &BundleRequest) -> Result<Vec<u8>, LandingError> {
-        if bundle.is_empty() || bundle.len() > MAX_CALLS_PER_PLAN {
+        if bundle.is_empty() || bundle.len() > MAX_BUNDLE_TXS {
             return Err(LandingError::BadBundleSize);
         }
         encode_body(
@@ -690,7 +711,7 @@ impl LandingClient {
 
     /// The exact `eth_callBundle` request body (simulate on top of `latest` state).
     pub fn call_body(bundle: &BundleRequest) -> Result<Vec<u8>, LandingError> {
-        if bundle.is_empty() || bundle.len() > MAX_CALLS_PER_PLAN {
+        if bundle.is_empty() || bundle.len() > MAX_BUNDLE_TXS {
             return Err(LandingError::BadBundleSize);
         }
         encode_body(
@@ -904,7 +925,7 @@ fn parse_u128(v: Option<&serde_json::Value>) -> u128 {
 pub fn parse_call_result(kind: BuilderKind, latency_ms: u64, v: &serde_json::Value) -> CallOutcome {
     let mut first_error = None;
     if let Some(rs) = v.get("results").and_then(|r| r.as_array()) {
-        for r in rs.iter().take(MAX_CALLS_PER_PLAN) {
+        for r in rs.iter().take(MAX_BUNDLE_TXS) {
             let e = r.get("error").or_else(|| r.get("revert")).and_then(|e| e.as_str());
             if let Some(e) = e {
                 first_error = Some(e.chars().take(200).collect::<String>());
@@ -920,5 +941,406 @@ pub fn parse_call_result(kind: BuilderKind, latency_ms: u64, v: &serde_json::Val
         coinbase_diff_wei: parse_u128(v.get("coinbaseDiff")),
         bundle_hash: v.get("bundleHash").and_then(|h| h.as_str()).map(str::to_string),
         first_error,
+    }
+}
+
+
+// --- multi-victim & atomic combo bundle builders -------------------------------------------
+
+/// One candidate [victim, arb] pair for non-conflicting multi-victim bundle packing.
+#[derive(Clone, Debug)]
+pub struct MultiVictimPair {
+    pub victim_hash: B256,
+    pub victim_raw: Bytes,
+    pub arb_tx: SignedTx,
+    pub touched_pools: Vec<Address>,
+    pub estimated_net_profit_wei: u128,
+}
+
+/// Output of [MultiVictimBundleBuilder::pack]: an atomic bundle containing up to 4 disjoint
+/// [victim, arb] pairs along with explicit searcher vs victim tx manifests.
+#[derive(Clone, Debug)]
+pub struct MultiVictimBundlePlan {
+    pub bundle: BundleRequest,
+    pub packed_pairs: usize,
+    pub skipped_conflicts: usize,
+    pub total_net_profit_wei: u128,
+    pub victim_tx_hashes: Vec<B256>,
+    pub searcher_tx_hashes: Vec<B256>,
+    pub touched_pools: Vec<Address>,
+}
+
+/// Packs up to [MAX_MULTI_VICTIM_PAIRS] (4) non-conflicting [victim, arb] pairs into a single
+/// [BundleRequest] (up to 8 transactions) sorted by descending estimated net profit.
+pub struct MultiVictimBundleBuilder;
+
+impl MultiVictimBundleBuilder {
+    pub fn pack(
+        target_block: u64,
+        candidates: &[MultiVictimPair],
+        replacement_uuid: Option<String>,
+    ) -> Result<MultiVictimBundlePlan, LandingError> {
+        if candidates.is_empty() {
+            return Err(LandingError::BadBundleSize);
+        }
+        let mut order: Vec<usize> = (0..candidates.len()).collect();
+        order.sort_by(|&a, &b| {
+            candidates[b]
+                .estimated_net_profit_wei
+                .cmp(&candidates[a].estimated_net_profit_wei)
+        });
+
+        let mut bundle = BundleRequest::new(target_block);
+        if let Some(uuid) = replacement_uuid {
+            bundle = bundle.with_replacement_uuid(uuid);
+        }
+        let mut used_pools: Vec<Address> = Vec::with_capacity(16);
+        let mut used_victims: Vec<B256> = Vec::with_capacity(MAX_MULTI_VICTIM_PAIRS);
+        let mut searcher_hashes: Vec<B256> = Vec::with_capacity(MAX_MULTI_VICTIM_PAIRS);
+        let mut packed_pairs = 0usize;
+        let mut skipped_conflicts = 0usize;
+        let mut total_net_profit_wei = 0u128;
+
+        for idx in order {
+            if packed_pairs >= MAX_MULTI_VICTIM_PAIRS {
+                break;
+            }
+            let pair = &candidates[idx];
+            if pair.victim_hash == B256::ZERO || pair.victim_raw.is_empty() {
+                skipped_conflicts += 1;
+                continue;
+            }
+            if used_victims.contains(&pair.victim_hash) {
+                skipped_conflicts += 1;
+                continue;
+            }
+            let conflicts = pair
+                .touched_pools
+                .iter()
+                .any(|p| *p != Address::ZERO && used_pools.contains(p));
+            if conflicts {
+                skipped_conflicts += 1;
+                continue;
+            }
+            bundle.push_raw(pair.victim_hash, &pair.victim_raw)?;
+            bundle.push(&pair.arb_tx)?;
+            for &p in &pair.touched_pools {
+                if p != Address::ZERO && !used_pools.contains(&p) {
+                    used_pools.push(p);
+                }
+            }
+            used_victims.push(pair.victim_hash);
+            searcher_hashes.push(pair.arb_tx.hash);
+            total_net_profit_wei = total_net_profit_wei.saturating_add(pair.estimated_net_profit_wei);
+            packed_pairs += 1;
+        }
+
+        if packed_pairs == 0 {
+            return Err(LandingError::BadBundleSize);
+        }
+
+        Ok(MultiVictimBundlePlan {
+            bundle,
+            packed_pairs,
+            skipped_conflicts,
+            total_net_profit_wei,
+            victim_tx_hashes: used_victims,
+            searcher_tx_hashes: searcher_hashes,
+            touched_pools: used_pools,
+        })
+    }
+}
+
+/// Atomic combo bundle plan for [oracle_tx, liquidate_tx, post_liq_backrun_tx] OEV execution.
+#[derive(Clone, Debug)]
+pub struct ComboBundlePlan {
+    pub bundle: BundleRequest,
+    pub oracle_tx_hash: B256,
+    pub liquidate_tx_hash: B256,
+    pub post_liq_backrun_tx_hash: Option<B256>,
+    pub searcher_tx_hashes: Vec<B256>,
+}
+
+/// Builds atomic [oracle_tx, liquidate_tx, post_liq_backrun_tx] combo bundles.
+pub struct ComboBundleBuilder;
+
+impl ComboBundleBuilder {
+    pub fn build_oracle_liq_backrun(
+        target_block: u64,
+        oracle_hash: B256,
+        oracle_raw: &[u8],
+        liquidate_tx: &SignedTx,
+        post_liq_backrun_tx: Option<&SignedTx>,
+        replacement_uuid: Option<String>,
+    ) -> Result<ComboBundlePlan, LandingError> {
+        if oracle_hash == B256::ZERO || oracle_raw.is_empty() {
+            return Err(LandingError::BadTx("oracle tx hash or raw bytes empty"));
+        }
+        let mut bundle = BundleRequest::new(target_block);
+        if let Some(uuid) = replacement_uuid {
+            bundle = bundle.with_replacement_uuid(uuid);
+        }
+        bundle.push_raw(oracle_hash, oracle_raw)?;
+        bundle.push(liquidate_tx)?;
+        let mut searcher_tx_hashes = vec![liquidate_tx.hash];
+        let mut backrun_hash = None;
+        if let Some(backrun) = post_liq_backrun_tx {
+            bundle.push(backrun)?;
+            searcher_tx_hashes.push(backrun.hash);
+            backrun_hash = Some(backrun.hash);
+        }
+        Ok(ComboBundlePlan {
+            bundle,
+            oracle_tx_hash: oracle_hash,
+            liquidate_tx_hash: liquidate_tx.hash,
+            post_liq_backrun_tx_hash: backrun_hash,
+            searcher_tx_hashes,
+        })
+    }
+}
+
+// --- mid-slot replacementUuid bid escalation helper ----------------------------------------
+
+/// Configuration for mid-slot atomic replacementUuid bid escalation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EscalationConfig {
+    pub start_elapsed_ms: u64,
+    pub min_interval_ms: u64,
+    pub step_bps: u16,
+    pub frontier_epsilon_bps: u16,
+    pub max_escalations: u8,
+    pub max_bid_bps: u16,
+    pub min_margin_bps: u16,
+}
+
+impl Default for EscalationConfig {
+    fn default() -> Self {
+        Self {
+            start_elapsed_ms: MID_SLOT_ESCALATION_MS,
+            min_interval_ms: 600,
+            step_bps: 75,
+            frontier_epsilon_bps: 15,
+            max_escalations: MAX_ESCALATIONS_PER_SLOT,
+            max_bid_bps: 9_975,
+            min_margin_bps: 10,
+        }
+    }
+}
+
+/// Decision returned by [MidSlotEscalator::evaluate].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EscalationDecision {
+    Hold,
+    Escalate {
+        replacement_uuid: String,
+        target_block: u64,
+        prev_bid_bps: u16,
+        next_bid_bps: u16,
+        step_index: u8,
+    },
+    CapReached,
+}
+
+/// Stateful per-bundle mid-slot bid escalator driven by replacementUuid.
+#[derive(Clone, Debug)]
+pub struct MidSlotEscalator {
+    pub replacement_uuid: String,
+    pub target_block: u64,
+    pub current_bid_bps: u16,
+    pub escalations_sent: u8,
+    pub last_escalated_ms: Option<u64>,
+    pub cfg: EscalationConfig,
+}
+
+impl MidSlotEscalator {
+    pub fn new(
+        replacement_uuid: String,
+        target_block: u64,
+        initial_bid_bps: u16,
+        cfg: EscalationConfig,
+    ) -> Self {
+        assert!(!replacement_uuid.is_empty(), "replacement_uuid must not be empty");
+        assert!(target_block > 0, "target_block must be positive");
+        Self {
+            replacement_uuid,
+            target_block,
+            current_bid_bps: initial_bid_bps,
+            escalations_sent: 0,
+            last_escalated_ms: None,
+            cfg,
+        }
+    }
+
+    pub fn evaluate(
+        &mut self,
+        slot_elapsed_ms: u64,
+        still_pending: bool,
+        rival_frontier_bps: u16,
+        gross_profit_wei: u128,
+        gas_cost_wei: u128,
+    ) -> EscalationDecision {
+        if !still_pending || slot_elapsed_ms < self.cfg.start_elapsed_ms {
+            return EscalationDecision::Hold;
+        }
+        if gross_profit_wei <= gas_cost_wei {
+            return EscalationDecision::CapReached;
+        }
+        let max_steps = self.cfg.max_escalations.min(MAX_ESCALATIONS_PER_SLOT);
+        if self.escalations_sent >= max_steps {
+            return EscalationDecision::CapReached;
+        }
+        if let Some(last_ms) = self.last_escalated_ms
+            && slot_elapsed_ms.saturating_sub(last_ms) < self.cfg.min_interval_ms
+        {
+            return EscalationDecision::Hold;
+        }
+
+        let surplus = gross_profit_wei - gas_cost_wei;
+        let min_margin = self.cfg.min_margin_bps.max(5);
+        let max_surplus_share_bps = 10_000u16.saturating_sub(min_margin);
+        let max_bid_wei = surplus.saturating_mul(max_surplus_share_bps as u128) / 10_000;
+        let max_feasible_gross_bps = max_bid_wei
+            .saturating_mul(10_000)
+            .checked_div(gross_profit_wei)
+            .unwrap_or(0)
+            .min(self.cfg.max_bid_bps.min(9_975) as u128) as u16;
+
+        if max_feasible_gross_bps <= self.current_bid_bps {
+            return EscalationDecision::CapReached;
+        }
+
+        let rival_wei = surplus
+            .saturating_mul(rival_frontier_bps.saturating_add(self.cfg.frontier_epsilon_bps).min(9_995) as u128)
+            / 10_000;
+        let frontier_gross_bps = rival_wei
+            .saturating_mul(10_000)
+            .checked_div(gross_profit_wei)
+            .unwrap_or(0)
+            .min(max_feasible_gross_bps as u128) as u16;
+
+        let stepped = self.current_bid_bps.saturating_add(self.cfg.step_bps);
+        let next_bid_bps = stepped.max(frontier_gross_bps).min(max_feasible_gross_bps);
+        if next_bid_bps <= self.current_bid_bps {
+            return EscalationDecision::CapReached;
+        }
+
+        let check_bid = gross_profit_wei.saturating_mul(next_bid_bps as u128) / 10_000;
+        if check_bid.saturating_add(gas_cost_wei) >= gross_profit_wei {
+            return EscalationDecision::CapReached;
+        }
+
+        let prev_bid_bps = self.current_bid_bps;
+        self.current_bid_bps = next_bid_bps;
+        self.escalations_sent = self.escalations_sent.saturating_add(1);
+        self.last_escalated_ms = Some(slot_elapsed_ms);
+
+        EscalationDecision::Escalate {
+            replacement_uuid: self.replacement_uuid.clone(),
+            target_block: self.target_block,
+            prev_bid_bps,
+            next_bid_bps,
+            step_index: self.escalations_sent,
+        }
+    }
+}
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+    use alloy_primitives::address;
+
+    fn dummy_signed(byte: u8) -> SignedTx {
+        SignedTx {
+            hash: B256::repeat_byte(byte),
+            raw: Bytes::from(vec![0x02, 0xf8, 0x01, byte]),
+            gas_limit: 200_000,
+        }
+    }
+
+    #[test]
+    fn buildernet_eu_and_mev_blocker_endpoints_are_wired() {
+        assert_eq!(BuilderKind::BuilderNetEu.default_url(), Some("https://direct-eu.buildernet.org"));
+        assert_eq!(BuilderKind::MevBlocker.default_url(), Some("https://rpc.mevblocker.io"));
+        let all = BuilderSet::fanout_all();
+        assert_eq!(all.len(), 12);
+        assert!(all.iter().any(|e| e.kind == BuilderKind::BuilderNetEu && e.url == BUILDERNET_EU_URL));
+        assert!(all.iter().any(|e| e.kind == BuilderKind::MevBlocker && e.url == MEV_BLOCKER_URL));
+        let cli = BuilderSet::from_cli("titan,buildernet-eu,mevblocker").unwrap();
+        assert_eq!(cli.len(), 3);
+    }
+
+    #[test]
+    fn multi_victim_builder_packs_up_to_4_disjoint_pairs_and_skips_conflicts() {
+        let p1 = address!("0x1000000000000000000000000000000000000001");
+        let p2 = address!("0x2000000000000000000000000000000000000002");
+        let p3 = address!("0x3000000000000000000000000000000000000003");
+        let p4 = address!("0x4000000000000000000000000000000000000004");
+        let p5 = address!("0x5000000000000000000000000000000000000005");
+
+        let candidates = vec![
+            MultiVictimPair { victim_hash: B256::repeat_byte(0x01), victim_raw: Bytes::from_static(&[0x02, 0x01]), arb_tx: dummy_signed(0x11), touched_pools: vec![p1], estimated_net_profit_wei: 500 },
+            MultiVictimPair { victim_hash: B256::repeat_byte(0x02), victim_raw: Bytes::from_static(&[0x02, 0x02]), arb_tx: dummy_signed(0x12), touched_pools: vec![p2], estimated_net_profit_wei: 800 },
+            MultiVictimPair { victim_hash: B256::repeat_byte(0x03), victim_raw: Bytes::from_static(&[0x02, 0x03]), arb_tx: dummy_signed(0x13), touched_pools: vec![p2], estimated_net_profit_wei: 900 },
+            MultiVictimPair { victim_hash: B256::repeat_byte(0x04), victim_raw: Bytes::from_static(&[0x02, 0x04]), arb_tx: dummy_signed(0x14), touched_pools: vec![p3], estimated_net_profit_wei: 700 },
+            MultiVictimPair { victim_hash: B256::repeat_byte(0x05), victim_raw: Bytes::from_static(&[0x02, 0x05]), arb_tx: dummy_signed(0x15), touched_pools: vec![p4], estimated_net_profit_wei: 600 },
+            MultiVictimPair { victim_hash: B256::repeat_byte(0x06), victim_raw: Bytes::from_static(&[0x02, 0x06]), arb_tx: dummy_signed(0x16), touched_pools: vec![p5], estimated_net_profit_wei: 100 },
+        ];
+
+        let plan = MultiVictimBundleBuilder::pack(26_600_999, &candidates, Some("mv-uuid-1".to_string())).unwrap();
+        assert_eq!(plan.packed_pairs, 4);
+        assert_eq!(plan.skipped_conflicts, 1);
+        assert_eq!(plan.bundle.len(), 8);
+        assert_eq!(plan.total_net_profit_wei, 900 + 700 + 600 + 500);
+        assert_eq!(plan.bundle.replacement_uuid.as_deref(), Some("mv-uuid-1"));
+        assert!(LandingClient::send_body(&plan.bundle).is_ok());
+    }
+
+    #[test]
+    fn combo_builder_packs_oracle_liquidate_backrun_atomically() {
+        let liq = dummy_signed(0x21);
+        let backrun = dummy_signed(0x22);
+        let combo = ComboBundleBuilder::build_oracle_liq_backrun(
+            26_601_000,
+            B256::repeat_byte(0xaa),
+            &[0x02, 0xaa, 0xbb],
+            &liq,
+            Some(&backrun),
+            Some("combo-uuid-1".to_string()),
+        )
+        .unwrap();
+        assert_eq!(combo.bundle.len(), 3);
+        assert_eq!(combo.bundle.tx_hashes()[0], B256::repeat_byte(0xaa));
+        assert_eq!(combo.bundle.tx_hashes()[1], liq.hash);
+        assert_eq!(combo.bundle.tx_hashes()[2], backrun.hash);
+        assert_eq!(combo.searcher_tx_hashes, vec![liq.hash, backrun.hash]);
+        assert!(LandingClient::send_body(&combo.bundle).is_ok());
+    }
+
+    #[test]
+    fn mid_slot_escalator_triggers_at_9200ms_and_respects_margin() {
+        let mut esc = MidSlotEscalator::new(
+            "slot-uuid-42".to_string(),
+            26_601_001,
+            9_200,
+            EscalationConfig::default(),
+        );
+        let gross = 100_000_000_000_000_000u128;
+        let gas = 200_000_000_000_000u128;
+
+        assert_eq!(esc.evaluate(8_900, true, 9_650, gross, gas), EscalationDecision::Hold);
+        let d1 = esc.evaluate(9_200, true, 9_650, gross, gas);
+        match d1 {
+            EscalationDecision::Escalate { replacement_uuid, prev_bid_bps, next_bid_bps, step_index, .. } => {
+                assert_eq!(replacement_uuid, "slot-uuid-42");
+                assert_eq!(prev_bid_bps, 9_200);
+                assert!(next_bid_bps > 9_600 && next_bid_bps <= 9_975);
+                assert_eq!(step_index, 1);
+            }
+            other => panic!("expected Escalate, got {other:?}"),
+        }
+        assert_eq!(esc.evaluate(9_400, true, 9_850, gross, gas), EscalationDecision::Hold);
+        let d2 = esc.evaluate(9_900, true, 9_920, gross, gas);
+        assert!(matches!(d2, EscalationDecision::Escalate { step_index: 2, .. }));
+        assert_eq!(esc.evaluate(10_600, false, 9_950, gross, gas), EscalationDecision::Hold);
     }
 }

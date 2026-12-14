@@ -1,11 +1,208 @@
-//! Calldata encoding for FlashArbHL.execute() & executeCoreWriter() on HyperEVM chain 999.
-//! Supports full L1Read guards (0x0807 oraclePx, 0x0808 spotPx, 0x0809 blockNum, 0x080e bbo),
-//! HIP-3 CoreWriter v1 perp orders & USD class transfers, and HIP-1 system-address bridge steps.
+//! Calldata encoding for FlashArbHL (execute, executeFlash, executeCoreWriter, executeSwapAndSpotSend)
+//! and shared canonical 1 + 65*N packed swap step encoding used identically by BOTH
+//! FlashLiquidatorHL (swapPlan) and FlashArbHL.executeSwapAndSpotSend (packedSteps).
 
 use crate::limits::MAX_STEPS_PER_TX;
 use crate::types::*;
 use alloy_primitives::{Address, Bytes, U256};
 use alloy_sol_types::{SolCall, sol};
+
+/// Maximum steps permitted in the canonical 1 + 65*N packed step format.
+pub const MAX_PACKED_STEPS: usize = 8;
+/// Fixed byte size per packed step record.
+pub const PACKED_STEP_BYTES: usize = 65;
+
+/// FlashArbHL Step.kind constants (backwards-compatible with execute / executeFlash).
+pub const STEP_KIND_V2: u8 = 0;
+pub const STEP_KIND_V3: u8 = 1;
+pub const STEP_KIND_ALGEBRA_V3: u8 = 2;
+pub const STEP_KIND_SOLIDLY: u8 = 3;
+pub const STEP_KIND_ERC4626: u8 = 4;
+pub const STEP_KIND_CORE_WRITER: u8 = 5;
+/// Kind 6: Hip1Bridge if tokenIn == tokenOut, else CustomPMM (0xB9fA / 0xeD2E / generic ILadderPool.swapExactIn).
+pub const STEP_KIND_CUSTOM_PMM: u8 = 6;
+/// Kind 7: Legacy Quoted LadderPool if pool is 0xeD2E / 0xB9fA, else ValantisSTEX.
+pub const STEP_KIND_VALANTIS_STEX: u8 = 7;
+/// Kind 8: Legacy WooPP if pool is 0x5520..., else BalancerV3 (direct Vault 0xbA13... unlock).
+pub const STEP_KIND_BALANCER_V3: u8 = 8;
+/// Kind 9: Explicit WooPP alias (any pool address).
+pub const STEP_KIND_WOOFI_EXPLICIT: u8 = 9;
+
+/// Canonical packed step kind enum matching FlashLiquidatorHL & FlashArbHL.executeSwapAndSpotSend byte-for-byte.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackedStepKind {
+    /// 0 = UniV2 / HyperSwap V2
+    UniV2 = 0,
+    /// 1 = UniV3 / CL (HyperSwap/PRJX/Hybra/Kitten/Ramses/Laminar/Gliquid/Nest/PancakeV3)
+    UniV3 = 1,
+    /// 2 = AlgebraV3
+    AlgebraV3 = 2,
+    /// 3 = Solidly (volatile if (flags & 0x02) == 0, stable if (flags & 0x02) != 0)
+    Solidly = 3,
+    /// 4 = ERC4626 (redeem if (flags & 0x01) == 0, deposit if (flags & 0x01) != 0)
+    Erc4626 = 4,
+    /// 5 = WOOFi (IWooPP.swap)
+    WooFi = 5,
+    /// 6 = CustomPMM (0xB9fA / 0xeD2E / generic ILadderPool.swapExactIn)
+    CustomPmm = 6,
+    /// 7 = ValantisSTEX (ISovereignPool.swap)
+    ValantisStex = 7,
+    /// 8 = BalancerV3 (direct Vault 0xbA13... unlock)
+    BalancerV3 = 8,
+}
+
+impl PackedStepKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::UniV2),
+            1 => Some(Self::UniV3),
+            2 => Some(Self::AlgebraV3),
+            3 => Some(Self::Solidly),
+            4 => Some(Self::Erc4626),
+            5 => Some(Self::WooFi),
+            6 => Some(Self::CustomPmm),
+            7 => Some(Self::ValantisStex),
+            8 => Some(Self::BalancerV3),
+            _ => None,
+        }
+    }
+}
+
+/// Bitmask flags inside byte [61] of each 65-byte packed step record.
+pub const PACKED_FLAG_ZERO_FOR_ONE: u8 = 0x01;
+pub const PACKED_FLAG_ERC4626_DEPOSIT: u8 = 0x01;
+pub const PACKED_FLAG_SOLIDLY_STABLE: u8 = 0x02;
+
+/// Single swap step in the shared canonical 1 + 65*N packed format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackedSwapStep {
+    pub kind: PackedStepKind,
+    pub pool: Address,
+    pub token_in: Address,
+    pub token_out: Address,
+    pub zero_for_one: bool,
+    pub is_stable: bool,
+    pub fee_ppm: u32,
+}
+
+impl PackedSwapStep {
+    pub fn flags(&self) -> u8 {
+        let mut f = 0u8;
+        if self.zero_for_one {
+            f |= PACKED_FLAG_ZERO_FOR_ONE;
+        }
+        if self.is_stable {
+            f |= PACKED_FLAG_SOLIDLY_STABLE;
+        }
+        f
+    }
+
+    pub fn v3(pool: Address, token_in: Address, token_out: Address, zero_for_one: bool, fee_ppm: u32) -> Self {
+        Self { kind: PackedStepKind::UniV3, pool, token_in, token_out, zero_for_one, is_stable: false, fee_ppm }
+    }
+
+    pub fn algebra(pool: Address, token_in: Address, token_out: Address, zero_for_one: bool, fee_ppm: u32) -> Self {
+        Self { kind: PackedStepKind::AlgebraV3, pool, token_in, token_out, zero_for_one, is_stable: false, fee_ppm }
+    }
+
+    pub fn v2(pool: Address, token_in: Address, token_out: Address, zero_for_one: bool, fee_ppm: u32) -> Self {
+        Self { kind: PackedStepKind::UniV2, pool, token_in, token_out, zero_for_one, is_stable: false, fee_ppm }
+    }
+
+    pub fn solidly(pool: Address, token_in: Address, token_out: Address, zero_for_one: bool, is_stable: bool, fee_ppm: u32) -> Self {
+        Self { kind: PackedStepKind::Solidly, pool, token_in, token_out, zero_for_one, is_stable, fee_ppm }
+    }
+
+    pub fn erc4626_redeem(vault: Address, share_token: Address, asset_token: Address) -> Self {
+        Self { kind: PackedStepKind::Erc4626, pool: vault, token_in: share_token, token_out: asset_token, zero_for_one: false, is_stable: false, fee_ppm: 0 }
+    }
+
+    pub fn erc4626_deposit(vault: Address, asset_token: Address, share_token: Address) -> Self {
+        Self { kind: PackedStepKind::Erc4626, pool: vault, token_in: asset_token, token_out: share_token, zero_for_one: true, is_stable: false, fee_ppm: 0 }
+    }
+
+    pub fn custom_pmm(pool: Address, token_in: Address, token_out: Address) -> Self {
+        Self { kind: PackedStepKind::CustomPmm, pool, token_in, token_out, zero_for_one: true, is_stable: false, fee_ppm: 0 }
+    }
+
+    pub fn woofi(pool: Address, token_in: Address, token_out: Address) -> Self {
+        Self { kind: PackedStepKind::WooFi, pool, token_in, token_out, zero_for_one: true, is_stable: false, fee_ppm: 0 }
+    }
+
+    pub fn valantis_stex(pool: Address, token_in: Address, token_out: Address, zero_for_one: bool) -> Self {
+        Self { kind: PackedStepKind::ValantisStex, pool, token_in, token_out, zero_for_one, is_stable: false, fee_ppm: 0 }
+    }
+
+    pub fn balancer_v3(pool: Address, token_in: Address, token_out: Address) -> Self {
+        Self { kind: PackedStepKind::BalancerV3, pool, token_in, token_out, zero_for_one: true, is_stable: false, fee_ppm: 0 }
+    }
+}
+
+/// Encode steps into the canonical 1 + 65*N packed format:
+/// - empty slice => empty Bytes (valid no-op when collateral == debt)
+/// - 1..=8 steps => [numSteps: u8] followed by N * 65-byte records:
+///   [kind: u8][pool: 20B][tokenIn: 20B][tokenOut: 20B][flags: u8][fee: 3B BE]
+pub fn encode_packed_steps(steps: &[PackedSwapStep]) -> Result<Bytes, String> {
+    if steps.is_empty() {
+        return Ok(Bytes::new());
+    }
+    if steps.len() > MAX_PACKED_STEPS {
+        return Err(format!("too many packed steps: {} > {MAX_PACKED_STEPS}", steps.len()));
+    }
+    let mut out = Vec::with_capacity(1 + steps.len() * PACKED_STEP_BYTES);
+    out.push(steps.len() as u8);
+    for s in steps {
+        if s.fee_ppm > 0x00FF_FFFF {
+            return Err(format!("packed step fee exceeds uint24: {}", s.fee_ppm));
+        }
+        out.push(s.kind as u8);
+        out.extend_from_slice(s.pool.as_slice());
+        out.extend_from_slice(s.token_in.as_slice());
+        out.extend_from_slice(s.token_out.as_slice());
+        out.push(s.flags());
+        let fee_be = s.fee_ppm.to_be_bytes();
+        out.extend_from_slice(&fee_be[1..4]); // 3-byte big-endian uint24
+    }
+    debug_assert_eq!(out.len(), 1 + steps.len() * PACKED_STEP_BYTES);
+    Ok(Bytes::from(out))
+}
+
+/// Decode canonical 1 + 65*N packed swap steps back into `Vec<PackedSwapStep>`.
+pub fn decode_packed_steps(raw: &[u8]) -> Result<Vec<PackedSwapStep>, String> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n = raw[0] as usize;
+    if n == 0 || n > MAX_PACKED_STEPS {
+        return Err(format!("invalid packed step count: {n}"));
+    }
+    let expected = 1 + n * PACKED_STEP_BYTES;
+    if raw.len() != expected {
+        return Err(format!("invalid packed steps length: {} != {expected}", raw.len()));
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let off = 1 + i * PACKED_STEP_BYTES;
+        let kind = PackedStepKind::from_u8(raw[off])
+            .ok_or_else(|| format!("unknown packed step kind: {}", raw[off]))?;
+        let pool = Address::from_slice(&raw[off + 1..off + 21]);
+        let token_in = Address::from_slice(&raw[off + 21..off + 41]);
+        let token_out = Address::from_slice(&raw[off + 41..off + 61]);
+        let flags = raw[off + 61];
+        let fee_ppm = u32::from_be_bytes([0, raw[off + 62], raw[off + 63], raw[off + 64]]);
+        out.push(PackedSwapStep {
+            kind,
+            pool,
+            token_in,
+            token_out,
+            zero_for_one: (flags & PACKED_FLAG_ZERO_FOR_ONE) != 0,
+            is_stable: (flags & PACKED_FLAG_SOLIDLY_STABLE) != 0,
+            fee_ppm,
+        });
+    }
+    Ok(out)
+}
 
 sol! {
     struct StepABI {
@@ -57,6 +254,16 @@ sol! {
         bytes[] rawActions
     ) external;
 
+    /// Atomic HyperEVM DEX swap(s) + CoreWriter (0x3333...3333) action=6 (SpotSend) in one tx.
+    function executeSwapAndSpotSend(
+        bytes packedSteps,
+        address tokenIn,
+        uint256 amountIn,
+        address l1Destination,
+        uint64 hlTokenId,
+        uint64 spotSendWei
+    ) external returns (uint256 amountOut);
+
     function rescue(address token, address to, uint256 amount) external;
 
     error NotOwner();
@@ -81,6 +288,27 @@ sol! {
     function pancakeV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes data) external;
     function algebraSwapCallback(int256 amount0Delta, int256 amount1Delta, bytes data) external;
     function uniswapV2Call(address sender, uint256 amount0, uint256 amount1, bytes data) external;
+}
+
+/// Encode FlashArbHL.executeSwapAndSpotSend(...) calldata.
+pub fn encode_execute_swap_and_spot_send(
+    steps: &[PackedSwapStep],
+    token_in: Address,
+    amount_in: U256,
+    l1_destination: Address,
+    hl_token_id: u64,
+    spot_send_wei: u64,
+) -> Result<Bytes, String> {
+    let packed = encode_packed_steps(steps)?;
+    let call = executeSwapAndSpotSendCall {
+        packedSteps: packed,
+        tokenIn: token_in,
+        amountIn: amount_in,
+        l1Destination: l1_destination,
+        hlTokenId: hl_token_id,
+        spotSendWei: spot_send_wei,
+    };
+    Ok(Bytes::from(call.abi_encode()))
 }
 
 /// Full L1Read guard configuration across all 4 HyperEVM L1Read precompiles.
@@ -202,6 +430,20 @@ pub fn step_gas(kind: VenueKind) -> u32 {
     }
 }
 
+/// Gas estimate per packed step kind (for FlashLiquidatorHL / executeSwapAndSpotSend).
+pub const fn packed_step_gas(kind: PackedStepKind) -> u32 {
+    match kind {
+        PackedStepKind::UniV2 => 95_000,
+        PackedStepKind::UniV3 => 120_000,
+        PackedStepKind::AlgebraV3 => 130_000,
+        PackedStepKind::Solidly => 105_000,
+        PackedStepKind::Erc4626 => 85_000,
+        PackedStepKind::WooFi => 150_000,
+        PackedStepKind::CustomPmm => 155_000,
+        PackedStepKind::ValantisStex => 165_000,
+        PackedStepKind::BalancerV3 => 185_000,
+    }
+}
 
 /// Verified HyperEVM (chain 999) Morpho Blue singleton (0 bps flash loan).
 pub const MORPHO_BLUE_ADDR: Address = alloy_primitives::address!("0x68e37dE8d93d3496ae143F2E900490f6280C57cD");
@@ -248,11 +490,7 @@ pub struct FlashLiquidity {
     pub hyperlend_available: U256,
 }
 
-/// Zero-alloc optimal flash-loan source selector:
-/// 1) CallbackV3 / CallbackV2 (0 bps, lowest gas) for pure EVM >=2-step cycles starting on V3/Algebra/V2.
-/// 2) MorphoBlue (0 bps, ~$33M+ liquidity) for any route needing upfront capital.
-/// 3) HyperLend (4 bps, ~$28M+ liquidity incl. 758 UETH) when Morpho lacks depth.
-/// 4) SelfFunded fallback.
+/// Zero-alloc optimal flash-loan source selector.
 pub fn select_flash_source(
     first_step_kind: VenueKind,
     step_count: usize,
@@ -340,6 +578,7 @@ pub const BASE_GAS: u64 = 80_000;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::addrs;
 
     #[test]
     fn encode_execute_roundtrip() {
@@ -348,6 +587,64 @@ mod tests {
         ];
         let cd = encode_execute(Address::ZERO, U256::from(1000u64), U256::from(1u64), false, 0, 0, 0, &steps);
         assert!(cd.len() > 64);
+    }
+
+    #[test]
+    fn packed_steps_canonical_layout_and_roundtrip() {
+        // Empty => empty bytes (no-op)
+        let empty = encode_packed_steps(&[]).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(decode_packed_steps(&empty).unwrap().len(), 0);
+
+        // Multi-venue steps covering V3, ERC4626 redeem, Solidly stable, CustomPMM, ValantisSTEX, BalancerV3
+        let steps = vec![
+            PackedSwapStep::erc4626_redeem(Address::with_last_byte(0x11), Address::with_last_byte(0x12), addrs::WHYPE),
+            PackedSwapStep::v3(Address::with_last_byte(0x21), addrs::WHYPE, addrs::USDC, true, 500),
+            PackedSwapStep::solidly(Address::with_last_byte(0x31), addrs::USDC, addrs::USDT0, true, true, 200),
+            PackedSwapStep::custom_pmm(crate::venues::oracle::HYPE_USDT, addrs::USDT0, addrs::WHYPE),
+            PackedSwapStep::valantis_stex(Address::with_last_byte(0x71), addrs::WHYPE, addrs::UETH, false),
+            PackedSwapStep::balancer_v3(Address::with_last_byte(0x81), addrs::UETH, addrs::USDC),
+        ];
+        let raw = encode_packed_steps(&steps).unwrap();
+        assert_eq!(raw.len(), 1 + 6 * 65);
+        assert_eq!(raw[0], 6);
+        // Verify exact offsets of step 2 (Solidly stable, flags = 0x03, fee = 200 = 0x0000c8)
+        let off2 = 1 + 2 * 65;
+        assert_eq!(raw[off2], PackedStepKind::Solidly as u8);
+        assert_eq!(raw[off2 + 61], PACKED_FLAG_ZERO_FOR_ONE | PACKED_FLAG_SOLIDLY_STABLE);
+        assert_eq!(&raw[off2 + 62..off2 + 65], &[0x00, 0x00, 0xc8]);
+
+        let decoded = decode_packed_steps(&raw).unwrap();
+        assert_eq!(decoded, steps);
+
+        // Reject > 8 steps
+        let nine = vec![steps[0]; 9];
+        assert!(encode_packed_steps(&nine).is_err());
+    }
+
+    #[test]
+    fn execute_swap_and_spot_send_calldata_roundtrip() {
+        let steps = vec![
+            PackedSwapStep::custom_pmm(crate::venues::oracle::HYPE_USDC, addrs::USDC, addrs::WHYPE),
+        ];
+        let l1_dest = Address::with_last_byte(0xAB);
+        let cd = encode_execute_swap_and_spot_send(
+            &steps,
+            addrs::USDC,
+            U256::from(500_000_000u64),
+            l1_dest,
+            150,
+            10_000_000_000u64,
+        )
+        .unwrap();
+        assert_eq!(&cd[..4], &executeSwapAndSpotSendCall::SELECTOR);
+        let dec = executeSwapAndSpotSendCall::abi_decode(&cd).unwrap();
+        assert_eq!(dec.tokenIn, addrs::USDC);
+        assert_eq!(dec.amountIn, U256::from(500_000_000u64));
+        assert_eq!(dec.l1Destination, l1_dest);
+        assert_eq!(dec.hlTokenId, 150);
+        assert_eq!(dec.spotSendWei, 10_000_000_000u64);
+        assert_eq!(decode_packed_steps(&dec.packedSteps).unwrap(), steps);
     }
 
     #[test]

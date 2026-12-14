@@ -301,6 +301,9 @@ pub fn quote_f64(pool: &PoolEntry, edge: &Edge, x: f64) -> f64 {
         PoolData::Erc4626(s) => erc4626_out_f64(s, edge.zero_for_one, x),
         PoolData::LitePsm(s) => u256_to_f64(crate::venues::psm::quote(s, edge.zero_for_one, f64_to_u256(x))),
         PoolData::FluidDex(s) => u256_to_f64(crate::venues::fluid::quote(s, edge.zero_for_one, f64_to_u256(x))),
+        PoolData::Ekubo(s) => u256_to_f64(crate::venues::ekubo::quote(s, edge.zero_for_one, f64_to_u256(x))),
+        PoolData::BalancerV3(s) => u256_to_f64(crate::venues::balancer_v3::quote(s, i, j, f64_to_u256(x))),
+        PoolData::MaverickV2(s) => u256_to_f64(crate::venues::maverick_v2::quote(s, edge.zero_for_one, f64_to_u256(x))),
     }
 }
 
@@ -315,6 +318,9 @@ impl VenueMath for FastVenueMath {
             PoolData::Erc4626(s) => erc4626_out(s, edge.zero_for_one, amount_in),
             PoolData::LitePsm(s) => crate::venues::psm::quote(s, edge.zero_for_one, amount_in),
             PoolData::FluidDex(s) => crate::venues::fluid::quote(s, edge.zero_for_one, amount_in),
+            PoolData::Ekubo(s) => crate::venues::ekubo::quote(s, edge.zero_for_one, amount_in),
+            PoolData::BalancerV3(s) => crate::venues::balancer_v3::quote(s, edge.coin_i as usize, edge.coin_j as usize, amount_in),
+            PoolData::MaverickV2(s) => crate::venues::maverick_v2::quote(s, edge.zero_for_one, amount_in),
             _ => f64_to_u256(quote_f64(pool, edge, u256_to_f64(amount_in))),
         }
     }
@@ -396,6 +402,9 @@ impl VenueMath for FastVenueMath {
                 }
             }
             PoolData::FluidDex(s) => crate::venues::fluid::apply(s, edge.zero_for_one, amount_in, amount_out),
+            PoolData::Ekubo(s) => crate::venues::ekubo::apply(s, edge.zero_for_one, amount_in, amount_out),
+            PoolData::BalancerV3(s) => crate::venues::balancer_v3::apply(s, i, j, amount_in, amount_out),
+            PoolData::MaverickV2(s) => crate::venues::maverick_v2::apply(s, edge.zero_for_one, amount_in, amount_out),
         }
     }
 
@@ -406,6 +415,9 @@ impl VenueMath for FastVenueMath {
         let rate = match &pool.data {
             PoolData::LitePsm(s) => crate::venues::psm::spot_rate(s, edge.zero_for_one),
             PoolData::FluidDex(s) => crate::venues::fluid::spot_rate(s, edge.zero_for_one),
+            PoolData::Ekubo(s) => crate::venues::ekubo::spot_rate(s, edge.zero_for_one),
+            PoolData::BalancerV3(s) => crate::venues::balancer_v3::spot_rate(s, edge.coin_i as usize, edge.coin_j as usize),
+            PoolData::MaverickV2(s) => crate::venues::maverick_v2::spot_rate(s, edge.zero_for_one),
             PoolData::UniV2(s) => {
                 let (rin, rout) = if edge.zero_for_one { (s.reserve0, s.reserve1) } else { (s.reserve1, s.reserve0) };
                 if rin == 0 || rout == 0 {

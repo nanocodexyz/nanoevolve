@@ -10,7 +10,7 @@
 //! I/O in dry-run mode.
 
 use crate::graph::{Edge, PoolGraph};
-use crate::landing::safety::{GuardDenial, SafetyGuard, SendPermit};
+use crate::landing::safety::{BundleIntent, GuardDenial, SafetyGuard, SendPermit, SimVerification};
 use crate::landing::titan::{FlashbotsAuth, LandingError, SignedTx};
 use crate::limits::{MAX_CALLS_PER_PLAN, MAX_STEPS_PER_TX, addrs};
 use crate::state::updater::{GraphUpdater, UpdateResult, topics};
@@ -47,11 +47,51 @@ pub const MEV_SHARE_SEND_TIMEOUT_MS: u64 = 2_500;
 /// Builders requested via MEV-Share privacy hints.
 pub const MEV_SHARE_BUILDERS: &[&str] = &[
     "flashbots",
-    "beaverbuild.org",
-    "rsync",
-    "Titan",
+    "titan",
+    "buildernet",
     "quasar",
-    "f1b.io",
+    "beaverbuild",
+    "eureka",
+    "btcs",
+    "bombora",
+];
+
+/// Chainlink OCR2/SVR DualAggregator transmit & forward selectors for OEV auctions.
+pub const CHAINLINK_SVR_SELECTORS: &[[u8; 4]] = &[
+    [0x6f, 0xad, 0xcf, 0x72], // transmit(bytes32[3],bytes,bytes32[],bytes32[],bytes32) — OCR2 / Chainlink SVR DualAggregator
+    [0xc9, 0x80, 0x75, 0x39], // transmit(bytes,bytes32[],bytes32[],bytes32) — OCR1
+    [0x9b, 0x4d, 0x5a, 0x34], // transmitSecondary(...) — SVR DualAggregator secondary feed
+    [0x6d, 0x90, 0x22, 0x03], // forward(address,bytes) — Chainlink SVR forwarder
+];
+
+/// Known DEX/aggregator swap & bundler selectors observed on redacted MEV-Share hints.
+pub const KNOWN_SWAP_SELECTORS: &[[u8; 4]] = &[
+    [0x35, 0x93, 0x56, 0x4c], // Uniswap Universal Router execute(bytes,bytes[],uint256)
+    [0x24, 0x85, 0x6b, 0xc3], // Uniswap Universal Router execute(bytes,bytes[])
+    [0x04, 0xe4, 0x5a, 0xaf], // UniV3 SwapRouter02 exactInputSingle
+    [0xb8, 0x58, 0x18, 0x3f], // UniV3 SwapRouter02 exactInput
+    [0x41, 0x4b, 0xf3, 0x89], // UniV3 SwapRouter exactInputSingle
+    [0xc0, 0x4b, 0x8d, 0x59], // UniV3 SwapRouter exactInput
+    [0x5a, 0xe4, 0x01, 0xdc], // SwapRouter02 multicall(uint256,bytes[])
+    [0xac, 0x96, 0x50, 0xd8], // multicall(bytes[])
+    [0x38, 0xed, 0x17, 0x39], // UniV2 swapExactTokensForTokens
+    [0x7f, 0xf3, 0x6a, 0xb5], // UniV2 swapExactETHForTokens
+    [0x18, 0xcb, 0xaf, 0xe5], // UniV2 swapExactTokensForETH
+    [0x88, 0x03, 0xdb, 0xee], // UniV2 swapTokensForExactTokens
+    [0x12, 0xaa, 0x3c, 0xaf], // 1inch swap
+    [0x05, 0x02, 0xb1, 0xc5], // 1inch unoswap
+    [0x07, 0xed, 0x23, 0x79], // 1inch clipperSwap
+    [0xd9, 0x62, 0x7a, 0xa4], // 0x sellToUniswap
+    [0x41, 0x55, 0x65, 0xb0], // 0x transformERC20
+    [0x1f, 0xff, 0x99, 0x1f], // 0x Settler execute
+    [0x13, 0xd7, 0x9a, 0x0b], // CoW settle
+    [0x94, 0x5b, 0xce, 0xc9], // Balancer V2 swap
+    [0x52, 0xbb, 0xbe, 0x29], // Balancer V2 batchSwap
+    [0x3d, 0xf0, 0x21, 0x24], // Curve exchange
+    [0xa6, 0x41, 0x7e, 0xd6], // Curve exchange_underlying
+    [0x0d, 0x5f, 0x0e, 0x3b], // UniswapX Reactor execute
+    [0x3f, 0x62, 0x19, 0x2e], // UniswapX Reactor executeBatch
+    [0x83, 0x80, 0x0a, 0x8e], // Odos swapCompact
 ];
 
 fn now_ms() -> u64 {
@@ -81,6 +121,182 @@ pub struct MevShareTxHint {
     pub to: Option<Address>,
     pub function_selector: Option<[u8; 4]>,
     pub call_data: Option<Bytes>,
+}
+
+impl MevShareTxHint {
+    /// Returns `function_selector` if explicitly provided, else the first 4 bytes of `call_data`.
+    #[inline]
+    pub fn effective_selector(&self) -> Option<[u8; 4]> {
+        if let Some(sel) = self.function_selector {
+            return Some(sel);
+        }
+        if let Some(ref cd) = self.call_data
+            && cd.len() >= 4
+        {
+            return Some([cd[0], cd[1], cd[2], cd[3]]);
+        }
+        None
+    }
+}
+
+/// Classification of a decoded MEV-Share hint (captures both full logs and the ~46% redacted hints).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RedactedHintKind {
+    FullLogs,
+    ChainlinkSvrTransmit {
+        aggregator: Option<Address>,
+        selector: Option<[u8; 4]>,
+        has_calldata: bool,
+    },
+    KnownRouterSwap {
+        router: Option<Address>,
+        selector: Option<[u8; 4]>,
+        has_calldata: bool,
+    },
+    RedactedTrackedPoolLog,
+    Unclassified,
+}
+
+/// Decoded signal extracted from a MEV-Share hint (including redacted hints & Chainlink SVR OEV).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedHintSignal {
+    pub hash: B256,
+    pub kind: RedactedHintKind,
+    pub matched_pools: Vec<Address>,
+    pub extracted_addrs: Vec<Address>,
+    pub is_actionable: bool,
+}
+
+#[inline]
+pub fn is_chainlink_svr_selector(sel: [u8; 4]) -> bool {
+    CHAINLINK_SVR_SELECTORS.contains(&sel)
+}
+
+#[inline]
+pub fn is_known_swap_selector(sel: [u8; 4]) -> bool {
+    KNOWN_SWAP_SELECTORS.contains(&sel)
+}
+
+/// Scan ABI-encoded calldata (after 4-byte selector) for 20-byte addresses in 32-byte words.
+/// Bounded to 64 words (2 KiB) so adversarial calldata cannot cause unbounded work.
+pub fn extract_abi_addresses(call_data: &[u8]) -> Vec<Address> {
+    const MAX_WORDS: usize = 64;
+    if call_data.len() < 36 {
+        return Vec::new();
+    }
+    let body = &call_data[4..];
+    let words = (body.len() / 32).min(MAX_WORDS);
+    let mut out = Vec::with_capacity(words.min(16));
+    for i in 0..words {
+        let w = &body[i * 32..(i + 1) * 32];
+        // Standard ABI-encoded address has 12 leading zero bytes and non-zero lower 20 bytes.
+        if w[..12].iter().all(|&b| b == 0) && w[12..].iter().any(|&b| b != 0) {
+            let addr = Address::from_slice(&w[12..32]);
+            // Skip tiny integer values that happen to fit in the low 20 bytes (require >= 3 non-zero bytes in high 16 bytes).
+            let hi_nz = addr.as_slice()[..16].iter().filter(|&&b| b != 0).count();
+            if hi_nz >= 3 && !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+    }
+    out
+}
+
+/// Decode redacted and unredacted MEV-Share hints against known routers, Chainlink SVR
+/// DualAggregator transmitters/selectors (e.g. 0x6fadcf72), and tracked pools.
+pub fn decode_redacted_hint(hint: &MevShareHint, tracked_pools: &HashSet<Address>) -> DecodedHintSignal {
+    let (full_logs, _redacted_logs) = hint.log_breakdown();
+    let mut matched_pools: Vec<Address> = Vec::new();
+    let mut extracted_addrs: Vec<Address> = Vec::new();
+
+    for l in hint.logs.iter().take(MEV_SHARE_MAX_LOGS_PER_HINT) {
+        if (tracked_pools.contains(&l.address) || l.address == addrs::UNI_V4_POOL_MANAGER)
+            && !matched_pools.contains(&l.address)
+        {
+            matched_pools.push(l.address);
+        }
+    }
+
+    // Inspect tx-level hints: selector, call_data, and `to`.
+    let routers = crate::landing::mempool::default_dex_routers();
+    let svr_addrs = crate::landing::mempool::chainlink_svr_transmitters();
+    let mut svr_hit: Option<(Option<Address>, Option<[u8; 4]>, bool)> = None;
+    let mut router_hit: Option<(Option<Address>, Option<[u8; 4]>, bool)> = None;
+
+    for tx in hint.txs.iter().take(MEV_SHARE_MAX_TXS_PER_HINT) {
+        let sel = tx.effective_selector();
+        let has_cd = tx.call_data.as_ref().is_some_and(|b| b.len() >= 4);
+        if let Some(ref cd) = tx.call_data {
+            for a in extract_abi_addresses(cd) {
+                if !extracted_addrs.contains(&a) {
+                    extracted_addrs.push(a);
+                }
+                if tracked_pools.contains(&a) && !matched_pools.contains(&a) {
+                    matched_pools.push(a);
+                }
+            }
+        }
+        if let Some(to) = tx.to {
+            if tracked_pools.contains(&to) && !matched_pools.contains(&to) {
+                matched_pools.push(to);
+            }
+        }
+        let is_svr = sel.is_some_and(is_chainlink_svr_selector)
+            || tx.to.is_some_and(|a| svr_addrs.contains(&a));
+        if is_svr && svr_hit.is_none() {
+            svr_hit = Some((tx.to, sel, has_cd));
+        }
+        let is_router = tx.to.is_some_and(|a| routers.contains(&a))
+            || sel.is_some_and(is_known_swap_selector);
+        if is_router && router_hit.is_none() {
+            router_hit = Some((tx.to, sel, has_cd));
+        }
+    }
+
+    // Chainlink SVR OEV takes top priority even when logs are redacted.
+    if let Some((aggregator, selector, has_calldata)) = svr_hit {
+        return DecodedHintSignal {
+            hash: hint.hash,
+            kind: RedactedHintKind::ChainlinkSvrTransmit { aggregator, selector, has_calldata },
+            matched_pools,
+            extracted_addrs,
+            is_actionable: true,
+        };
+    }
+    if full_logs > 0 {
+        return DecodedHintSignal {
+            hash: hint.hash,
+            kind: RedactedHintKind::FullLogs,
+            is_actionable: !matched_pools.is_empty(),
+            matched_pools,
+            extracted_addrs,
+        };
+    }
+    if let Some((router, selector, has_calldata)) = router_hit {
+        return DecodedHintSignal {
+            hash: hint.hash,
+            kind: RedactedHintKind::KnownRouterSwap { router, selector, has_calldata },
+            matched_pools,
+            extracted_addrs,
+            is_actionable: true,
+        };
+    }
+    if !matched_pools.is_empty() {
+        return DecodedHintSignal {
+            hash: hint.hash,
+            kind: RedactedHintKind::RedactedTrackedPoolLog,
+            matched_pools,
+            extracted_addrs,
+            is_actionable: true,
+        };
+    }
+    DecodedHintSignal {
+        hash: hint.hash,
+        kind: RedactedHintKind::Unclassified,
+        matched_pools,
+        extracted_addrs,
+        is_actionable: false,
+    }
 }
 
 /// Parsed MEV-Share SSE hint event.
@@ -125,6 +341,28 @@ impl MevShareHint {
         for tx in &self.txs {
             if let Some(to) = tx.to
                 && tracked_pools.contains(&to)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Decode redacted or partial hint metadata (call_data, function_selector, to, and redacted logs)
+    /// against known DEX routers, tracked pools, and Chainlink SVR DualAggregator selectors.
+    pub fn decode_redacted(&self, tracked_pools: &HashSet<Address>) -> DecodedHintSignal {
+        decode_redacted_hint(self, tracked_pools)
+    }
+
+    /// Fast predicate checking whether this hint carries a Chainlink SVR OEV oracle transmit.
+    pub fn is_chainlink_svr_oev(&self) -> bool {
+        for tx in &self.txs {
+            let sel = tx.effective_selector();
+            if sel.is_some_and(is_chainlink_svr_selector) {
+                return true;
+            }
+            if let Some(to) = tx.to
+                && crate::landing::mempool::chainlink_svr_transmitters().contains(&to)
             {
                 return true;
             }
@@ -303,6 +541,8 @@ struct MevShareStatsInner {
     bundles_accepted: AtomicU64,
     reconnects: AtomicU64,
     dropped_hints: AtomicU64,
+    svr_oev_hits: AtomicU64,
+    router_redacted_hits: AtomicU64,
 }
 
 /// Snapshot of MEV-Share SSE and backrun telemetry.
@@ -317,6 +557,8 @@ pub struct MevShareStatsSnapshot {
     pub bundles_accepted: u64,
     pub reconnects: u64,
     pub dropped_hints: u64,
+    pub svr_oev_hits: u64,
+    pub router_redacted_hits: u64,
 }
 
 /// Background MEV-Share SSE reader feeding a bounded queue into the live slot loop.
@@ -399,6 +641,31 @@ impl MevShareStream {
             bundles_accepted: self.stats.bundles_accepted.load(Ordering::Relaxed),
             reconnects: self.stats.reconnects.load(Ordering::Relaxed),
             dropped_hints: self.stats.dropped_hints.load(Ordering::Relaxed),
+            svr_oev_hits: self.stats.svr_oev_hits.load(Ordering::Relaxed),
+            router_redacted_hits: self.stats.router_redacted_hits.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn record_decoded_hint(&self, sig: &DecodedHintSignal) {
+        match sig.kind {
+            RedactedHintKind::ChainlinkSvrTransmit { .. } => {
+                self.stats.svr_oev_hits.fetch_add(1, Ordering::Relaxed);
+                self.stats.tracked_pool_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            RedactedHintKind::KnownRouterSwap { .. } => {
+                self.stats.router_redacted_hits.fetch_add(1, Ordering::Relaxed);
+                self.stats.redacted_swap_hits.fetch_add(1, Ordering::Relaxed);
+                self.stats.tracked_pool_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            RedactedHintKind::RedactedTrackedPoolLog => {
+                self.stats.redacted_swap_hits.fetch_add(1, Ordering::Relaxed);
+                self.stats.tracked_pool_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            RedactedHintKind::FullLogs if sig.is_actionable => {
+                self.stats.full_log_hits.fetch_add(1, Ordering::Relaxed);
+                self.stats.tracked_pool_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
         }
     }
 }
@@ -751,6 +1018,13 @@ enum MevBodyItem<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct MevRefund {
+    body_idx: u8,
+    percent: u8,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct MevRefundConfig {
     address: String,
     percent: u8,
@@ -759,17 +1033,17 @@ struct MevRefundConfig {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MevValidity {
-    // Flashbots mev-share-node rejects `validity.refund` on unmatched backrun bundles
-    // (bundles whose body references a victim tx hash); user kickback is configured by
-    // the victim's own bundle, while `refundConfig` sets the searcher's refund recipient.
-    refund_config: [MevRefundConfig; 1],
+    /// Wired directly from req.refund_percent (1..=99) for orderflow originator kickback.
+    refund: [MevRefund; 1],
+    /// Searcher refund recipient; omitted cleanly when searcher_address is zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refund_config: Option<[MevRefundConfig; 1]>,
 }
 
 #[derive(Serialize)]
 struct MevPrivacy {
-    // Flashbots mev-share-node rejects `privacy.hints` on unmatched backrun bundles;
-    // only `builders` is valid alongside a hash body item.
-    builders: &'static [&'static str],
+    /// Only valid canonical builders are emitted; invalid fields like privacy.hints are stripped.
+    builders: Vec<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -781,11 +1055,106 @@ struct MevSendBundleParams<'a> {
     privacy: MevPrivacy,
 }
 
+/// Source of pre-send simulation proof (Unverified is ALWAYS refused before live send).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimSource {
+    Evm2Fork,
+    BuilderCallBundle,
+    EthCall,
+    Unverified,
+}
+
+/// Verified simulation metadata required before submitting a MEV-Share bundle.
+/// Never assumes blind `sim_ok: true`: requires non-Unverified proof, gas > 0, and net > 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedBackrunSim {
+    pub state_block: u64,
+    pub target_block: u64,
+    pub gas_used: u64,
+    pub gross_profit_wei: u128,
+    pub bid_wei: u128,
+    pub net_profit_wei: i128,
+    pub coinbase_diff_wei: u128,
+    pub executor_has_profit_guard: bool,
+    pub source: SimSource,
+}
+
+impl VerifiedBackrunSim {
+    /// Convert verified execution metadata into a [SimVerification], refusing blind/unverified sims.
+    pub fn to_sim_verification(&self) -> Result<SimVerification, GuardDenial> {
+        if self.source == SimSource::Unverified {
+            return Err(GuardDenial::SimNotOk);
+        }
+        if self.target_block <= self.state_block {
+            return Err(GuardDenial::StaleTargetBlock {
+                sim_target: self.target_block,
+                bundle_target: self.target_block,
+                head: self.state_block,
+            });
+        }
+        if self.gas_used == 0 {
+            return Err(GuardDenial::SimZeroGas);
+        }
+        if self.net_profit_wei <= 0 || self.gross_profit_wei <= self.bid_wei {
+            return Err(GuardDenial::SimNonPositiveProfit { net_profit_wei: self.net_profit_wei });
+        }
+        if !self.executor_has_profit_guard {
+            return Err(GuardDenial::NoExecutorProfitGuard);
+        }
+        Ok(SimVerification {
+            target_block: self.target_block,
+            sim_ok: true,
+            net_profit_wei: self.net_profit_wei,
+            gas_used: self.gas_used,
+            bid_wei: self.bid_wei,
+            executor_has_profit_guard: self.executor_has_profit_guard,
+        })
+    }
+}
+
+/// Authorize a MEV-Share send strictly from verified simulation metadata (never blind sim_ok).
+pub fn authorize_mev_share_send(
+    guard: &mut SafetyGuard,
+    now_secs: u64,
+    intent: &BundleIntent,
+    sim: &VerifiedBackrunSim,
+) -> Result<SendPermit, GuardDenial> {
+    let verified = sim.to_sim_verification()?;
+    guard.authorize_send(now_secs, intent, &verified)
+}
+
 /// Encodes one Flashbots `mev_sendBundle` (v0.1) JSON-RPC request body.
+/// Wires `req.refund_percent` into `validity.refund` and strips invalid fields cleanly.
 pub fn encode_mev_send_bundle(req: &MevShareBundleRequest) -> Result<Vec<u8>, LandingError> {
-    assert!(req.victim_hash != B256::ZERO, "victim hash must be non-zero");
-    assert!(req.block_number > 0 && req.max_block_number >= req.block_number, "valid block range");
-    assert!((1..=99).contains(&req.refund_percent), "refund_percent must be 1..=99");
+    if req.victim_hash == B256::ZERO {
+        return Err(LandingError::BadTx("victim hash is zero"));
+    }
+    if req.block_number == 0 || req.max_block_number < req.block_number {
+        return Err(LandingError::BadTx("invalid inclusion block range"));
+    }
+    if !(1..=99).contains(&req.refund_percent) {
+        return Err(LandingError::BadTx("refund_percent must be 1..=99"));
+    }
+    let trimmed_tx = req.backrun_raw_hex.trim();
+    let Some(hex_body) = trimmed_tx.strip_prefix("0x").or_else(|| trimmed_tx.strip_prefix("0X")) else {
+        return Err(LandingError::BadTx("backrun_raw_hex missing 0x prefix"));
+    };
+    if hex_body.is_empty() || hex_body.len() % 2 != 0 || !hex_body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(LandingError::BadTx("backrun_raw_hex invalid hex"));
+    }
+    let refund_config = if req.searcher_address.is_zero() {
+        None
+    } else {
+        Some([MevRefundConfig {
+            address: format!("{:#x}", req.searcher_address),
+            percent: 100,
+        }])
+    };
+    let builders: Vec<&'static str> = MEV_SHARE_BUILDERS
+        .iter()
+        .copied()
+        .filter(|b| !b.trim().is_empty())
+        .collect();
     let params = MevSendBundleParams {
         version: "v0.1",
         inclusion: MevInclusion {
@@ -794,15 +1163,13 @@ pub fn encode_mev_send_bundle(req: &MevShareBundleRequest) -> Result<Vec<u8>, La
         },
         body: [
             MevBodyItem::Hash { hash: format!("{:#x}", req.victim_hash) },
-            MevBodyItem::Tx { tx: &req.backrun_raw_hex, can_revert: false },
+            MevBodyItem::Tx { tx: trimmed_tx, can_revert: false },
         ],
         validity: MevValidity {
-            refund_config: [MevRefundConfig {
-                address: format!("{:#x}", req.searcher_address),
-                percent: 100,
-            }],
+            refund: [MevRefund { body_idx: 0, percent: req.refund_percent }],
+            refund_config,
         },
-        privacy: MevPrivacy { builders: MEV_SHARE_BUILDERS },
+        privacy: MevPrivacy { builders },
     };
     serde_json::to_vec(&MevRpcRequest {
         jsonrpc: "2.0",
@@ -851,6 +1218,25 @@ impl MevShareClient {
 
     pub fn flashbots_mainnet(auth: FlashbotsAuth) -> Result<Self, LandingError> {
         Self::new(MEV_SHARE_RELAY_URL, auth)
+    }
+
+    /// Submits a `mev_sendBundle` request only after validating verified simulation metadata.
+    pub async fn send_verified_bundle(
+        &self,
+        guard: &SafetyGuard,
+        permit: &SendPermit,
+        req: &MevShareBundleRequest,
+        sim: &VerifiedBackrunSim,
+    ) -> Result<MevShareSendResult, LandingError> {
+        let verified = sim.to_sim_verification()?;
+        if verified.target_block != req.block_number {
+            return Err(GuardDenial::StaleTargetBlock {
+                sim_target: verified.target_block,
+                bundle_target: req.block_number,
+                head: sim.state_block,
+            }.into());
+        }
+        self.send_bundle(guard, permit, req).await
     }
 
     /// Submits a `mev_sendBundle` request, gated by [SafetyGuard] and [SendPermit].
@@ -1027,8 +1413,10 @@ mod tests {
         assert_eq!(v["params"][0]["inclusion"]["block"], "0x195cede");
         assert_eq!(v["params"][0]["inclusion"]["maxBlock"], "0x195cee0");
         assert_eq!(v["params"][0]["body"][1]["canRevert"], false);
-        assert!(v["params"][0]["validity"].get("refund").is_none());
+        assert_eq!(v["params"][0]["validity"]["refund"][0]["bodyIdx"], 0);
+        assert_eq!(v["params"][0]["validity"]["refund"][0]["percent"], 90);
         assert_eq!(v["params"][0]["validity"]["refundConfig"][0]["percent"], 100);
+        assert_eq!(v["params"][0]["privacy"]["builders"], serde_json::json!(MEV_SHARE_BUILDERS));
         assert!(v["params"][0]["privacy"].get("hints").is_none());
         assert!(v["params"][0]["privacy"]["builders"].as_array().is_some_and(|a| !a.is_empty()));
 
@@ -1138,8 +1526,13 @@ mod tests {
         (g, p_a, p_b)
     }
 
+    fn on_big_stack(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new().stack_size(128 << 20).spawn(f).unwrap().join().unwrap();
+    }
+
     #[test]
     fn plan_mev_share_hint_accepts_genuine_hint_created_arb() {
+        on_big_stack(|| {
         use crate::venues::ExactVenueMath;
         let eth = 10u128.pow(18);
         let usdc_u = 10u128.pow(6);
@@ -1164,10 +1557,12 @@ mod tests {
         let cand = cand.expect("genuine hint-induced arb must be accepted");
         assert!(cand.incremental_gross_wei > 0);
         assert_eq!(cand.route.step_count, 2);
+        });
     }
 
     #[test]
     fn plan_mev_share_hint_rejects_preexisting_base_graph_arb() {
+        on_big_stack(|| {
         use crate::venues::ExactVenueMath;
         let eth = 10u128.pow(18);
         let usdc_u = 10u128.pow(6);
@@ -1190,5 +1585,97 @@ mod tests {
             1_000_000_000, 26_595_001, 16,
         );
         assert!(cand.is_none(), "pre-existing base-graph arb must not be attributed to hint");
+        });
+    }
+
+    #[test]
+    fn redacted_hint_decoder_captures_chainlink_svr_and_router_swaps() {
+        let tracked_pool = address!("0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640");
+        let mut tracked = HashSet::new();
+        tracked.insert(tracked_pool);
+
+        // 1. Chainlink SVR DualAggregator transmit(0x6fadcf72) with redacted logs.
+        let svr_hint = MevShareHint {
+            hash: B256::repeat_byte(0x71),
+            logs: Vec::new(),
+            txs: vec![MevShareTxHint {
+                to: Some(address!("0x72AFAECF99C9d9C8215fF44C77B94B99C28741e8")),
+                function_selector: Some([0x6f, 0xad, 0xcf, 0x72]),
+                call_data: Some(Bytes::from_static(&[0x6f, 0xad, 0xcf, 0x72, 0x00, 0x01])),
+            }],
+            state_block: Some(26_600_000),
+            received_ms: 100,
+        };
+        assert!(svr_hint.is_chainlink_svr_oev());
+        let decoded = decode_redacted_hint(&svr_hint, &tracked);
+        assert!(decoded.is_actionable);
+        assert!(matches!(decoded.kind, RedactedHintKind::ChainlinkSvrTransmit { has_calldata: true, .. }));
+
+        // 2. Redacted Universal Router swap whose calldata embeds tracked_pool.
+        let mut cd = Vec::with_capacity(4 + 32);
+        cd.extend_from_slice(&[0x35, 0x93, 0x56, 0x4c]);
+        cd.extend_from_slice(&[0u8; 12]);
+        cd.extend_from_slice(tracked_pool.as_slice());
+        let router_hint = MevShareHint {
+            hash: B256::repeat_byte(0x72),
+            logs: Vec::new(),
+            txs: vec![MevShareTxHint {
+                to: Some(address!("0x3fC91A3afd70395Cd496C647d5a6CC9D4B2b7FAD")),
+                function_selector: None,
+                call_data: Some(Bytes::from(cd)),
+            }],
+            state_block: Some(26_600_000),
+            received_ms: 101,
+        };
+        let decoded2 = router_hint.decode_redacted(&tracked);
+        assert!(decoded2.is_actionable);
+        assert!(matches!(decoded2.kind, RedactedHintKind::KnownRouterSwap { .. }));
+        assert!(decoded2.matched_pools.contains(&tracked_pool));
+    }
+
+    #[test]
+    fn verified_sim_gate_rejects_unverified_and_strips_zero_refund_config() {
+        let dir = std::env::temp_dir().join(format!("mevshare-ver-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut guard = SafetyGuard::new(SafetyConfig::new(&dir, SendMode::DryRun));
+        let intent = BundleIntent {
+            current_head: 26_600_000,
+            target_block: 26_600_001,
+            base_fee_wei: 1_000_000_000,
+            max_fee_per_gas_wei: 2_000_000_000,
+            gas_limit: 250_000,
+        };
+        let blind = VerifiedBackrunSim {
+            state_block: 26_600_000,
+            target_block: 26_600_001,
+            gas_used: 180_000,
+            gross_profit_wei: 5_000_000_000_000_000,
+            bid_wei: 4_000_000_000_000_000,
+            net_profit_wei: 800_000_000_000_000,
+            coinbase_diff_wei: 4_000_000_000_000_000,
+            executor_has_profit_guard: true,
+            source: SimSource::Unverified,
+        };
+        assert_eq!(authorize_mev_share_send(&mut guard, 1_796_850_000, &intent, &blind).unwrap_err(), GuardDenial::SimNotOk);
+
+        let real = VerifiedBackrunSim { source: SimSource::Evm2Fork, ..blind };
+        let permit = authorize_mev_share_send(&mut guard, 1_796_850_000, &intent, &real).unwrap();
+        guard.finish_bundle(permit);
+
+        // Zero searcher_address strips refundConfig cleanly while keeping wired refund_percent.
+        let req = MevShareBundleRequest {
+            victim_hash: B256::repeat_byte(0xcc),
+            backrun_raw_hex: "0x02f801".to_string(),
+            backrun_hash: B256::repeat_byte(0xdd),
+            block_number: 26_600_001,
+            max_block_number: 26_600_002,
+            refund_percent: 85,
+            searcher_address: Address::ZERO,
+        };
+        let body = encode_mev_send_bundle(&req).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["params"][0]["validity"]["refund"][0]["percent"], 85);
+        assert!(v["params"][0]["validity"].get("refundConfig").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

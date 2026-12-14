@@ -357,3 +357,13 @@ pub async fn run_shadow(
 mod hip;
 pub use hip::run_hip_shadow;
 pub mod core_evm;
+
+// Multi-protocol HyperEVM liquidation engine re-exports (Morpho Multi, HyperLend, HypurrFi, Euler V2, Felix CDP)
+pub use morpho_liq::{
+    AaveV3Protocol, AaveV3UserAccountData, EULER_V2_EVC_ADDR, EulerV2LiquidationOpportunity,
+    FELIX_COLLATERAL_REGISTRY_ADDR, FELIX_FEUSD_ADDR, FelixRedemptionArb, FelixSpEmptyLiquidation,
+    HYPERLEND_POOL_ADDR, HYPURRFI_POOL_ADDR, TokenUsdPrices, discover_swap_plan_from_graph,
+    encode_liquidate_aave_v3, encode_liquidate_euler_v2, encode_liquidate_morpho_multi,
+    encode_redeem_felix_feusd, evaluate_euler_v2_position, evaluate_felix_redemption_arb,
+    evaluate_felix_sp_empty_liquidation, scan_aave_v3_borrowers, scan_euler_v2_violators,
+};

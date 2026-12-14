@@ -21,7 +21,7 @@
 //!
 //! Every hot-path data structure is fixed-capacity, bounded, and allocation-free.
 
-use super::auction::{AuctionModel, NO_PROFITABLE_BID_BPS};
+use super::auction::{AuctionModel, BidPaymentSplit, NO_PROFITABLE_BID_BPS, optimize_bid_payment_split};
 use super::titan::BuilderKind;
 use crate::limits::MAX_BUILDERS;
 use alloy_primitives::Address;
@@ -41,8 +41,12 @@ pub const RIVAL_RECENCY_BLOCKS: u64 = 64;
 const EWMA_ALPHA: f64 = 0.22;
 const CENSORED_WIN_SHADE_BPS: f64 = 35.0;
 const CENSORED_MISS_BUMP_BPS: f64 = 65.0;
-const MIN_SIGMA_BPS: f64 = 25.0;
+const MIN_SIGMA_BPS: f64 = 20.0;
 const MAX_SIGMA_BPS: f64 = 1_200.0;
+/// Maximum adaptive bid cap in bps (supports outbidding 99.5% rivals when our gas is lower).
+pub const MAX_ADAPTIVE_BID_BPS: u16 = 9_975;
+/// Lowest configurable profit margin floor in bps of net surplus.
+pub const MIN_CONFIGURABLE_MARGIN_BPS: u16 = 5;
 
 /// Opportunity class with distinct mainnet competition intensity.
 #[repr(u8)]
@@ -121,6 +125,8 @@ pub const fn default_builder_offset_bps(kind: BuilderKind) -> i32 {
         BuilderKind::Titan => 80,
         BuilderKind::Beaverbuild => 60,
         BuilderKind::BuilderNet | BuilderKind::Flashbots => 40,
+        BuilderKind::BuilderNetEu => 35,
+        BuilderKind::MevBlocker => -40,
         BuilderKind::Quasar => -90,
         BuilderKind::Eureka => -160,
         BuilderKind::Btcs => -220,
@@ -153,6 +159,51 @@ pub struct CompetitorObservation {
     pub we_landed: bool,
 }
 
+/// True on-chain rival trace observation capturing both direct block.coinbase ETH transfers
+/// and EIP-1559 priority fees so [CompetitorTracker] calibrates against exact builder revenue.
+#[derive(Clone, Copy, Debug)]
+pub struct RivalTraceObservation {
+    pub block_number: u64,
+    pub pool: Address,
+    pub rival_addr: Address,
+    pub kind: OpportunityKind,
+    pub builder: BuilderKind,
+    pub gross_profit_wei: u128,
+    pub rival_gas_used: u64,
+    pub base_fee_wei: u128,
+    pub priority_fee_paid_wei: u128,
+    pub coinbase_transfer_wei: u128,
+    pub our_bid_wei: u128,
+    pub built_by_our_builders: bool,
+    pub we_landed: bool,
+}
+
+impl RivalTraceObservation {
+    #[inline]
+    pub fn total_builder_payment_wei(&self) -> u128 {
+        self.priority_fee_paid_wei.saturating_add(self.coinbase_transfer_wei)
+    }
+
+    #[inline]
+    pub fn coinbase_share_bps(&self) -> u16 {
+        let total = self.total_builder_payment_wei();
+        if total == 0 {
+            return 10_000;
+        }
+        self.coinbase_transfer_wei
+            .saturating_mul(10_000)
+            .checked_div(total)
+            .unwrap_or(10_000)
+            .min(10_000) as u16
+    }
+
+    #[inline]
+    pub fn rival_net_surplus_wei(&self) -> u128 {
+        let base_burn = (self.rival_gas_used as u128).saturating_mul(self.base_fee_wei);
+        self.gross_profit_wei.saturating_sub(base_burn)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PoolStats {
     pool: Address,
@@ -167,6 +218,8 @@ struct PoolStats {
     our_misses: u32,
     last_rival: Address,
     last_rival_block: u64,
+    ewma_coinbase_share_bps: f64,
+    coinbase_obs: u32,
 }
 
 impl PoolStats {
@@ -183,10 +236,22 @@ impl PoolStats {
         our_misses: 0,
         last_rival: Address::ZERO,
         last_rival_block: 0,
+        ewma_coinbase_share_bps: 9_500.0,
+        coinbase_obs: 0,
     };
 
+    fn push_coinbase_share(&mut self, cb_bps: u16) {
+        let x = cb_bps.min(10_000) as f64;
+        if self.coinbase_obs == 0 {
+            self.ewma_coinbase_share_bps = x;
+        } else {
+            self.ewma_coinbase_share_bps = (1.0 - EWMA_ALPHA) * self.ewma_coinbase_share_bps + EWMA_ALPHA * x;
+        }
+        self.coinbase_obs = self.coinbase_obs.saturating_add(1);
+    }
+
     fn push_sample(&mut self, bps: u16, block: u64) {
-        let clamped = bps.clamp(500, 9_950);
+        let clamped = bps.clamp(500, MAX_ADAPTIVE_BID_BPS);
         let x = clamped as f64;
         if self.obs_count == 0 {
             self.ewma_rival_bps = x;
@@ -250,7 +315,7 @@ impl RivalSearcherStats {
     };
 
     fn observe_bid(&mut self, bps: u16, block: u64) {
-        let x = bps.clamp(500, 9_950) as f64;
+        let x = bps.clamp(500, MAX_ADAPTIVE_BID_BPS) as f64;
         if self.obs_count == 0 {
             self.ewma_bid_bps = x;
             self.ewma_var_bps2 = 120_000.0;
@@ -342,17 +407,19 @@ impl CompetitorTracker {
             }
         }
         let builders = [
-            BuilderClearingStats::for_kind(BuilderKind::Titan),
-            BuilderClearingStats::for_kind(BuilderKind::BuilderNet),
-            BuilderClearingStats::for_kind(BuilderKind::Flashbots),
-            BuilderClearingStats::for_kind(BuilderKind::Beaverbuild),
-            BuilderClearingStats::for_kind(BuilderKind::Quasar),
-            BuilderClearingStats::for_kind(BuilderKind::Eureka),
-            BuilderClearingStats::for_kind(BuilderKind::Btcs),
-            BuilderClearingStats::for_kind(BuilderKind::Bombora),
-            BuilderClearingStats::for_kind(BuilderKind::BobTheBuilder),
-            BuilderClearingStats::for_kind(BuilderKind::BobaBuilder),
-            BuilderClearingStats::for_kind(BuilderKind::Custom),
+            BuilderClearingStats::for_kind(BuilderKind::Titan),         // 0
+            BuilderClearingStats::for_kind(BuilderKind::BuilderNet),    // 1
+            BuilderClearingStats::for_kind(BuilderKind::Quasar),        // 2
+            BuilderClearingStats::for_kind(BuilderKind::Beaverbuild),   // 3
+            BuilderClearingStats::for_kind(BuilderKind::Flashbots),     // 4
+            BuilderClearingStats::for_kind(BuilderKind::Custom),        // 5
+            BuilderClearingStats::for_kind(BuilderKind::Eureka),        // 6
+            BuilderClearingStats::for_kind(BuilderKind::Btcs),          // 7
+            BuilderClearingStats::for_kind(BuilderKind::Bombora),       // 8
+            BuilderClearingStats::for_kind(BuilderKind::BobTheBuilder), // 9
+            BuilderClearingStats::for_kind(BuilderKind::BobaBuilder),   // 10
+            BuilderClearingStats::for_kind(BuilderKind::BuilderNetEu),  // 11
+            BuilderClearingStats::for_kind(BuilderKind::MevBlocker),    // 12
         ];
         Self {
             bucket_mean_bps,
@@ -481,7 +548,7 @@ impl CompetitorTracker {
                 .saturating_mul(10_000)
                 .checked_div(obs.surplus_wei)
                 .unwrap_or(0)
-                .clamp(500, 9_950) as u16;
+                .clamp(500, MAX_ADAPTIVE_BID_BPS as u128) as u16;
             Some(bps)
         } else {
             None
@@ -502,7 +569,7 @@ impl CompetitorTracker {
         // 1. Update hierarchical (kind, size_bucket) prior.
         if let Some(rbps) = direct_rival_bps {
             let cur = &mut self.bucket_mean_bps[ki][bi];
-            *cur = ((1.0 - EWMA_ALPHA) * *cur + EWMA_ALPHA * rbps as f64).clamp(4_000.0, 9_920.0);
+            *cur = ((1.0 - EWMA_ALPHA) * *cur + EWMA_ALPHA * rbps as f64).clamp(4_000.0, MAX_ADAPTIVE_BID_BPS as f64);
             self.bucket_counts[ki][bi] = self.bucket_counts[ki][bi].saturating_add(1);
         } else if obs.built_by_our_builders {
             if let Some(obps) = our_bid_bps {
@@ -511,13 +578,13 @@ impl CompetitorTracker {
                     // Right-censored: rival < our_bid. Pull down gently if estimate exceeds our winning bid.
                     let target = (obps as f64 - CENSORED_WIN_SHADE_BPS).max(4_000.0);
                     if target < *cur {
-                        *cur = ((1.0 - 0.15) * *cur + 0.15 * target).clamp(4_000.0, 9_920.0);
+                        *cur = ((1.0 - 0.15) * *cur + 0.15 * target).clamp(4_000.0, MAX_ADAPTIVE_BID_BPS as f64);
                     }
                 } else {
                     // Left-censored: rival >= our_bid. Push up above our losing bid.
-                    let target = (obps as f64 + CENSORED_MISS_BUMP_BPS).min(9_920.0);
+                    let target = (obps as f64 + CENSORED_MISS_BUMP_BPS).min(MAX_ADAPTIVE_BID_BPS as f64);
                     if target > *cur {
-                        *cur = ((1.0 - 0.25) * *cur + 0.25 * target).clamp(4_000.0, 9_920.0);
+                        *cur = ((1.0 - 0.25) * *cur + 0.25 * target).clamp(4_000.0, MAX_ADAPTIVE_BID_BPS as f64);
                     }
                 }
                 self.bucket_counts[ki][bi] = self.bucket_counts[ki][bi].saturating_add(1);
@@ -538,7 +605,7 @@ impl CompetitorTracker {
                         }
                     } else {
                         self.pools[pidx].our_misses = self.pools[pidx].our_misses.saturating_add(1);
-                        let implied = obps.saturating_add(CENSORED_MISS_BUMP_BPS as u16).min(9_950);
+                        let implied = obps.saturating_add(CENSORED_MISS_BUMP_BPS as u16).min(MAX_ADAPTIVE_BID_BPS);
                         self.pools[pidx].push_sample(implied, obs.block_number);
                     }
                 }
@@ -587,7 +654,7 @@ impl CompetitorTracker {
         let mut mean = bucket_prior;
         let mut sigma = prior_sigma;
         let mut eff_n = bucket_n * 0.25;
-        let mut p90 = (mean + 1.28 * sigma).clamp(4_000.0, 9_950.0);
+        let mut p90 = (mean + 1.28 * sigma).clamp(4_000.0, MAX_ADAPTIVE_BID_BPS as f64);
         let mut known_rival_active = false;
 
         // Empirical-Bayes shrinkage toward pool-specific distribution.
@@ -617,7 +684,7 @@ impl CompetitorTracker {
                         if rs.obs_count > 0 {
                             known_rival_active = true;
                             let rival_proj = (rs.ewma_bid_bps + 0.5 * rs.escalation_trend_bps.max(0.0))
-                                .clamp(4_000.0, 9_950.0);
+                                .clamp(4_000.0, MAX_ADAPTIVE_BID_BPS as f64);
                             // Take the stronger of pool estimate and active rival's projected bid.
                             if rival_proj > mean {
                                 let wr = ((rs.obs_count as f64) / (rs.obs_count as f64 + 2.0)).min(0.8);
@@ -634,8 +701,8 @@ impl CompetitorTracker {
 
         // Apply builder-specific clearing offset.
         let b_off = self.builders[builder as usize].offset_bps;
-        mean = (mean + b_off).clamp(3_500.0, 9_950.0);
-        p90 = (p90 + b_off).max(mean + 0.5 * sigma).clamp(3_500.0, 9_960.0);
+        mean = (mean + b_off).clamp(3_500.0, MAX_ADAPTIVE_BID_BPS as f64);
+        p90 = (p90 + b_off).max(mean + 0.5 * sigma).clamp(3_500.0, 9_985.0);
 
         let confidence = (eff_n / (eff_n + 6.0)).clamp(0.0, 1.0);
         // Tight epsilon when we have high confidence and tight rival variance; wider safety buffer when uncertain.
@@ -655,6 +722,38 @@ impl CompetitorTracker {
     /// Learned clearing offset (bps) for a builder.
     pub fn builder_offset_bps(&self, builder: BuilderKind) -> i32 {
         self.builders[builder as usize].offset_bps.round() as i32
+    }
+
+    /// Ingest a true coinbase-ETH + priority-fee rival trace observation.
+    pub fn observe_rival_trace(&mut self, obs: &RivalTraceObservation) {
+        let total_pay = obs.total_builder_payment_wei();
+        let surplus = obs.rival_net_surplus_wei().max(total_pay);
+        if let Some(pidx) = self.get_or_insert_pool(obs.pool, obs.block_number) {
+            if total_pay > 0 {
+                self.pools[pidx].push_coinbase_share(obs.coinbase_share_bps());
+            }
+        }
+        self.observe(&CompetitorObservation {
+            block_number: obs.block_number,
+            pool: obs.pool,
+            rival_addr: obs.rival_addr,
+            kind: obs.kind,
+            builder: obs.builder,
+            surplus_wei: surplus,
+            our_bid_wei: obs.our_bid_wei,
+            rival_bid_wei: total_pay,
+            built_by_our_builders: obs.built_by_our_builders,
+            we_landed: obs.we_landed,
+        });
+    }
+
+    /// Observed EWMA share (in bps, 0..=10000) of rival builder payments sent via direct coinbase transfer.
+    pub fn pool_coinbase_share_bps(&self, pool: Address) -> Option<u16> {
+        let pidx = self.find_pool(pool)?;
+        if self.pools[pidx].coinbase_obs == 0 {
+            return None;
+        }
+        Some(self.pools[pidx].ewma_coinbase_share_bps.round().clamp(0.0, 10_000.0) as u16)
     }
 }
 
@@ -785,6 +884,37 @@ fn approx_normal_cdf(z: f64) -> f64 {
 }
 
 impl AdversarialBidder {
+    /// Configure the minimum profit margin in bps of net surplus (down to 5 bps).
+    pub fn with_min_margin_bps(mut self, margin_bps: u16) -> Self {
+        self.min_profit_margin_bps = margin_bps.clamp(MIN_CONFIGURABLE_MARGIN_BPS, 2_500);
+        self
+    }
+
+    /// High-competition mainnet preset allowing bids up to 9,975 bps with tight 10-bps margin.
+    pub fn high_competition() -> Self {
+        Self {
+            min_profit_margin_bps: 10,
+            early_slot_shade_bps: 45,
+            late_slot_snipe_bps: 90,
+            enable_jitter: true,
+        }
+    }
+
+    /// Dynamically split total_bid_wei between priority fee and direct block.coinbase transfer.
+    pub fn optimize_payment_split(
+        &self,
+        tracker: &CompetitorTracker,
+        pool: Address,
+        total_bid_wei: u128,
+        gas_used: u64,
+        base_fee_wei: u128,
+        builder: BuilderKind,
+        is_mev_share: bool,
+    ) -> BidPaymentSplit {
+        let cb_share = tracker.pool_coinbase_share_bps(pool);
+        optimize_bid_payment_split(total_bid_wei, gas_used, base_fee_wei, builder, is_mev_share, cb_share)
+    }
+
     /// Compute the optimal adversarial bid (in bps of **gross** profit, matching `FlashArb.bidBps`)
     /// for one specific builder.
     ///
@@ -804,8 +934,9 @@ impl AdversarialBidder {
         let hi = ctx.max_bid_bps.clamp(lo, 9_999);
         let surplus = ctx.gross_profit_wei - ctx.gas_cost_wei;
 
-        // Winner's-curse cap: reserve at least min_profit_margin_bps of net surplus.
-        let max_surplus_share_bps = 10_000u16.saturating_sub(self.min_profit_margin_bps).max(100);
+        // Winner's-curse cap: reserve at least min_profit_margin_bps of net surplus (down to 5 bps).
+        let eff_margin = self.min_profit_margin_bps.max(MIN_CONFIGURABLE_MARGIN_BPS);
+        let max_surplus_share_bps = 10_000u16.saturating_sub(eff_margin).max(100);
         let max_bid_wei_wc = surplus.saturating_mul(max_surplus_share_bps as u128) / 10_000;
         let max_feasible_gross_bps = max_bid_wei_wc
             .saturating_mul(10_000)
@@ -849,9 +980,9 @@ impl AdversarialBidder {
         // Blend global AuctionModel online rival_frac when local tracker confidence is low.
         // Never let a cold global prior drag down a freshly observed active rival on this pool.
         if ctx.observed_rival_wei == 0 && !pred.known_rival_active {
-            let global_rf_bps = (auction.rival_frac() * 10_000.0).clamp(4_000.0, 9_900.0);
+            let global_rf_bps = (auction.rival_frac() * 10_000.0).clamp(4_000.0, MAX_ADAPTIVE_BID_BPS as f64);
             let b_off = tracker.builder_offset_bps(builder) as f64;
-            let global_adj = (global_rf_bps + b_off).clamp(3_500.0, 9_920.0);
+            let global_adj = (global_rf_bps + b_off).clamp(3_500.0, MAX_ADAPTIVE_BID_BPS as f64);
             let w_local = (0.35 + 0.65 * pred.confidence).clamp(0.35, 0.98);
             rival_mu_bps = w_local * rival_mu_bps + (1.0 - w_local) * global_adj;
         }
@@ -903,7 +1034,7 @@ impl AdversarialBidder {
             while k <= end {
                 let ev = eval_ev(k);
                 if ev > best_ev { best_ev = ev; best_surplus_bps = k; }
-                k += 10;
+                k += 5;
             }
         }
         let ev_eps = eval_ev(eps_target);
@@ -1177,5 +1308,63 @@ mod tests {
             after_miss.expected_rival_bps,
             after_win.expected_rival_bps
         );
+    }
+
+    #[test]
+    fn bids_up_to_9975_bps_with_5bps_margin_to_outbid_995_pct_rival() {
+        let mut tracker = CompetitorTracker::new();
+        let auction = AuctionModel::default();
+        let bidder = AdversarialBidder::high_competition().with_min_margin_bps(5);
+        let bidder = AdversarialBidder { enable_jitter: false, ..bidder };
+        let pool = address!("0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640");
+        let rival = address!("0xDeaDbeefdEAdbeefdEadbEEFdeadbeEFdEaDbeeF");
+        let gross = 1_000_000_000_000_000_000u128; // 1 ETH gross
+        let rival_gas = 260_000u64;
+        let our_gas = 180_000u64; // ~31% lower gas footprint
+        let base_fee = 10_000_000_000u128;
+        let rival_surplus = gross - (rival_gas as u128 * base_fee);
+        let rival_coinbase = rival_surplus * 9_950 / 10_000; // 99.5% rival
+        for i in 0..8u64 {
+            tracker.observe_rival_trace(&RivalTraceObservation {
+                block_number: 26_601_000 + i,
+                pool,
+                rival_addr: rival,
+                kind: OpportunityKind::TopOfBlock,
+                builder: BuilderKind::Titan,
+                gross_profit_wei: gross,
+                rival_gas_used: rival_gas,
+                base_fee_wei: base_fee,
+                priority_fee_paid_wei: 0,
+                coinbase_transfer_wei: rival_coinbase,
+                our_bid_wei: 0,
+                built_by_our_builders: true,
+                we_landed: false,
+            });
+        }
+        let our_gas_cost = our_gas as u128 * base_fee;
+        let ctx = BidContext {
+            block_number: 26_601_010,
+            slot_elapsed_ms: 10_500,
+            pool,
+            kind: OpportunityKind::TopOfBlock,
+            gross_profit_wei: gross,
+            gas_cost_wei: our_gas_cost,
+            observed_rival_wei: rival_coinbase,
+            min_bid_bps: 100,
+            max_bid_bps: 9_975,
+        };
+        let bid = bidder.bid_for_builder(&tracker, &auction, &ctx, BuilderKind::Titan);
+        let our_bid_wei = AuctionModel::bid_wei_for_bps(gross, bid.bid_bps);
+        assert!(bid.bid_bps <= 9_975 && bid.bid_bps >= 9_930, "bid_bps={}", bid.bid_bps);
+        assert!(our_bid_wei > rival_coinbase, "must outbid 99.5% rival: ours={our_bid_wei} rival={rival_coinbase}");
+        assert!(our_bid_wei + our_gas_cost < gross, "must keep positive net profit");
+
+        // Dynamic priority-fee vs coinbase split conserves total_bid_wei exactly.
+        let split = bidder.optimize_payment_split(&tracker, pool, our_bid_wei, our_gas, base_fee, BuilderKind::Titan, false);
+        assert_eq!(split.priority_fee_total_wei + split.coinbase_transfer_wei, our_bid_wei);
+        assert!(split.coinbase_transfer_wei > split.priority_fee_total_wei * 10, "coinbase-dominant on Titan");
+        let mb_split = bidder.optimize_payment_split(&tracker, pool, our_bid_wei, our_gas, base_fee, BuilderKind::MevBlocker, false);
+        assert_eq!(mb_split.priority_fee_total_wei + mb_split.coinbase_transfer_wei, our_bid_wei);
+        assert!(mb_split.priority_fee_total_wei > split.priority_fee_total_wei, "MEV-Blocker allocates higher priority share");
     }
 }

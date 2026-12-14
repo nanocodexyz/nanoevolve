@@ -3,7 +3,8 @@
 
 use crate::graph::{Edge, PoolGraph};
 use crate::limits::{MAX_STEPS_PER_TX, addrs};
-use crate::types::{FlashSource, PlannedRoute, PoolData, SwapStep};
+pub use crate::types::FlashLoanProvider;
+use crate::types::{FlashSource, PlannedRoute, PoolData, SwapStep, VenueKind};
 use alloy_primitives::{
     Address, B256, Bytes, U256, keccak256,
     aliases::{I24, U24},
@@ -14,6 +15,14 @@ use alloy_sol_types::{SolCall, SolValue, sol};
 pub const FLAG_UNDERLYING: u8 = 1;
 pub const FLAG_UINT_INDEX: u8 = 2;
 pub const FLAG_NATIVE: u8 = 4;
+/// Bit 2 (0x04): UniV4 multi-hop batch-continue inside active PoolManager.unlock without settling
+/// until the subsequent UniV4 step clears bit 2.
+/// Bit 1 (0x02): Explicit native-ETH flag on UniV4/Ekubo/Fluid/Crypto (avoids colliding with bit 2 V4 batch).
+pub const FLAG_V4_NATIVE: u8 = 0x02;
+pub const FLAG_V4_BATCH_CONTINUE: u8 = 0x04;
+/// Bit 3 (0x08): Split-leg start/continue (execute step with explicit amountOverride as split leg
+/// and accumulate output across parallel pools).
+pub const FLAG_SPLIT_LEG: u8 = 0x08;
 
 /// Upper bound of basis points a bid may take.
 pub const MAX_BID_BPS: u16 = 10_000;
@@ -152,6 +161,9 @@ pub fn from_abi_step(s: &Step) -> SwapStep {
         7 => VenueKind::LitePsm,
         8 => VenueKind::RingV2,
         9 => VenueKind::FluidDex,
+        10 => VenueKind::Ekubo,
+        11 => VenueKind::BalancerV3,
+        12 => VenueKind::MaverickV2,
         k => panic!("unknown venue kind {k}"),
     };
     SwapStep {
@@ -175,13 +187,63 @@ pub fn from_abi_step(s: &Step) -> SwapStep {
 ///
 /// Cold path (once per landed plan): the returned buffer is the only allocation besides the ABI
 /// step array.
+/// Marks consecutive chained Uniswap V4 hops with FLAG_V4_BATCH_CONTINUE (0x04) so
+/// FlashArb.sol executes them inside a single PoolManager.unlock without intermediate
+/// ERC-20 settle/take transfers.
+pub fn apply_v4_batch_flags(steps: &mut [SwapStep]) {
+    let n = steps.len();
+    if n < 2 {
+        return;
+    }
+    let mut i = 0usize;
+    while i + 1 < n {
+        let can_batch = steps[i].kind == VenueKind::UniV4
+            && steps[i + 1].kind == VenueKind::UniV4
+            && steps[i].token_out == steps[i + 1].token_in
+            && steps[i + 1].amount_override.is_zero()
+            && (steps[i].flags & FLAG_SPLIT_LEG) == 0
+            && (steps[i + 1].flags & FLAG_SPLIT_LEG) == 0;
+        if !can_batch {
+            i += 1;
+            continue;
+        }
+        // Found a batch run [i..=end]: promote any legacy FLAG_NATIVE (0x04) on these V4 hops
+        // to explicit FLAG_V4_NATIVE (0x02), then set 0x04 on [i..end) and clear 0x04 on end.
+        let mut end = i + 1;
+        while end + 1 < n
+            && steps[end].kind == VenueKind::UniV4
+            && steps[end + 1].kind == VenueKind::UniV4
+            && steps[end].token_out == steps[end + 1].token_in
+            && steps[end + 1].amount_override.is_zero()
+            && (steps[end].flags & FLAG_SPLIT_LEG) == 0
+            && (steps[end + 1].flags & FLAG_SPLIT_LEG) == 0
+        {
+            end += 1;
+        }
+        for k in i..=end {
+            if (steps[k].flags & FLAG_NATIVE) != 0 {
+                steps[k].flags = (steps[k].flags & !FLAG_NATIVE) | FLAG_V4_NATIVE;
+            }
+            if k < end {
+                steps[k].flags |= FLAG_V4_BATCH_CONTINUE;
+            } else {
+                steps[k].flags &= !FLAG_V4_BATCH_CONTINUE;
+            }
+        }
+        i = end + 1;
+    }
+}
+
 pub fn encode_execute_and_bid(route: &PlannedRoute) -> Bytes {
     assert!(route.step_count > 0 && route.step_count <= MAX_STEPS_PER_TX, "step_count out of range");
     assert!(route.bid_bps <= MAX_BID_BPS, "bid_bps above 100%");
     assert!(route.bid_bps == 0 || route.flash_token == addrs::WETH, "a bid needs WETH as the flash token");
+    let mut local_steps = [SwapStep::default(); MAX_STEPS_PER_TX];
+    local_steps[..route.step_count].copy_from_slice(&route.steps[..route.step_count]);
+    apply_v4_batch_flags(&mut local_steps[..route.step_count]);
     let mut steps: Vec<Step> = Vec::with_capacity(route.step_count);
     for i in 0..route.step_count {
-        steps.push(to_abi_step(&route.steps[i]));
+        steps.push(to_abi_step(&local_steps[i]));
     }
     let call = executeAndBidCall {
         flashSource: route.flash_source as u8,
@@ -198,7 +260,6 @@ pub fn encode_execute_and_bid(route: &PlannedRoute) -> Bytes {
 /// multi-cycle routes. Falls back cleanly to ABI-encoded `executeAndBid` if any amount exceeds
 /// `u128::MAX` or flags exceed 3 bits.
 pub fn encode_execute_packed(route: &PlannedRoute) -> Bytes {
-    use crate::types::VenueKind;
     assert!(route.step_count > 0 && route.step_count <= MAX_STEPS_PER_TX, "step_count out of range");
     assert!(route.bid_bps <= MAX_BID_BPS, "bid_bps above 100%");
     assert!(route.bid_bps == 0 || route.flash_token == addrs::WETH, "a bid needs WETH as the flash token");
@@ -209,6 +270,9 @@ pub fn encode_execute_packed(route: &PlannedRoute) -> Bytes {
         return encode_execute_and_bid(route);
     };
     let n = route.step_count;
+    let mut local_steps = [SwapStep::default(); MAX_STEPS_PER_TX];
+    local_steps[..n].copy_from_slice(&route.steps[..n]);
+    apply_v4_batch_flags(&mut local_steps[..n]);
     let mut buf = Vec::with_capacity(57 + n * 80);
     buf.push(route.flash_source as u8);
     buf.extend_from_slice(route.flash_token.as_slice());
@@ -217,10 +281,10 @@ pub fn encode_execute_packed(route: &PlannedRoute) -> Bytes {
     buf.extend_from_slice(&route.bid_bps.to_be_bytes());
     buf.extend_from_slice(&(n as u16).to_be_bytes());
     for i in 0..n {
-        let s = &route.steps[i];
+        let s = &local_steps[i];
         assert!(s.fee < (1 << 24), "fee must fit uint24");
         assert!((-(1 << 23)..(1 << 23)).contains(&s.tick_spacing), "tick spacing must fit int24");
-        if s.flags > 7 {
+        if s.flags > 63 {
             return encode_execute_and_bid(route);
         }
         let has_ovr = !s.amount_override.is_zero();
@@ -232,7 +296,7 @@ pub fn encode_execute_packed(route: &PlannedRoute) -> Bytes {
         } else {
             0u128
         };
-        let meta = u8::from(s.zero_for_one) | (u8::from(has_ovr) << 1) | ((s.flags & 7) << 2);
+        let meta = u8::from(s.zero_for_one) | (u8::from(has_ovr) << 1) | ((s.flags & 63) << 2);
         buf.push(s.kind as u8);
         buf.push(meta);
         buf.extend_from_slice(s.pool.as_slice());
@@ -252,10 +316,15 @@ pub fn encode_execute_packed(route: &PlannedRoute) -> Bytes {
                 buf.push(s.curve_i);
                 buf.push(s.curve_j);
             }
-            VenueKind::BalancerV2 => {
+            VenueKind::BalancerV2 | VenueKind::Ekubo => {
                 buf.extend_from_slice(s.pool_id.as_slice());
             }
-            VenueKind::UniV3 | VenueKind::Erc4626 | VenueKind::LitePsm | VenueKind::FluidDex => {}
+            VenueKind::UniV3
+            | VenueKind::Erc4626
+            | VenueKind::LitePsm
+            | VenueKind::FluidDex
+            | VenueKind::BalancerV3
+            | VenueKind::MaverickV2 => {}
         }
         if has_ovr {
             buf.extend_from_slice(&ovr_u128.to_be_bytes());
@@ -274,7 +343,14 @@ pub fn decode_execute_and_bid(data: &[u8]) -> Result<PlannedRoute, alloy_sol_typ
     for (i, s) in call.steps.iter().enumerate() {
         route.steps[i] = from_abi_step(s);
     }
-    route.flash_source = if call.flashSource == 0 { FlashSource::MorphoBlue } else { FlashSource::BalancerV2 };
+    route.flash_source = match call.flashSource {
+        0 => FlashSource::MorphoBlue,
+        1 => FlashSource::BalancerV2,
+        2 => FlashSource::UniV4,
+        3 => FlashSource::Auto,
+        4 => FlashSource::BalancerV3,
+        _ => FlashSource::Auto,
+    };
     route.flash_token = call.token;
     route.amount_in = call.amountIn;
     route.min_profit = call.minProfit;
@@ -331,6 +407,21 @@ pub fn make_step(graph: &PoolGraph, edge: &Edge) -> SwapStep {
             if s.native_eth {
                 step.flags |= FLAG_NATIVE;
             }
+        }
+        PoolData::Ekubo(s) => {
+            step.pool = addrs::EKUBO_CORE;
+            step.pool_id = s.config;
+            step.fee = s.fee_ppm();
+            step.tick_spacing = s.tick_spacing as i32;
+            step.hooks = s.extension;
+            if s.token0_is_eth {
+                step.flags |= FLAG_NATIVE;
+            }
+        }
+        PoolData::BalancerV3(_) => {}
+        PoolData::MaverickV2(_) => {
+            // tickSpacing == 0 signals unbounded tickLimit in FlashArb._swapMaverickV2.
+            step.tick_spacing = 0;
         }
     }
     step
@@ -572,5 +663,82 @@ mod tests {
         });
         let s = make_step(&g, &find(&g, ring, weth));
         assert_eq!((s.kind, s.pool, s.token_in, s.token_out, s.zero_for_one, s.fee), (VenueKind::RingV2, Address::repeat_byte(0xe7), addrs::WETH, addrs::WBTC, false, 3000));
+    }
+
+    #[test]
+    fn v4_multi_hop_batch_flag_and_flash_providers() {
+        let mut r = PlannedRoute::default();
+        r.flash_source = FlashLoanProvider::UniV4;
+        r.amount_in = U256::from(10_000_000_000_000_000_000u128);
+        r.min_profit = U256::from(1u64);
+        r.bid_bps = 8_000;
+        r.step_count = 3;
+        r.steps[0] = SwapStep {
+            kind: VenueKind::UniV4,
+            pool: addrs::UNI_V4_POOL_MANAGER,
+            pool_id: B256::repeat_byte(0x11),
+            token_in: addrs::WETH,
+            token_out: addrs::USDC,
+            zero_for_one: true,
+            fee: 500,
+            tick_spacing: 10,
+            flags: FLAG_NATIVE,
+            ..SwapStep::default()
+        };
+        r.steps[1] = SwapStep {
+            kind: VenueKind::UniV4,
+            pool: addrs::UNI_V4_POOL_MANAGER,
+            pool_id: B256::repeat_byte(0x22),
+            token_in: addrs::USDC,
+            token_out: addrs::DAI,
+            zero_for_one: true,
+            fee: 100,
+            tick_spacing: 1,
+            flags: 0,
+            ..SwapStep::default()
+        };
+        r.steps[2] = SwapStep {
+            kind: VenueKind::UniV4,
+            pool: addrs::UNI_V4_POOL_MANAGER,
+            pool_id: B256::repeat_byte(0x33),
+            token_in: addrs::DAI,
+            token_out: addrs::WETH,
+            zero_for_one: false,
+            fee: 500,
+            tick_spacing: 10,
+            flags: FLAG_NATIVE,
+            ..SwapStep::default()
+        };
+        let encoded = encode_execute_and_bid(&r);
+        let decoded = decode_execute_and_bid(&encoded).expect("decodes V4 batch route");
+        assert_eq!(decoded.flash_source, FlashSource::UniV4);
+        // Hop 0: native promoted to 0x02 + batch continue 0x04
+        assert_eq!(decoded.steps[0].flags, FLAG_V4_NATIVE | FLAG_V4_BATCH_CONTINUE);
+        // Hop 1: non-native + batch continue 0x04
+        assert_eq!(decoded.steps[1].flags, FLAG_V4_BATCH_CONTINUE);
+        // Hop 2 (final V4 hop): native promoted to 0x02, batch continue 0x04 CLEAR
+        assert_eq!(decoded.steps[2].flags, FLAG_V4_NATIVE);
+
+        // Verify all 5 FlashSource variants + 3 new VenueKind variants + FLAG_SPLIT_LEG roundtrip in both ABI & packed.
+        for fs in [FlashSource::MorphoBlue, FlashSource::BalancerV2, FlashSource::UniV4, FlashSource::Auto, FlashSource::BalancerV3] {
+            let mut rt = PlannedRoute::default();
+            rt.flash_source = fs;
+            rt.amount_in = U256::from(1_000_000_000_000_000_000u128);
+            rt.min_profit = U256::from(1u64);
+            rt.bid_bps = 5_000;
+            rt.step_count = 3;
+            rt.steps[0] = SwapStep { kind: VenueKind::Ekubo, pool: addrs::EKUBO_CORE, pool_id: B256::repeat_byte(0xee), token_in: addrs::WETH, token_out: addrs::USDC, flags: FLAG_SPLIT_LEG, amount_override: U256::from(500_000_000_000_000_000u128), ..SwapStep::default() };
+            rt.steps[1] = SwapStep { kind: VenueKind::BalancerV3, pool: Address::repeat_byte(0xb3), token_in: addrs::USDC, token_out: addrs::DAI, ..SwapStep::default() };
+            rt.steps[2] = SwapStep { kind: VenueKind::MaverickV2, pool: Address::repeat_byte(0x92), token_in: addrs::DAI, token_out: addrs::WETH, ..SwapStep::default() };
+            let cd = encode_execute_and_bid(&rt);
+            let bk = decode_execute_and_bid(&cd).expect("roundtrips new venues & flash sources");
+            assert_eq!(bk.flash_source, fs);
+            assert_eq!(bk.steps[0].kind, VenueKind::Ekubo);
+            assert_eq!(bk.steps[0].flags & FLAG_SPLIT_LEG, FLAG_SPLIT_LEG);
+            assert_eq!(bk.steps[1].kind, VenueKind::BalancerV3);
+            assert_eq!(bk.steps[2].kind, VenueKind::MaverickV2);
+            let packed = encode_execute_packed(&rt);
+            assert_eq!(packed[..4], executePackedCall::SELECTOR);
+        }
     }
 }

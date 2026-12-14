@@ -1,6 +1,8 @@
 //! Ethereum Mainnet QuoterV2 multi-tick verification + SwapRouter02 EIP-1559 execution leg
+//! (both direct single-hop and multi-hop `token -> WETH -> USDC` routing)
 //! for the HyperCore <-> Ethereum cross-chain CEX-DEX engine.
 
+use super::quote::Request;
 use alloy_consensus::{SignableTransaction, TxEip1559};
 use alloy_primitives::{Address, Bytes, TxKind, U256, address};
 use alloy_signer::SignerSync;
@@ -39,6 +41,33 @@ sol! {
         uint160 sqrtPriceLimitX96;
     }
     function exactInputSingle(ExactInputSingleParams params) external payable returns (uint256 amountOut);
+
+    struct ExactOutputSingleParams {
+        address tokenIn;
+        address tokenOut;
+        uint24 fee;
+        address recipient;
+        uint256 amountOut;
+        uint256 amountInMaximum;
+        uint160 sqrtPriceLimitX96;
+    }
+    function exactOutputSingle(ExactOutputSingleParams params) external payable returns (uint256 amountIn);
+
+    struct ExactInputParams {
+        bytes path;
+        address recipient;
+        uint256 amountIn;
+        uint256 amountOutMinimum;
+    }
+    function exactInput(ExactInputParams params) external payable returns (uint256 amountOut);
+
+    struct ExactOutputParams {
+        bytes path;
+        address recipient;
+        uint256 amountOut;
+        uint256 amountInMaximum;
+    }
+    function exactOutput(ExactOutputParams params) external payable returns (uint256 amountIn);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -115,8 +144,33 @@ pub async fn quote_eth_univ3_exact(
     })
 }
 
+/// Encode a Uniswap V3 packed multi-hop path: `[token0(20B)][fee0(3B)][token1(20B)]...`.
+pub fn encode_multihop_path(tokens: &[Address], fees_ppm: &[u32]) -> Result<Bytes, String> {
+    if tokens.len() < 2 || tokens.len() != fees_ppm.len() + 1 {
+        return Err("invalid multihop path dimensions".into());
+    }
+    let mut path = Vec::with_capacity(tokens.len() * 20 + fees_ppm.len() * 3);
+    for (i, tok) in tokens.iter().enumerate() {
+        path.extend_from_slice(tok.as_slice());
+        if let Some(&fee) = fees_ppm.get(i) {
+            if fee > 0xFF_FFFF {
+                return Err("fee exceeds uint24".into());
+            }
+            path.extend_from_slice(&fee.to_be_bytes()[1..]);
+        }
+    }
+    Ok(Bytes::from(path))
+}
+
 /// Encode SwapRouter02.exactInputSingle() calldata with strict min-output slippage guard.
-pub fn encode_swap_router_single(token_in: Address, token_out: Address, fee_ppm: u32, recipient: Address, amount_in: U256, amount_out_min: U256) -> Bytes {
+pub fn encode_swap_router_single(
+    token_in: Address,
+    token_out: Address,
+    fee_ppm: u32,
+    recipient: Address,
+    amount_in: U256,
+    amount_out_min: U256,
+) -> Bytes {
     Bytes::from(
         exactInputSingleCall {
             params: ExactInputSingleParams {
@@ -131,6 +185,97 @@ pub fn encode_swap_router_single(token_in: Address, token_out: Address, fee_ppm:
         }
         .abi_encode(),
     )
+}
+
+/// Encode SwapRouter02.exactOutputSingle() calldata with strict max-input slippage guard.
+pub fn encode_swap_router_exact_output_single(
+    token_in: Address,
+    token_out: Address,
+    fee_ppm: u32,
+    recipient: Address,
+    amount_out: U256,
+    amount_in_max: U256,
+) -> Bytes {
+    Bytes::from(
+        exactOutputSingleCall {
+            params: ExactOutputSingleParams {
+                tokenIn: token_in,
+                tokenOut: token_out,
+                fee: alloy_primitives::aliases::U24::from(fee_ppm),
+                recipient,
+                amountOut: amount_out,
+                amountInMaximum: amount_in_max,
+                sqrtPriceLimitX96: alloy_primitives::aliases::U160::ZERO,
+            },
+        }
+        .abi_encode(),
+    )
+}
+
+/// Encode SwapRouter02.exactInput() calldata for multi-hop paths (e.g. `token -> WETH -> USDC`).
+pub fn encode_swap_router_exact_input(
+    path: Bytes,
+    recipient: Address,
+    amount_in: U256,
+    amount_out_min: U256,
+) -> Bytes {
+    Bytes::from(
+        exactInputCall {
+            params: ExactInputParams {
+                path,
+                recipient,
+                amountIn: amount_in,
+                amountOutMinimum: amount_out_min,
+            },
+        }
+        .abi_encode(),
+    )
+}
+
+/// Encode SwapRouter02.exactOutput() calldata for multi-hop paths.
+/// Note: Uniswap V3 `exactOutput` expects `path` encoded in REVERSE (`tokenOut -> ... -> tokenIn`),
+/// which matches `Request::path` directly (`base -> WETH -> stable`).
+pub fn encode_swap_router_exact_output(
+    path: Bytes,
+    recipient: Address,
+    amount_out: U256,
+    amount_in_max: U256,
+) -> Bytes {
+    Bytes::from(
+        exactOutputCall {
+            params: ExactOutputParams {
+                path,
+                recipient,
+                amountOut: amount_out,
+                amountInMaximum: amount_in_max,
+            },
+        }
+        .abi_encode(),
+    )
+}
+
+/// Encode the exact SwapRouter02 calldata for a verified `quote::Request`, supporting both:
+/// - Direct stable/base pools (`exactInputSingle` / `exactOutputSingle`)
+/// - Multi-hop `token -> WETH -> USDC` pools (`exactInput` / `exactOutput`)
+pub fn encode_swap_router_for_request(
+    req: &Request,
+    fee_ppm: u32,
+    recipient: Address,
+    quote_amount: U256,
+) -> Bytes {
+    if req.direct() {
+        if req.sell_base() {
+            encode_swap_router_single(req.base, req.stable, fee_ppm, recipient, req.units, quote_amount)
+        } else {
+            encode_swap_router_exact_output_single(req.stable, req.base, fee_ppm, recipient, req.units, quote_amount)
+        }
+    } else if req.sell_base() {
+        // Forward multi-hop path: base -> WETH -> stable
+        encode_swap_router_exact_input(req.path.clone(), recipient, req.units, quote_amount)
+    } else {
+        // Reverse multi-hop path required by exactOutput: base -> WETH -> stable (tokenOut -> WETH -> tokenIn)
+        encode_swap_router_exact_output(req.path.clone(), recipient, req.units, quote_amount)
+    }
 }
 
 /// Sign and send a private Ethereum Mainnet SwapRouter02 tx via Flashbots Protect after eth_call pre-check.
@@ -209,11 +354,49 @@ pub async fn submit_eth_swap_private(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cross_chain::{shadow::SHADOW_POOLS, types::*};
+
     #[test]
     fn swap_router_encoding_and_token_lookup() {
         assert_eq!(eth_token_address("ETH"), Some(ETH_WETH));
         assert_eq!(eth_token_address("PAXG"), Some(address!("0x45804880De22913dAFE09f4980848ECE6EcbAf78")));
         let cd = encode_swap_router_single(ETH_WETH, ETH_USDC, 500, Address::ZERO, U256::from(1_000_000_000_000_000_000u128), U256::from(1000u64));
         assert!(cd.len() > 200);
+    }
+
+    #[test]
+    fn multihop_path_and_router_calldata_roundtrip() {
+        let aave = eth_token_address("AAVE").unwrap();
+        let path = encode_multihop_path(&[aave, ETH_WETH, ETH_USDC], &[500, 100]).unwrap();
+        assert_eq!(path.len(), 66);
+        assert_eq!(&path[0..20], aave.as_slice());
+        assert_eq!(&path[23..43], ETH_WETH.as_slice());
+        assert_eq!(&path[46..66], ETH_USDC.as_slice());
+
+        let sell_plan = CrossPlan { direction: CrossDirection::SellEthBuyHl, optimal_size_base: 2.5, ..Default::default() };
+        let sell_req = Request::new(&SHADOW_POOLS[7], &sell_plan, 2).unwrap();
+        assert!(!sell_req.direct(), "AAVE-WETH pool must build a 2-hop WETH->USDC path");
+        let sell_cd = encode_swap_router_for_request(&sell_req, 500, Address::with_last_byte(9), U256::from(750_000_000u64));
+        let dec_in = exactInputCall::abi_decode(&sell_cd).expect("exactInput decode");
+        assert_eq!(dec_in.params.path, sell_req.path);
+        assert_eq!(dec_in.params.amountIn, sell_req.units);
+        assert_eq!(dec_in.params.amountOutMinimum, U256::from(750_000_000u64));
+
+        let buy_plan = CrossPlan { direction: CrossDirection::BuyEthSellHl, optimal_size_base: 2.5, ..Default::default() };
+        let buy_req = Request::new(&SHADOW_POOLS[7], &buy_plan, 2).unwrap();
+        let buy_cd = encode_swap_router_for_request(&buy_req, 500, Address::with_last_byte(9), U256::from(760_000_000u64));
+        let dec_out = exactOutputCall::abi_decode(&buy_cd).expect("exactOutput decode");
+        assert_eq!(dec_out.params.path, buy_req.path);
+        assert_eq!(dec_out.params.amountOut, buy_req.units);
+        assert_eq!(dec_out.params.amountInMaximum, U256::from(760_000_000u64));
+
+        // Direct pool still routes through exactInputSingle / exactOutputSingle
+        let direct_buy = Request::new(&SHADOW_POOLS[1], &buy_plan, 4).unwrap();
+        assert!(direct_buy.direct());
+        let direct_cd = encode_swap_router_for_request(&direct_buy, 500, Address::with_last_byte(9), U256::from(8_500_000_000u64));
+        let dec_s = exactOutputSingleCall::abi_decode(&direct_cd).expect("exactOutputSingle decode");
+        assert_eq!(dec_s.params.tokenIn, direct_buy.stable);
+        assert_eq!(dec_s.params.tokenOut, direct_buy.base);
+        assert_eq!(dec_s.params.amountOut, direct_buy.units);
     }
 }

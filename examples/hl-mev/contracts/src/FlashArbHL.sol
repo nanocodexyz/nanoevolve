@@ -3,9 +3,10 @@ pragma solidity ^0.8.28;
 
 /// @title FlashArbHL — HyperEVM (chain 999) atomic arbitrage executor with multi-source FlashLoans
 /// @notice Supports Morpho Blue (0 bps), HyperLend Aave V3 (4 bps), UniV3/AlgebraV3 callback flash swaps (0 bps),
-///         UniV2 callback flash swaps (0 bps), and self-funded execution across UniV2/Solidly, UniV3/AlgebraV3,
-///         ERC-4626, HIP-1 bridge, HIP-3 CoreWriter v1, and full L1Read precompile guards (0x0807-0x080e).
-///         Owner-only, strict profit guard, Solar-compiled.
+///         UniV2 callback flash swaps (0 bps), self-funded execution across UniV2/Solidly, UniV3/AlgebraV3,
+///         ERC-4626, WOOFi, CustomPMM, Valantis STEX, Balancer V3, HIP-1 bridge, HIP-3 CoreWriter v1,
+///         atomic executeSwapAndSpotSend (CoreWriter action=6), EIP-1153 transient guards, USDT0-safe approvals,
+///         and full L1Read precompile guards (0x0807-0x080e). Owner-only, strict profit guard, Solar-compiled.
 
 interface IERC20 {
     function balanceOf(address who) external view returns (uint256);
@@ -22,6 +23,43 @@ interface ILadderPool {
 
 interface IWooPP {
     function swap(address tokenIn, address tokenOut, uint256 amount, uint256 minimum, address to, address rebateTo) external;
+}
+
+interface ISovereignPool {
+    struct SovereignPoolSwapContextData {
+        bytes externalContext;
+        bytes verifierContext;
+        bytes swapCallbackContext;
+        bytes swapFeeModuleContext;
+    }
+    struct SovereignPoolSwapParams {
+        bool isSwapCallback;
+        bool isZeroToOne;
+        uint256 amountIn;
+        uint256 amountOutMin;
+        uint256 deadline;
+        address recipient;
+        address swapTokenOut;
+        SovereignPoolSwapContextData swapContext;
+    }
+    function swap(SovereignPoolSwapParams calldata _swapParams) external returns (uint256 amountInUsed, uint256 amountOut);
+}
+
+interface IBalancerV3Vault {
+    struct VaultSwapParams {
+        uint8 kind;
+        address pool;
+        address tokenIn;
+        address tokenOut;
+        uint256 amountGivenRaw;
+        uint256 limitRaw;
+        bytes userData;
+    }
+    function unlock(bytes calldata data) external returns (bytes memory result);
+    function swap(VaultSwapParams calldata params)
+        external returns (uint256 amountCalculated, uint256 amountIn, uint256 amountOut);
+    function settle(address token, uint256 amountHint) external returns (uint256 credit);
+    function sendTo(address token, address to, uint256 amount) external;
 }
 
 interface IUniswapV2Pair {
@@ -70,9 +108,13 @@ address constant CORE_WRITER = 0x3333333333333333333333333333333333333333;
 /// @dev Native HYPE HyperCore bridge system address.
 address constant HYPE_SYSTEM_ADDR = 0x2222222222222222222222222222222222222222;
 
-/// @dev Verified HyperEVM (chain 999) flash-loan lender addresses.
-address constant MORPHO_BLUE    = 0x68e37dE8d93d3496ae143F2E900490f6280C57cD;
-address constant HYPERLEND_POOL = 0x00A89d7a5A02160f20150EbEA7a2b5E4879A1A8b;
+/// @dev Verified HyperEVM (chain 999) flash-loan lender & venue addresses.
+address constant MORPHO_BLUE       = 0x68e37dE8d93d3496ae143F2E900490f6280C57cD;
+address constant HYPERLEND_POOL    = 0x00A89d7a5A02160f20150EbEA7a2b5E4879A1A8b;
+address constant LADDER_HYPE_USDC  = 0xeD2EF1b02f2d82D238d6AF17e6404A4977b0feFA;
+address constant LADDER_HYPE_USDT  = 0xB9fA3BdfA88dA2dC78C20ca03472E043992C6671;
+address constant WOOPP_POOL        = 0x5520385bFcf07Ec87C4c53A7d8d65595Dff69FA4;
+address constant BALANCER_V3_VAULT = 0xbA1333333333a1BA1108E8412f11850A5C319bA9;
 
 /// @dev Flash-loan source identifiers.
 uint8 constant FLASH_SELF        = 0;
@@ -93,7 +135,10 @@ uint160 constant MAX_SQRT_RATIO_MINUS_ONE = 146144670348521010328727305220398882
 uint256 constant MAX_STEPS = 12;
 
 struct Step {
-    uint8   kind;        // 0=V2, 1=V3, 2=AlgebraV3, 3=Solidly, 4=ERC4626, 5=CoreWriter, 6=Hip1Bridge, 7=Quoted, 8=WooPP
+    uint8   kind;        // 0=V2, 1=V3, 2=AlgebraV3, 3=Solidly, 4=ERC4626, 5=CoreWriter,
+                         // 6=CustomPMM (or Hip1Bridge when tokenIn==tokenOut),
+                         // 7=ValantisSTEX (or legacy Quoted Ladder for 0xeD2E/0xB9fA),
+                         // 8=BalancerV3 (or legacy WooPP for 0x5520), 9=WooPP
     address pool;
     address tokenIn;
     address tokenOut;
@@ -122,10 +167,11 @@ contract FlashArbHL {
     address public immutable owner;
     address public constant WHYPE = 0x5555555555555555555555555555555555555555;
 
-    uint256 private _locked;
-    address private _expectedPool;
-    address private _expectedFlashLender;
-    uint8   private _flashMode;
+    // EIP-1153 transient guards (zero SSTORE per tx).
+    uint256 private transient _locked;
+    address private transient _expectedPool;
+    address private transient _expectedFlashLender;
+    uint8   private transient _flashMode;
 
     error NotOwner();
     error Reentrant();
@@ -228,6 +274,85 @@ contract FlashArbHL {
         }
     }
 
+    /// @notice Execute compact packed EVM DEX swap(s) and immediately dispatch CoreWriter action=6 (SpotSend) in the same tx.
+    /// @dev packedSteps layout: 1-byte numSteps (1..12) + N * 65-byte records:
+    ///      [0] kind (0=V2,1=V3,2=Algebra,3=Solidly,4=ERC4626,5=WOOFi,6=CustomPMM,7=ValantisSTEX,8=BalancerV3),
+    ///      [1..21] pool, [21..41] tokenIn, [41..61] tokenOut, [61] flags (bit0=zeroForOne/deposit, bit1=isStable), [62..65] uint24 fee.
+    function executeSwapAndSpotSend(
+        bytes calldata packedSteps,
+        address tokenIn,
+        uint256 amountIn,
+        address l1Destination,
+        uint64 hlTokenId,
+        uint64 spotSendWei
+    ) external onlyOwner nonReentrant returns (uint256 amountOut) {
+        if (l1Destination == address(0)) revert BadRoute();
+        if (packedSteps.length > 0) {
+            if (amountIn == 0) revert BadRoute();
+            amountOut = _runPackedSteps(packedSteps, tokenIn, amountIn);
+        } else {
+            amountOut = amountIn;
+        }
+        bytes memory rawAction = abi.encodePacked(
+            CORE_WRITER_VERSION,
+            ACTION_SPOT_SEND,
+            abi.encode(l1Destination, hlTokenId, spotSendWei)
+        );
+        (bool ok,) = CORE_WRITER.call(
+            abi.encodeWithSelector(ICoreWriter.sendRawAction.selector, rawAction)
+        );
+        if (!ok) revert CoreWriterFailed();
+    }
+
+    function _runPackedSteps(bytes calldata packedSteps, address expectedTokenIn, uint256 amountIn)
+        internal
+        returns (uint256 carry)
+    {
+        uint256 n = uint8(packedSteps[0]);
+        if (n == 0 || n > MAX_STEPS || packedSteps.length != 1 + n * 65) revert BadRoute();
+        carry = amountIn;
+
+        for (uint256 i = 0; i < n; ) {
+            uint8 kind;
+            address pool;
+            address tIn;
+            address tOut;
+            uint8 flags;
+            uint24 fee;
+            assembly {
+                let off := add(add(packedSteps.offset, 1), mul(i, 65))
+                kind  := byte(0, calldataload(off))
+                pool  := shr(96, calldataload(add(off, 1)))
+                tIn   := shr(96, calldataload(add(off, 21)))
+                tOut  := shr(96, calldataload(add(off, 41)))
+                flags := byte(0, calldataload(add(off, 61)))
+                fee   := shr(232, calldataload(add(off, 62)))
+            }
+            if (i == 0 && expectedTokenIn != address(0) && tIn != expectedTokenIn) revert BadStep(0);
+            Step memory s = Step({
+                kind: kind,
+                pool: pool,
+                tokenIn: tIn,
+                tokenOut: tOut,
+                zeroForOne: (flags & 1) != 0,
+                fee: fee,
+                amountOverride: 0,
+                extra: (kind == 3 && (flags & 2) != 0) ? bytes(hex"01") : bytes("")
+            });
+            if (kind == 0) carry = _swapV2(s, carry);
+            else if (kind == 1) carry = _swapV3(s, carry);
+            else if (kind == 2) carry = _swapAlgebra(s, carry);
+            else if (kind == 3) carry = _swapSolidly(s, carry);
+            else if (kind == 4) carry = _swap4626(s, carry);
+            else if (kind == 5) carry = _swapWooPP(s, carry, i);
+            else if (kind == 6) carry = _swapCustomPMM(s, carry, i);
+            else if (kind == 7) carry = _swapValantisSTEX(s, carry, i);
+            else if (kind == 8) carry = _swapBalancerV3(s, carry, i);
+            else revert UnknownKind(kind);
+            unchecked { ++i; }
+        }
+    }
+
     function _sliceTail(Step[] calldata steps) internal pure returns (Step[] memory tail) {
         uint256 m = steps.length - 1;
         tail = new Step[](m);
@@ -314,27 +439,22 @@ contract FlashArbHL {
         _transfer(tokenIn, msg.sender, owed);
     }
 
-    /// @notice UniV2 flash-swap callback (0 bps extra fee).
     function uniswapV2Call(address sender, uint256 amount0, uint256 amount1, bytes calldata data) external {
         _handleV2Callback(sender, amount0, amount1, data);
     }
 
-    /// @notice HyperSwap V2 flash-swap callback.
     function hyperswapV2Call(address sender, uint256 amount0, uint256 amount1, bytes calldata data) external {
         _handleV2Callback(sender, amount0, amount1, data);
     }
 
-    /// @notice PancakeV2-fork flash-swap callback.
     function pancakeCall(address sender, uint256 amount0, uint256 amount1, bytes calldata data) external {
         _handleV2Callback(sender, amount0, amount1, data);
     }
 
-    /// @notice Solidly / KittenSwap V2 volatile flash-swap callback (verified live on chain 999).
     function hook(address sender, uint256 amount0, uint256 amount1, bytes calldata data) external {
         _handleV2Callback(sender, amount0, amount1, data);
     }
 
-    /// @notice Generic Solidly flash-swap callback.
     function solidlyCall(address sender, uint256 amount0, uint256 amount1, bytes calldata data) external {
         _handleV2Callback(sender, amount0, amount1, data);
     }
@@ -437,33 +557,125 @@ contract FlashArbHL {
         if (s.kind == 3) return _swapSolidly(s, amountIn);
         if (s.kind == 4) return _swap4626(s, amountIn);
         if (s.kind == 5) return _swapCoreWriter(s, amountIn, idx);
-        if (s.kind == 6) return _swapHip1Bridge(s, amountIn);
-        if (s.kind == 7 || s.kind == 8) return _swapQuoted(s, amountIn, idx);
+        if (s.kind == 6) {
+            if (s.tokenIn == s.tokenOut) return _swapHip1Bridge(s, amountIn);
+            return _swapCustomPMM(s, amountIn, idx);
+        }
+        if (s.kind == 7) {
+            if (s.pool == LADDER_HYPE_USDC || s.pool == LADDER_HYPE_USDT) {
+                return _swapCustomPMM(s, amountIn, idx);
+            }
+            return _swapValantisSTEX(s, amountIn, idx);
+        }
+        if (s.kind == 8) {
+            if (s.pool == WOOPP_POOL) {
+                return _swapWooPP(s, amountIn, idx);
+            }
+            return _swapBalancerV3(s, amountIn, idx);
+        }
+        if (s.kind == 9) return _swapWooPP(s, amountIn, idx);
         revert UnknownKind(s.kind);
     }
 
-    // ---- kinds 7 & 8: on-chain oracle quotes ----
-    function _swapQuoted(Step memory s, uint256 amount, uint256 idx) internal returns (uint256 received) {
-        if (s.tokenIn == s.tokenOut || amount == 0) revert BadStep(idx);
+    // ---- kind 6: CustomPMM (0xB9fA..., 0xeD2E..., generic ILadderPool / custom calldata PMM) ----
+
+    function _swapCustomPMM(Step memory s, uint256 amount, uint256 idx) internal returns (uint256 received) {
+        if (s.tokenIn == s.tokenOut || amount == 0 || s.pool == address(0)) revert BadStep(idx);
         uint256 beforeBalance = IERC20(s.tokenOut).balanceOf(address(this));
-        if (s.kind == 7) {
-            address quote;
-            if (s.pool == 0xeD2EF1b02f2d82D238d6AF17e6404A4977b0feFA) {
-                quote = address(bytes20(hex"b88339cb7199b77e23db6e890353e22632ba630f"));
-            } else if (s.pool == 0xB9fA3BdfA88dA2dC78C20ca03472E043992C6671) {
-                quote = address(bytes20(hex"b8ce59fc3717ada4c02eadf9682a9e934f625ebb"));
-            } else revert BadStep(idx);
-            if (!((s.tokenIn == WHYPE && s.tokenOut == quote) || (s.tokenIn == quote && s.tokenOut == WHYPE))) {
-                revert BadStep(idx);
-            }
-            _approve(s.tokenIn, s.pool, amount);
-            ILadderPool(s.pool).swapExactIn(s.tokenIn, amount, 1, address(this), block.timestamp);
-            _approve(s.tokenIn, s.pool, 0);
+        _approve(s.tokenIn, s.pool, amount);
+        if (s.extra.length >= 4) {
+            (bool ok,) = s.pool.call(s.extra);
+            if (!ok) revert BadStep(idx);
         } else {
-            if (s.pool != 0x5520385bFcf07Ec87C4c53A7d8d65595Dff69FA4) revert BadStep(idx);
-            _transfer(s.tokenIn, s.pool, amount);
-            IWooPP(s.pool).swap(s.tokenIn, s.tokenOut, amount, 1, address(this), address(0));
+            ILadderPool(s.pool).swapExactIn(s.tokenIn, amount, 1, address(this), block.timestamp);
         }
+        _approveRaw(s.tokenIn, s.pool, 0);
+        received = IERC20(s.tokenOut).balanceOf(address(this)) - beforeBalance;
+        if (received == 0) revert BadStep(idx);
+    }
+
+    // ---- kind 7: Valantis STEX SovereignPool ----
+
+    function _swapValantisSTEX(Step memory s, uint256 amount, uint256 idx) internal returns (uint256 received) {
+        if (s.tokenIn == s.tokenOut || amount == 0 || s.pool == address(0)) revert BadStep(idx);
+        uint256 beforeBalance = IERC20(s.tokenOut).balanceOf(address(this));
+        _approve(s.tokenIn, s.pool, amount);
+        ISovereignPool(s.pool).swap(
+            ISovereignPool.SovereignPoolSwapParams({
+                isSwapCallback: false,
+                isZeroToOne: s.zeroForOne,
+                amountIn: amount,
+                amountOutMin: 1,
+                deadline: block.timestamp,
+                recipient: address(this),
+                swapTokenOut: s.tokenOut,
+                swapContext: ISovereignPool.SovereignPoolSwapContextData({
+                    externalContext: s.extra,
+                    verifierContext: "",
+                    swapCallbackContext: "",
+                    swapFeeModuleContext: ""
+                })
+            })
+        );
+        _approveRaw(s.tokenIn, s.pool, 0);
+        received = IERC20(s.tokenOut).balanceOf(address(this)) - beforeBalance;
+        if (received == 0) revert BadStep(idx);
+    }
+
+    // ---- kind 8: Balancer V3 (direct Vault unlock -> swap -> settle -> sendTo, zero Permit2) ----
+
+    function _swapBalancerV3(Step memory s, uint256 amount, uint256 idx) internal returns (uint256 amountOut) {
+        if (s.tokenIn == s.tokenOut || amount == 0 || s.pool == address(0)) revert BadStep(idx);
+        address vault = BALANCER_V3_VAULT;
+        bytes memory userData;
+        if (s.extra.length >= 20) {
+            bytes memory ex = s.extra;
+            address customVault;
+            assembly {
+                customVault := shr(96, mload(add(ex, 32)))
+            }
+            if (customVault != address(0)) vault = customVault;
+            if (ex.length > 20) {
+                uint256 uLen = ex.length - 20;
+                userData = new bytes(uLen);
+                for (uint256 k = 0; k < uLen; k++) {
+                    userData[k] = ex[k + 20];
+                }
+            }
+        }
+        _expectedPool = vault;
+        bytes memory res = IBalancerV3Vault(vault).unlock(
+            abi.encodeCall(this.balancerV3SwapHook, (s.pool, s.tokenIn, s.tokenOut, amount, userData))
+        );
+        if (_expectedPool != address(0)) revert BadCaller();
+        amountOut = abi.decode(res, (uint256));
+        if (amountOut == 0) revert BadStep(idx);
+    }
+
+    function balancerV3SwapHook(
+        address pool,
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        bytes calldata userData
+    ) external returns (uint256 amountOut) {
+        if (msg.sender != _expectedPool || msg.sender == address(0)) revert BadCaller();
+        _expectedPool = address(0);
+        (,, amountOut) = IBalancerV3Vault(msg.sender).swap(
+            IBalancerV3Vault.VaultSwapParams(0, pool, tokenIn, tokenOut, amountIn, 1, userData)
+        );
+        _transfer(tokenIn, msg.sender, amountIn);
+        IBalancerV3Vault(msg.sender).settle(tokenIn, amountIn);
+        IBalancerV3Vault(msg.sender).sendTo(tokenOut, address(this), amountOut);
+    }
+
+    // ---- WOOFi (legacy kind=8 on 0x5520... / explicit kind=9 / packed kind=5) ----
+
+    function _swapWooPP(Step memory s, uint256 amount, uint256 idx) internal returns (uint256 received) {
+        if (s.tokenIn == s.tokenOut || amount == 0 || s.pool == address(0)) revert BadStep(idx);
+        uint256 beforeBalance = IERC20(s.tokenOut).balanceOf(address(this));
+        _transfer(s.tokenIn, s.pool, amount);
+        IWooPP(s.pool).swap(s.tokenIn, s.tokenOut, amount, 1, address(this), address(0));
         received = IERC20(s.tokenOut).balanceOf(address(this)) - beforeBalance;
         if (received == 0) revert BadStep(idx);
     }
@@ -500,16 +712,7 @@ contract FlashArbHL {
     }
 
     function _swapAlgebra(Step memory s, uint256 amountIn) internal returns (uint256 amountOut) {
-        _expectedPool = s.pool;
-        (int256 a0, int256 a1) = IUniswapV3Pool(s.pool).swap(
-            address(this),
-            s.zeroForOne,
-            int256(amountIn),
-            s.zeroForOne ? MIN_SQRT_RATIO_PLUS_ONE : MAX_SQRT_RATIO_MINUS_ONE,
-            abi.encode(s.tokenIn)
-        );
-        if (_expectedPool != address(0)) revert BadCaller();
-        amountOut = uint256(-(s.zeroForOne ? a1 : a0));
+        return _swapV3(s, amountIn);
     }
 
     function _handleV3Callback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) internal {
@@ -529,60 +732,19 @@ contract FlashArbHL {
         }
     }
 
-    function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
-        _handleV3Callback(amount0Delta, amount1Delta, data);
-    }
-
-    function hyperswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
-        _handleV3Callback(amount0Delta, amount1Delta, data);
-    }
-
-    function pancakeV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
-        _handleV3Callback(amount0Delta, amount1Delta, data);
-    }
-
-    function algebraSwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
-        _handleV3Callback(amount0Delta, amount1Delta, data);
-    }
-
-    /// @notice Laminar V3 swap callback (verified live on chain 999 factory 0x40059a6f...).
-    function laminarV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
-        _handleV3Callback(amount0Delta, amount1Delta, data);
-    }
-
-    /// @notice Ramses / CL-fork V2 & V3 swap callbacks.
-    function ramsesV2SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
-        _handleV3Callback(amount0Delta, amount1Delta, data);
-    }
-
-    function ramsesV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
-        _handleV3Callback(amount0Delta, amount1Delta, data);
-    }
-
-    /// @notice Hybra / KittenSwap / ProjectX / Gliquid / Nest V3 swap callbacks.
-    function hybraV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
-        _handleV3Callback(amount0Delta, amount1Delta, data);
-    }
-
-    function kittenswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
-        _handleV3Callback(amount0Delta, amount1Delta, data);
-    }
-
-    function prjxV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
-        _handleV3Callback(amount0Delta, amount1Delta, data);
-    }
-
-    function gliquidSwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
-        _handleV3Callback(amount0Delta, amount1Delta, data);
-    }
-
-    function nestV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
-        _handleV3Callback(amount0Delta, amount1Delta, data);
-    }
-
-    function swapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external {
-        _handleV3Callback(amount0Delta, amount1Delta, data);
-    }
+    function uniswapV3SwapCallback(int256 a0, int256 a1, bytes calldata d) external { _handleV3Callback(a0, a1, d); }
+    function hyperswapV3SwapCallback(int256 a0, int256 a1, bytes calldata d) external { _handleV3Callback(a0, a1, d); }
+    function pancakeV3SwapCallback(int256 a0, int256 a1, bytes calldata d) external { _handleV3Callback(a0, a1, d); }
+    function algebraSwapCallback(int256 a0, int256 a1, bytes calldata d) external { _handleV3Callback(a0, a1, d); }
+    function laminarV3SwapCallback(int256 a0, int256 a1, bytes calldata d) external { _handleV3Callback(a0, a1, d); }
+    function ramsesV2SwapCallback(int256 a0, int256 a1, bytes calldata d) external { _handleV3Callback(a0, a1, d); }
+    function ramsesV3SwapCallback(int256 a0, int256 a1, bytes calldata d) external { _handleV3Callback(a0, a1, d); }
+    function hybraV3SwapCallback(int256 a0, int256 a1, bytes calldata d) external { _handleV3Callback(a0, a1, d); }
+    function kittenswapV3SwapCallback(int256 a0, int256 a1, bytes calldata d) external { _handleV3Callback(a0, a1, d); }
+    function prjxV3SwapCallback(int256 a0, int256 a1, bytes calldata d) external { _handleV3Callback(a0, a1, d); }
+    function gliquidSwapCallback(int256 a0, int256 a1, bytes calldata d) external { _handleV3Callback(a0, a1, d); }
+    function nestV3SwapCallback(int256 a0, int256 a1, bytes calldata d) external { _handleV3Callback(a0, a1, d); }
+    function swapCallback(int256 a0, int256 a1, bytes calldata d) external { _handleV3Callback(a0, a1, d); }
 
     // ---- kind 3: Solidly ----
 
@@ -668,7 +830,7 @@ contract FlashArbHL {
         return amountIn;
     }
 
-    // ---- kind 6: HIP-1 Bridge ----
+    // ---- HIP-1 Bridge (kind=6 when tokenIn == tokenOut) ----
 
     function _swapHip1Bridge(Step memory s, uint256 amountIn) internal returns (uint256) {
         address sysAddr = s.pool;
@@ -692,9 +854,22 @@ contract FlashArbHL {
         if (!ok || (ret.length > 0 && !abi.decode(ret, (bool)))) revert TransferFailed();
     }
 
+    function _approveRaw(address token, address spender, uint256 amount) internal {
+        (bool ok, bytes memory ret) = token.call(abi.encodeWithSelector(0x095ea7b3, spender, amount));
+        if (!ok || (ret.length > 0 && !abi.decode(ret, (bool)))) revert TransferFailed();
+    }
+
+    /// @dev USDT0-safe approve: resets non-zero allowance to 0 before setting target amount, checks return bool.
     function _approve(address token, address spender, uint256 amount) internal {
-        (bool ok,) = token.call(abi.encodeWithSelector(0x095ea7b3, spender, amount));
-        if (!ok) revert TransferFailed();
+        if (amount != 0) {
+            (bool okA, bytes memory retA) = token.staticcall(
+                abi.encodeWithSelector(0xdd62ed3e, address(this), spender)
+            );
+            if (okA && retA.length >= 32 && abi.decode(retA, (uint256)) != 0) {
+                _approveRaw(token, spender, 0);
+            }
+        }
+        _approveRaw(token, spender, amount);
     }
 
     // ---- Owner functions ----

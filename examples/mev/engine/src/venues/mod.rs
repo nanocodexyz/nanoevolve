@@ -4,9 +4,12 @@
 //! [ quote_pool ], [ spot_neg_log_rate ], [ apply_swap ] and [ refresh_edge_weights ].
 //! Every loop inside is bounded by a constant from [ crate::limits ] and checked by assertions.
 
+pub mod balancer_v3;
 pub mod curve;
+pub mod ekubo;
 pub mod encode;
 pub mod fluid;
+pub mod maverick_v2;
 pub mod psm;
 pub mod ring;
 pub mod univ2;
@@ -81,7 +84,7 @@ impl crate::strategy::VenueMath for ExactVenueMath {
         }
         // On WETH-out legs, quote a real 0.05 WETH probe so dust pools cannot present fake infinite rates.
         let from_addr = if edge.zero_for_one { pool.token0_addr } else { pool.token1_addr };
-        let r = if from_addr == crate::limits::addrs::WETH && matches!(pool.kind, crate::types::VenueKind::UniV2 | crate::types::VenueKind::RingV2 | crate::types::VenueKind::UniV3 | crate::types::VenueKind::UniV4 | crate::types::VenueKind::FluidDex) {
+        let r = if from_addr == crate::limits::addrs::WETH && matches!(pool.kind, crate::types::VenueKind::UniV2 | crate::types::VenueKind::RingV2 | crate::types::VenueKind::UniV3 | crate::types::VenueKind::UniV4 | crate::types::VenueKind::FluidDex | crate::types::VenueKind::Ekubo | crate::types::VenueKind::MaverickV2) {
             let probe = U256::from(50_000_000_000_000_000u128);
             let out = quote_pool(pool, edge, probe);
             if out.is_zero() { return crate::strategy::DEAD_EDGE_COST; }
@@ -140,6 +143,9 @@ pub fn quote_pool(pool: &PoolEntry, edge: &Edge, amount_in: U256) -> U256 {
         PoolData::Erc4626(s) => curve::erc4626_quote(s, edge.zero_for_one, amount_in),
         PoolData::LitePsm(s) => psm::quote(s, edge.zero_for_one, amount_in),
         PoolData::FluidDex(s) => fluid::quote(s, edge.zero_for_one, amount_in),
+        PoolData::Ekubo(s) => ekubo::quote(s, edge.zero_for_one, amount_in),
+        PoolData::BalancerV3(s) => balancer_v3::quote(s, i, j, amount_in),
+        PoolData::MaverickV2(s) => maverick_v2::quote(s, edge.zero_for_one, amount_in),
     }
 }
 
@@ -161,6 +167,9 @@ pub fn spot_rate(pool: &PoolEntry, edge: &Edge) -> f64 {
         PoolData::Erc4626(s) => curve::erc4626_spot_rate(s, edge.zero_for_one),
         PoolData::LitePsm(s) => psm::spot_rate(s, edge.zero_for_one),
         PoolData::FluidDex(s) => fluid::spot_rate(s, edge.zero_for_one),
+        PoolData::Ekubo(s) => ekubo::spot_rate(s, edge.zero_for_one),
+        PoolData::BalancerV3(s) => balancer_v3::spot_rate(s, i, j),
+        PoolData::MaverickV2(s) => maverick_v2::spot_rate(s, edge.zero_for_one),
     }
 }
 
@@ -212,6 +221,9 @@ pub fn apply_swap(pool: &mut PoolEntry, edge: &Edge, amount_in: U256, amount_out
         PoolData::Erc4626(s) => curve::erc4626_apply(s, edge.zero_for_one, amount_in, amount_out),
         PoolData::LitePsm(s) => psm::apply(s, edge.zero_for_one, amount_in, amount_out),
         PoolData::FluidDex(s) => fluid::apply(s, edge.zero_for_one, amount_in, amount_out),
+        PoolData::Ekubo(s) => ekubo::apply(s, edge.zero_for_one, amount_in, amount_out),
+        PoolData::BalancerV3(s) => balancer_v3::apply(s, i, j, amount_in, amount_out),
+        PoolData::MaverickV2(s) => maverick_v2::apply(s, edge.zero_for_one, amount_in, amount_out),
     }
 }
 
@@ -468,5 +480,154 @@ mod tests {
         }
         refresh_edge_weights(&mut g, id);
         assert!(!g.edges[0].active && g.edges[0].neg_log_rate == INACTIVE_NEG_LOG_RATE);
+    }
+
+    #[test]
+    fn ekubo_tick_math_quote_multi_tick_and_apply() {
+        assert_eq!(ekubo::tick_to_sqrt_ratio_x128(0), ekubo::Q128);
+        for t in [-500_000, -10_000, -1, 0, 1, 10_000, 500_000] {
+            let sr = ekubo::tick_to_sqrt_ratio_x128(t);
+            let rt = ekubo::sqrt_ratio_x128_to_tick(sr);
+            assert!((rt - t).abs() <= 1, "ekubo tick roundtrip {t} -> {rt}");
+        }
+        let mut ticks = [TickEntry::default(); MAX_TICKS_PER_POOL];
+        ticks[0] = TickEntry { tick: -10_000, liquidity_net: 2_000_000_000_000_000_000 };
+        ticks[1] = TickEntry { tick: -2_000, liquidity_net: 3_000_000_000_000_000_000 };
+        ticks[2] = TickEntry { tick: 2_000, liquidity_net: -3_000_000_000_000_000_000 };
+        ticks[3] = TickEntry { tick: 10_000, liquidity_net: -2_000_000_000_000_000_000 };
+        let fee_x64 = EkuboState::fee_x64_from_ppm(500);
+        let cfg = EkuboState::pack_config(Address::ZERO, fee_x64, 1000);
+        let st = EkuboState {
+            pool_id: ekubo::pool_id(TOK_A, TOK_B, cfg),
+            config: cfg,
+            extension: Address::ZERO,
+            sqrt_ratio_x128: ekubo::Q128,
+            liquidity: 5_000_000_000_000_000_000,
+            tick: 0,
+            fee_x64,
+            tick_spacing: 1000,
+            token0_is_eth: false,
+            tick_count: 4,
+            ticks,
+        };
+        let mut p = entry(20, VenueKind::Ekubo, PoolData::Ekubo(st));
+        let e01 = edge(PoolId(20), true, 0, 1);
+        let e10 = edge(PoolId(20), false, 1, 0);
+        let r01 = spot_rate(&p, &e01);
+        let r10 = spot_rate(&p, &e10);
+        assert!((r01 * r10 - (1.0 - 5e-4) * (1.0 - 5e-4)).abs() < 1e-6, "r01={r01} r10={r10}");
+        let amt = U256::from(20_000_000_000_000_000u128);
+        let out = quote_pool(&p, &e01, amt);
+        assert!(out > U256::ZERO && out < amt, "ekubo quote out={out}");
+        let r_before = spot_rate(&p, &e01);
+        apply_swap(&mut p, &e01, amt, out);
+        let r_after = spot_rate(&p, &e01);
+        assert!(r_after < r_before, "ekubo spot rate must worsen after swap");
+        let PoolData::Ekubo(after_st) = p.data else { unreachable!() };
+        assert!(after_st.sqrt_ratio_x128 < ekubo::Q128);
+    }
+
+    #[test]
+    fn balancer_v3_weighted_stable_and_rates() {
+        let e18 = 10u128.pow(18);
+        let e6 = 10u128.pow(6);
+        let mut st = BalancerV3State {
+            n_tokens: 2,
+            swap_fee: U256::from(3_000_000_000_000_000u64),
+            is_stable: false,
+            ..Default::default()
+        };
+        st.tokens[0] = TokenId(0);
+        st.tokens[1] = TokenId(1);
+        st.balances[0] = U256::from(1_000 * e18);
+        st.balances[1] = U256::from(1_200 * e6);
+        st.decimal_scaling_factors[0] = U256::from(1u64);
+        st.decimal_scaling_factors[1] = U256::from(10u128.pow(12));
+        st.token_rates[0] = U256::from(1_200_000_000_000_000_000u128);
+        st.token_rates[1] = U256::from(e18);
+        st.balances_scaled18[0] = U256::from(1_200 * e18);
+        st.balances_scaled18[1] = U256::from(1_200 * e18);
+        st.weights[0] = U256::from(e18 / 2);
+        st.weights[1] = U256::from(e18 / 2);
+        let mut p = entry(21, VenueKind::BalancerV3, PoolData::BalancerV3(st));
+        let e01 = edge(PoolId(21), true, 0, 1);
+        let out = quote_pool(&p, &e01, U256::from(10 * e18));
+        assert!(out > U256::from(11_500_000u64) && out < U256::from(12_000_000u64), "balv3 weighted out={out}");
+        assert_eq!(quote_pool(&p, &e01, U256::from(400 * e18)), U256::ZERO);
+        let r0 = spot_rate(&p, &e01);
+        apply_swap(&mut p, &e01, U256::from(10 * e18), out);
+        assert!(spot_rate(&p, &e01) < r0);
+
+        let mut s_st = BalancerV3State {
+            n_tokens: 2,
+            swap_fee: U256::from(400_000_000_000_000u64),
+            is_stable: true,
+            amp: U256::from(500_000u64),
+            ..Default::default()
+        };
+        for k in 0..2 {
+            s_st.tokens[k] = TokenId(k as u16);
+            s_st.balances[k] = U256::from(1_000_000 * e18);
+            s_st.balances_scaled18[k] = U256::from(1_000_000 * e18);
+            s_st.decimal_scaling_factors[k] = U256::from(1u64);
+            s_st.token_rates[k] = U256::from(e18);
+        }
+        let ps = entry(22, VenueKind::BalancerV3, PoolData::BalancerV3(s_st));
+        let es = edge(PoolId(22), true, 0, 1);
+        let sout = quote_pool(&ps, &es, U256::from(1_000 * e18));
+        assert!(sout > U256::from(999 * e18) && sout < U256::from(1_000 * e18), "balv3 stable out={sout}");
+    }
+
+    #[test]
+    fn maverick_v2_asymmetric_fees_multi_bin_and_apply() {
+        let e18 = 10u128.pow(18);
+        let mut bins = [MaverickBinEntry::default(); crate::limits::MAX_MAVERICK_BINS];
+        bins[0] = MaverickBinEntry { tick: -1, reserve_a: 0, reserve_b: 50 * e18 };
+        bins[1] = MaverickBinEntry { tick: 0, reserve_a: 50 * e18, reserve_b: 50 * e18 };
+        bins[2] = MaverickBinEntry { tick: 1, reserve_a: 50 * e18, reserve_b: 0 };
+        let st = MaverickV2State {
+            active_tick: 0,
+            tick_spacing: 100,
+            fee_a_in: 500_000_000_000_000,
+            fee_b_in: 3_000_000_000_000_000,
+            dec0: 18,
+            dec1: 18,
+            bin_count: 3,
+            bins,
+        };
+        let mut p = entry(23, VenueKind::MaverickV2, PoolData::MaverickV2(st));
+        let e01 = edge(PoolId(23), true, 0, 1);
+        let e10 = edge(PoolId(23), false, 1, 0);
+        let r01 = spot_rate(&p, &e01);
+        let r10 = spot_rate(&p, &e10);
+        let expect_prod = (1.0 - 0.0005) * (1.0 - 0.003);
+        assert!((r01 * r10 - expect_prod).abs() < 1e-6, "r01={r01} r10={r10} prod={}", r01 * r10);
+        let small = U256::from(10 * e18);
+        let out_small = quote_pool(&p, &e01, small);
+        assert!(out_small > U256::from(9 * e18) && out_small < U256::from(11 * e18), "small={out_small}");
+        let big = U256::from(80 * e18);
+        let out_big = quote_pool(&p, &e01, big);
+        assert!(out_big > U256::from(50 * e18) && out_big < U256::from(100 * e18), "big={out_big}");
+        apply_swap(&mut p, &e01, big, out_big);
+        let PoolData::MaverickV2(after) = p.data else { unreachable!() };
+        assert_eq!(after.active_tick, -1, "must cross into bin -1");
+        assert_eq!(after.bins[1].reserve_b, 0, "bin 0 reserve_b must be drained");
+    }
+
+    #[test]
+    fn hooked_pool_tagging_for_evm_verify() {
+        let mut p_plain = v3_entry(univ3::Q96, 1_000_000, 0, &[], true);
+        assert!(!p_plain.needs_evm_verify());
+        if let PoolData::UniV4(ref mut s) = p_plain.data {
+            s.hooks = Address::repeat_byte(0x42);
+        }
+        assert!(p_plain.needs_evm_verify());
+
+        let mut p_b3 = entry(24, VenueKind::BalancerV3, PoolData::BalancerV3(BalancerV3State { has_hooks: true, ..Default::default() }));
+        assert!(p_b3.needs_evm_verify());
+        if let PoolData::BalancerV3(ref mut s) = p_b3.data {
+            s.has_hooks = false;
+        }
+        assert!(!p_b3.needs_evm_verify());
     }
 }

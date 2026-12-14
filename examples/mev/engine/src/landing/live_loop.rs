@@ -138,14 +138,19 @@ impl PendingBundleTracker {
             // plus any alternate differential-bid tier hashes sharing the same nonce) so a victim landing
             // without our arb never records a false receipt_confirmed.
             if entry.tx_count > 0 {
+                let victim_guard = if entry.tx_count >= 2 { Some(entry.tx_hashes[0]) } else { None };
                 let our_idx = (entry.tx_count - 1).min(3);
-                let mut matched_our: Option<(B256, ReceiptInfo)> = check_receipt(&entry.tx_hashes[our_idx])
-                    .map(|info| (entry.tx_hashes[our_idx], info));
+                let primary_hash = entry.tx_hashes[our_idx];
+                let mut matched_our: Option<(B256, ReceiptInfo)> = if Some(primary_hash) != victim_guard && primary_hash != B256::ZERO {
+                    check_receipt(&primary_hash).map(|info| (primary_hash, info))
+                } else {
+                    None
+                };
                 if matched_our.is_none() {
                     let alt_n = (entry.alt_our_count as usize).min(3);
                     for ai in 0..alt_n {
                         let ah = entry.alt_our_hashes[ai];
-                        if ah != B256::ZERO {
+                        if ah != B256::ZERO && Some(ah) != victim_guard {
                             if let Some(info) = check_receipt(&ah) {
                                 matched_our = Some((ah, info));
                                 break;
@@ -432,7 +437,7 @@ pub fn is_our_builder_block(
             BuilderKind::Quasar => {
                 miner == QUASAR_MINER || contains_ascii_case_insensitive(extra_data, b"quasar")
             }
-            BuilderKind::BuilderNet => {
+            BuilderKind::BuilderNet | BuilderKind::BuilderNetEu => {
                 miner == FLASHBOTS_MINER
                     || miner == BEAVER_MINER
                     || miner == RSYNC_MINER
@@ -463,6 +468,13 @@ pub fn is_our_builder_block(
                     || contains_ascii_case_insensitive(extra_data, b"bob the builder")
             }
             BuilderKind::BobaBuilder => contains_ascii_case_insensitive(extra_data, b"boba"),
+            BuilderKind::MevBlocker => {
+                miner == TITAN_MINER
+                    || miner == BEAVER_MINER
+                    || miner == RSYNC_MINER
+                    || miner == FLASHBOTS_MINER
+                    || contains_ascii_case_insensitive(extra_data, b"mevblocker")
+            }
             BuilderKind::Custom => false,
         };
         if matched {

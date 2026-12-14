@@ -15,6 +15,7 @@
 //!   pipeline_dst.rs     full pipeline DST: real graph + updater + planner + safety guard + reloader
 //!                       against a chain-truth oracle, with reorgs, JIT storms and operational faults
 
+pub mod adversarial_dst;
 pub mod engine_sim;
 pub mod fault_world;
 pub mod live_pipeline_dst;
@@ -22,6 +23,10 @@ pub mod pipeline_dst;
 pub mod pipeline_market;
 pub mod prng;
 
+pub use adversarial_dst::{
+    AdversarialMarketConfig, AdversarialMarketSeedReport, AdversarialMarketSuiteReport,
+    MarketOppFamily, run_adversarial_market_dst, run_adversarial_market_dst_suite,
+};
 pub use engine_sim::{BotEngineStateMachine, InvariantState, Violation, ViolationKind, check_invariants};
 pub use fault_world::{FaultConfig, FaultWorld};
 pub use pipeline_dst::{

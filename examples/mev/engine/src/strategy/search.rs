@@ -5,7 +5,11 @@
 //! is bounded by a constant from [`crate::limits`].
 
 use super::fast_math::{HybridMath, cl_walk_out_f64, cl_walk_state_f64, f64_to_u256, u256_to_f64, v2_out_f64, v2_out_reserves, view_ticks};
-use super::sizing::{BASE_GAS, optimal_bid_bps_net, pool_state, simulate_cycle, size_cycle, step_gas};
+use super::sizing::{
+    BASE_GAS, MAX_SPLIT_LEGS, SHORT_ROUTE_COLD_GAS_MARGIN, V4_BATCH_HOP_SAVINGS, optimal_bid_bps_net,
+    optimize_split_hop, pool_state, simulate_cycle, size_cycle, step_gas,
+};
+use crate::venues::encode::{FLAG_NATIVE, FLAG_SPLIT_LEG, apply_v4_batch_flags};
 use super::{
     CAND_DEAD, CAND_FRESH, CAND_SIZED, CAND_USED, CandidateCycle, DEAD_EDGE_COST, LAYER_TOP_K, MAX_BEAM_WIDTH,
     MAX_RESIZES_CAP, NO_EDGE, SearchArena, SelectedCycle, StrategyParams, VenueMath,
@@ -329,6 +333,7 @@ pub fn plan<M: VenueMath>(
         arena.touched_mark[ctx.touched_pools[i].0 as usize] = true;
     }
 
+    let mut evaluated = 0u32;
     if let Some(weth) = graph.find_token(crate::limits::addrs::WETH) {
         let mut st = StackState {
             applied: 0,
@@ -337,7 +342,6 @@ pub fn plan<M: VenueMath>(
             max_cycles: p.max_cycles_per_tx as usize,
             epoch: 0,
         };
-        let mut evaluated = 0u32;
         arena.scale_cache_len = 0;
         for e in 0..graph.edge_count {
             arena.eff[e] = graph.edges[e].neg_log_rate;
@@ -463,12 +467,10 @@ pub fn plan<M: VenueMath>(
             evaluated += enforce_tx_gas_cap(graph, ctx, &p, math, arena);
         }
         out.cycles_evaluated = evaluated;
-        if arena.selected_count > 0 {
-            assemble_route(graph, ctx, &p, arena, &mut out);
-        }
     }
 
-    // Reset scratch touched by this call: O(touched) + O(dirty).
+    // Reset overlay and touched_mark BEFORE route assembly / split-hop / multi-root search
+    // so optimize_split_hop and search_non_weth_roots always quote against clean pre-trade pool state.
     for i in 0..arena.dirty_count {
         arena.touched_mark[arena.dirty_pools[i].0 as usize] = false;
     }
@@ -476,6 +478,15 @@ pub fn plan<M: VenueMath>(
         arena.touched_mark[ctx.touched_pools[i].0 as usize] = false;
     }
     arena.reset_overlay();
+
+    if arena.selected_count > 0 {
+        assemble_route(graph, ctx, &p, math, arena, &mut out);
+    }
+    // Multi-root cycle search (USDC, USDT, WBTC) so non-WETH cycles are never missed.
+    if out.route_count < MAX_CALLS_PER_PLAN {
+        evaluated += search_non_weth_roots(graph, ctx, &p, math, arena, &mut out);
+    }
+    out.cycles_evaluated = evaluated;
     out.plan_us = t0.elapsed().as_micros() as u64;
     out
 }
@@ -2496,10 +2507,10 @@ fn exact_step_gas(kind: VenueKind, warm: bool) -> u64 {
     match (kind, warm) {
         (VenueKind::UniV2, false) => 95_000,
         (VenueKind::UniV2, true) => 60_000,
-        (VenueKind::UniV3, false) => 125_000,
-        (VenueKind::UniV3, true) => 82_000,
-        (VenueKind::UniV4, false) => 155_000,
-        (VenueKind::UniV4, true) => 105_000,
+        (VenueKind::UniV3, false) => 118_000,
+        (VenueKind::UniV3, true) => 76_000,
+        (VenueKind::UniV4, false) => 135_000,
+        (VenueKind::UniV4, true) => 90_000,
         (VenueKind::CurveStable, false) => 210_000,
         (VenueKind::CurveStable, true) => 150_000,
         (VenueKind::CurveCrypto, false) => 360_000,
@@ -2512,8 +2523,14 @@ fn exact_step_gas(kind: VenueKind, warm: bool) -> u64 {
         (VenueKind::LitePsm, true) => 62_000,
         (VenueKind::RingV2, false) => 210_000,
         (VenueKind::RingV2, true) => 145_000,
-        (VenueKind::FluidDex, false) => 145_000,
-        (VenueKind::FluidDex, true) => 110_000,
+        (VenueKind::FluidDex, false) => 135_000,
+        (VenueKind::FluidDex, true) => 100_000,
+        (VenueKind::Ekubo, false) => 75_000,
+        (VenueKind::Ekubo, true) => 48_000,
+        (VenueKind::BalancerV3, false) => 95_000,
+        (VenueKind::BalancerV3, true) => 62_000,
+        (VenueKind::MaverickV2, false) => 115_000,
+        (VenueKind::MaverickV2, true) => 75_000,
     }
 }
 
@@ -8192,8 +8209,22 @@ fn build_step(graph: &PoolGraph, e: &Edge, amount_override: U256) -> SwapStep {
         PoolData::Erc4626(_) | PoolData::LitePsm(_) => {}
         PoolData::FluidDex(v) => {
             if v.native_eth {
-                s.flags = 4;
+                s.flags = FLAG_NATIVE;
             }
+        }
+        PoolData::Ekubo(v) => {
+            s.pool = crate::limits::addrs::EKUBO_CORE;
+            s.pool_id = v.config;
+            s.fee = v.fee_ppm();
+            s.tick_spacing = v.tick_spacing as i32;
+            s.hooks = v.extension;
+            if v.token0_is_eth {
+                s.flags = FLAG_NATIVE;
+            }
+        }
+        PoolData::BalancerV3(_) => {}
+        PoolData::MaverickV2(_) => {
+            s.tick_spacing = 0;
         }
     }
     s
@@ -8406,8 +8437,130 @@ fn enforce_tx_gas_cap<M: VenueMath>(
     evals
 }
 
-/// Turn the stacked cycles into one flash-loan route with the EV-optimal bid share.
-fn assemble_route(graph: &PoolGraph, ctx: &PlanContext, p: &StrategyParams, arena: &SearchArena, out: &mut PlanOutput) {
+/// Roots searched for atomic arbitrage cycles (WETH primary + major stable/BTC hubs).
+pub const SEARCH_ROOTS: [alloy_primitives::Address; 4] = [
+    crate::limits::addrs::WETH,
+    crate::limits::addrs::USDC,
+    crate::limits::addrs::USDT,
+    crate::limits::addrs::WBTC,
+];
+
+/// Large WETH flash-loan threshold above which FlashSource::Auto is preferred to avoid
+/// exhausting any single lender (Morpho / BalancerV2 / BalancerV3 / UniV4).
+const AUTO_FLASH_WETH_THRESHOLD: u128 = 250_000_000_000_000_000_000;
+
+/// Selects the optimal fee-free flash-loan provider for a route:
+/// - UniV4 (2): cheapest when the route swaps on UniV4 (reuses active PoolManager.unlock).
+/// - BalancerV3 (4): preferred when the route swaps on BalancerV3 or when Balancer flash is
+///   requested on a route that already touches BalancerV2 (avoids V2 Vault reentrancy).
+/// - Auto (3): preferred for large WETH loans (>= 250 WETH) or non-WETH flash tokens where
+///   Morpho/BalancerV2 may lack liquidity, letting FlashArb.sol pick the deepest lender on-chain.
+/// - BalancerV2 (1): when prefer_balancer_flash is set and no BalancerV2 pool is traded.
+/// - MorphoBlue (0): default fast path for standard WETH routes.
+pub fn select_flash_source(
+    flash_token: alloy_primitives::Address,
+    amount_in: U256,
+    steps: &[SwapStep],
+    prefer_balancer_flash: bool,
+) -> FlashSource {
+    let mut uses_bal_v2 = false;
+    let mut uses_bal_v3 = false;
+    let mut v4_hops = 0usize;
+    for s in steps {
+        match s.kind {
+            VenueKind::BalancerV2 => uses_bal_v2 = true,
+            VenueKind::BalancerV3 => uses_bal_v3 = true,
+            VenueKind::UniV4 => v4_hops += 1,
+            _ => {}
+        }
+    }
+    let is_weth = flash_token == crate::limits::addrs::WETH;
+    if !is_weth || amount_in >= U256::from(AUTO_FLASH_WETH_THRESHOLD) {
+        return FlashSource::Auto;
+    }
+    if v4_hops >= 2 {
+        return FlashSource::UniV4;
+    }
+    if uses_bal_v3 {
+        return FlashSource::BalancerV3;
+    }
+    if v4_hops == 1 && !prefer_balancer_flash {
+        return FlashSource::UniV4;
+    }
+    if prefer_balancer_flash {
+        if uses_bal_v2 {
+            return FlashSource::BalancerV3;
+        }
+        return FlashSource::BalancerV2;
+    }
+    FlashSource::MorphoBlue
+}
+
+/// Count consecutive chained UniV4 hops that batch inside a single PoolManager.unlock.
+#[inline]
+fn count_v4_batch_continuations(steps: &[SwapStep]) -> u64 {
+    let mut c = 0u64;
+    if steps.len() < 2 {
+        return 0;
+    }
+    for i in 0..(steps.len() - 1) {
+        if steps[i].kind == VenueKind::UniV4
+            && steps[i + 1].kind == VenueKind::UniV4
+            && steps[i].token_out == steps[i + 1].token_in
+            && steps[i + 1].amount_override.is_zero()
+            && (steps[i].flags & FLAG_SPLIT_LEG) == 0
+            && (steps[i + 1].flags & FLAG_SPLIT_LEG) == 0
+        {
+            c += 1;
+        }
+    }
+    c
+}
+
+/// Collect up to 16 parallel edges from from_tok to to_tok whose pools are not excluded.
+fn collect_parallel_edges(
+    graph: &PoolGraph,
+    from_tok: TokenId,
+    to_tok: TokenId,
+    excluded_pools: &[PoolId],
+    out: &mut [u16; 16],
+) -> usize {
+    let mut n = 0usize;
+    for &ei in graph.outgoing_edges(from_tok) {
+        let e = &graph.edges[ei as usize];
+        if !e.active || e.to_token != to_tok {
+            continue;
+        }
+        let mut ex = false;
+        for &ep in excluded_pools {
+            if ep == e.pool_id {
+                ex = true;
+                break;
+            }
+        }
+        if ex {
+            continue;
+        }
+        out[n] = ei;
+        n += 1;
+        if n == out.len() {
+            break;
+        }
+    }
+    n
+}
+
+/// Turn the stacked cycles into one flash-loan route with convex split-hop upgrades,
+/// UniV4 multi-hop batching, EIP-1153 calibrated gas, smart flash-source selection,
+/// and the EV-optimal bid share.
+fn assemble_route<M: VenueMath>(
+    graph: &PoolGraph,
+    ctx: &PlanContext,
+    p: &StrategyParams,
+    math: &M,
+    arena: &SearchArena,
+    out: &mut PlanOutput,
+) {
     let cycles = arena.selected_count;
     assert!((1..=MAX_CYCLES_PER_PLAN).contains(&cycles));
     let route = &mut out.routes[0];
@@ -8418,59 +8571,165 @@ fn assemble_route(graph: &PoolGraph, ctx: &PlanContext, p: &StrategyParams, aren
     let mut bid_gas = BASE_GAS;
     let mut seen_pools = [PoolId(u16::MAX); MAX_STEPS_PER_TX];
     let mut seen_count = 0usize;
-    let mut uses_balancer = false;
-    for ci in 0..cycles {
-        let c = &arena.selected[ci];
-        flash = flash.max(c.amount_in);
-        gross += c.amount_out - c.amount_in;
-        for q in 0..c.len as usize {
-            assert!(steps < MAX_STEPS_PER_TX);
-            let e = &graph.edges[c.edges[q] as usize];
-            // Several cycles start from the executor's held balance: tag each sub-cycle's first leg.
-            let ovr = if q == 0 && cycles > 1 { c.amount_in } else { U256::ZERO };
-            let kind = graph.pool(e.pool_id).kind;
-            uses_balancer |= kind == VenueKind::BalancerV2;
-            let sg = step_gas(kind) as u64;
-            gas += sg;
-            // EIP-2929 warm-access model for bid calibration: repeated pools pay ~60% of cold step_gas,
-            // and later hops amortise already-warm token/router storage slots (~80% of cold step_gas).
-            let mut pool_warm = false;
-            for k in 0..seen_count {
-                if seen_pools[k] == e.pool_id {
-                    pool_warm = true;
+    let gas_price = ctx.base_fee_wei.saturating_add(ctx.priority_fee_wei);
+
+    // For a clean single-cycle route, check if convex split-order routing on any hop strictly
+    // improves final WETH profit net of extra split-leg gas.
+    let mut split_upgraded = false;
+    if cycles == 1 {
+        let c = &arena.selected[0];
+        let clen = c.len as usize;
+        if clen >= 2 && clen + MAX_SPLIT_LEGS <= MAX_STEPS_PER_TX {
+            let mut cyc_pools = [PoolId(u16::MAX); MAX_HOPS];
+            for q in 0..clen {
+                cyc_pools[q] = graph.edges[c.edges[q] as usize].pool_id;
+            }
+            let mut carry = c.amount_in;
+            let mut best_hop: Option<(usize, super::sizing::SplitHopResult, U256)> = None;
+            let base_out = c.amount_out;
+            // Note: overlay has post-trade state for c's pools; for single-cycle clean split checks,
+            // quote against the base graph via a clean overlay slice (wait: arena.overlay has dirty pools
+            // from applying c, so we must NOT use dirty arena.overlay here!).
+            // Use a lightweight base-graph adapter so quotes see pre-trade pool state with zero alloc!
+            for q in 0..clen {
+                let e = &graph.edges[c.edges[q] as usize];
+                let mut excl = [PoolId(u16::MAX); MAX_HOPS];
+                let mut ex_n = 0usize;
+                for r in 0..clen {
+                    if r != q {
+                        excl[ex_n] = cyc_pools[r];
+                        ex_n += 1;
+                    }
+                }
+                let mut par = [0u16; 16];
+                let pn = collect_parallel_edges(graph, e.from_token, e.to_token, &excl[..ex_n], &mut par);
+                if pn >= 2 {
+                    let sres = optimize_split_hop(graph, &arena.overlay, math, &par[..pn], carry, U256::ZERO);
+                    if sres.leg_count >= 2 && sres.total_out > sres.single_best_out {
+                        let mut rem_amt = sres.total_out;
+                        for r in (q + 1)..clen {
+                            let er = &graph.edges[c.edges[r] as usize];
+                            rem_amt = math.quote(graph.pool(er.pool_id), er, rem_amt);
+                            if rem_amt.is_zero() {
+                                break;
+                            }
+                        }
+                        let mut extra_gas = 0u64;
+                        for li in 1..sres.leg_count {
+                            let le = &graph.edges[sres.legs[li].edge_idx as usize];
+                            extra_gas = extra_gas.saturating_add(step_gas(graph.pool(le.pool_id).kind) as u64);
+                        }
+                        let extra_gas_wei = U256::from((extra_gas as u128).saturating_mul(gas_price));
+                        if rem_amt > base_out.saturating_add(extra_gas_wei) {
+                            let gain = rem_amt - base_out - extra_gas_wei;
+                            if best_hop.as_ref().is_none_or(|(_, _, bg)| gain > *bg) {
+                                best_hop = Some((q, sres, rem_amt));
+                            }
+                        }
+                    }
+                }
+                let out_q = math.quote(graph.pool(e.pool_id), e, carry);
+                if out_q.is_zero() {
                     break;
                 }
+                carry = out_q;
             }
-            if !pool_warm {
-                seen_pools[seen_count] = e.pool_id;
-                seen_count += 1;
+
+            if let Some((split_q, sres, new_out)) = best_hop {
+                flash = c.amount_in;
+                gross = new_out.saturating_sub(c.amount_in);
+                for q in 0..clen {
+                    if q == split_q {
+                        for li in 0..sres.leg_count {
+                            let leg = sres.legs[li];
+                            let le = &graph.edges[leg.edge_idx as usize];
+                            let kind = graph.pool(le.pool_id).kind;
+                            let sg = step_gas(kind) as u64;
+                            gas += sg;
+                            bid_gas += sg;
+                            let is_final_leg = li + 1 == sres.leg_count;
+                            let ovr = if is_final_leg { U256::ZERO } else { leg.amount_in };
+                            let mut st = build_step(graph, le, ovr);
+                            if !is_final_leg {
+                                st.flags |= FLAG_SPLIT_LEG;
+                            }
+                            route.steps[steps] = st;
+                            steps += 1;
+                        }
+                    } else {
+                        let e = &graph.edges[c.edges[q] as usize];
+                        let kind = graph.pool(e.pool_id).kind;
+                        let sg = step_gas(kind) as u64;
+                        gas += sg;
+                        bid_gas += sg;
+                        route.steps[steps] = build_step(graph, e, U256::ZERO);
+                        steps += 1;
+                    }
+                }
+                split_upgraded = true;
             }
-            bid_gas += if pool_warm {
-                sg * 60 / 100
-            } else if steps >= 16 {
-                sg * 80 / 100
-            } else {
-                sg
-            };
-            route.steps[steps] = build_step(graph, e, ovr);
-            steps += 1;
         }
     }
+
+    if !split_upgraded {
+        for ci in 0..cycles {
+            let c = &arena.selected[ci];
+            flash = flash.max(c.amount_in);
+            gross += c.amount_out - c.amount_in;
+            for q in 0..c.len as usize {
+                assert!(steps < MAX_STEPS_PER_TX);
+                let e = &graph.edges[c.edges[q] as usize];
+                let ovr = if q == 0 && cycles > 1 { c.amount_in } else { U256::ZERO };
+                let kind = graph.pool(e.pool_id).kind;
+                let sg = step_gas(kind) as u64;
+                gas += sg;
+                let mut pool_warm = false;
+                for k in 0..seen_count {
+                    if seen_pools[k] == e.pool_id {
+                        pool_warm = true;
+                        break;
+                    }
+                }
+                if !pool_warm {
+                    seen_pools[seen_count] = e.pool_id;
+                    seen_count += 1;
+                }
+                bid_gas += if pool_warm {
+                    sg * 60 / 100
+                } else if steps >= 16 {
+                    sg * 80 / 100
+                } else {
+                    sg
+                };
+                route.steps[steps] = build_step(graph, e, ovr);
+                steps += 1;
+            }
+        }
+    }
+
+    // Apply UniV4 multi-hop batching flag (0x04) and credit transient PoolManager.unlock savings.
+    apply_v4_batch_flags(&mut route.steps[..steps]);
+    let v4_saved = count_v4_batch_continuations(&route.steps[..steps]).saturating_mul(V4_BATCH_HOP_SAVINGS);
+    gas = gas.saturating_sub(v4_saved).max(BASE_GAS);
+    bid_gas = bid_gas.saturating_sub(v4_saved).max(BASE_GAS);
+
     flash = flash.min(ctx.max_flash_weth);
-    let gas_price = ctx.base_fee_wei.saturating_add(ctx.priority_fee_wei);
     let gas_cost = (gas as u128).saturating_mul(gas_price);
-    // Short routes incur cold-slot + multi-tick overhead above static per-step estimates;
-    // long routes amortise warm storage slots via the EIP-2929 bid_gas model above.
-    let cold_gas_margin: u64 = if steps <= 4 { 260_000 } else { 0 };
-    let bid_gas_cost = (bid_gas.saturating_add(cold_gas_margin) as u128).saturating_mul(gas_price);
+    // EIP-1153 calibrated gas model: no inflated 260k cold_gas_margin on short routes.
+    let bid_gas_cost = (bid_gas.saturating_add(SHORT_ROUTE_COLD_GAS_MARGIN) as u128).saturating_mul(gas_price);
     let gross_f = super::fast_math::u256_to_f64(gross);
     let bid = optimal_bid_bps_net(gross_f, bid_gas_cost as f64, p);
     let ev = super::sizing::p_land(bid as f64, p) * (gross_f * (1.0 - bid as f64 / 10_000.0) - gas_cost as f64);
     if !(ev > 0.0) {
-        return; // not worth landing at any admissible bid
+        return;
     }
     route.step_count = steps;
-    route.flash_source = if p.prefer_balancer_flash && !uses_balancer { FlashSource::BalancerV2 } else { FlashSource::MorphoBlue };
+    route.flash_source = select_flash_source(
+        crate::limits::addrs::WETH,
+        flash,
+        &route.steps[..steps],
+        p.prefer_balancer_flash,
+    );
     route.flash_token = crate::limits::addrs::WETH;
     route.amount_in = flash;
     route.expected_gross_profit = gross;
@@ -8484,24 +8743,29 @@ fn assemble_route(graph: &PoolGraph, ctx: &PlanContext, p: &StrategyParams, aren
         for ci in 0..cycles.min(MAX_CALLS_PER_PLAN - 1) {
             let c = &arena.selected[ci];
             let mut g_single = BASE_GAS;
-            let mut uses_bal = false;
             let r = &mut out.routes[out.route_count];
             *r = PlannedRoute::default();
             for q in 0..c.len as usize {
                 let e = &graph.edges[c.edges[q] as usize];
                 let kind = graph.pool(e.pool_id).kind;
-                uses_bal |= kind == VenueKind::BalancerV2;
                 g_single += step_gas(kind) as u64;
                 r.steps[q] = build_step(graph, e, U256::ZERO);
             }
+            apply_v4_batch_flags(&mut r.steps[..c.len as usize]);
+            let v4_s = count_v4_batch_continuations(&r.steps[..c.len as usize]).saturating_mul(V4_BATCH_HOP_SAVINGS);
+            g_single = g_single.saturating_sub(v4_s).max(BASE_GAS);
             let g_cost = (g_single as u128).saturating_mul(gas_price);
-            let s_cold: u64 = if (c.len as usize) <= 4 { 260_000 } else { 0 };
-            let b_cost = (g_single.saturating_add(s_cold) as u128).saturating_mul(gas_price);
+            let b_cost = (g_single.saturating_add(SHORT_ROUTE_COLD_GAS_MARGIN) as u128).saturating_mul(gas_price);
             let gr = c.amount_out.saturating_sub(c.amount_in);
             let gr_f = super::fast_math::u256_to_f64(gr);
             let b = optimal_bid_bps_net(gr_f, b_cost as f64, p).max(bid);
             r.step_count = c.len as usize;
-            r.flash_source = if p.prefer_balancer_flash && !uses_bal { FlashSource::BalancerV2 } else { FlashSource::MorphoBlue };
+            r.flash_source = select_flash_source(
+                crate::limits::addrs::WETH,
+                c.amount_in.min(ctx.max_flash_weth),
+                &r.steps[..c.len as usize],
+                p.prefer_balancer_flash,
+            );
             r.flash_token = crate::limits::addrs::WETH;
             r.amount_in = c.amount_in.min(ctx.max_flash_weth);
             r.expected_gross_profit = gr;
@@ -8513,4 +8777,348 @@ fn assemble_route(graph: &PoolGraph, ctx: &PlanContext, p: &StrategyParams, aren
             out.route_count += 1;
         }
     }
+}
+
+/// A profitable cycle anchored at any hub root (WETH, USDC, USDT, WBTC).
+#[derive(Clone, Copy, Debug)]
+pub struct MultiRootCycle {
+    pub root_token: alloy_primitives::Address,
+    pub root_id: TokenId,
+    pub len: u8,
+    pub edges: [u16; MAX_HOPS],
+    pub amount_in: U256,
+    pub amount_out: U256,
+    pub profit_root: U256,
+    pub profit_weth: U256,
+    /// Best 1-hop root -> WETH edge used to convert/value profit in WETH (NO_EDGE when root == WETH).
+    pub profit_to_weth_edge: u16,
+    pub estimated_gas: u64,
+}
+
+impl Default for MultiRootCycle {
+    fn default() -> Self {
+        Self {
+            root_token: alloy_primitives::Address::ZERO,
+            root_id: TokenId(0),
+            len: 0,
+            edges: [NO_EDGE; MAX_HOPS],
+            amount_in: U256::ZERO,
+            amount_out: U256::ZERO,
+            profit_root: U256::ZERO,
+            profit_weth: U256::ZERO,
+            profit_to_weth_edge: NO_EDGE,
+            estimated_gas: BASE_GAS,
+        }
+    }
+}
+
+/// Best single-hop quote from from_tok to to_tok for amount_in, excluding any pools in excluded.
+fn best_1hop<M: VenueMath>(
+    graph: &PoolGraph,
+    overlay: &[Option<PoolEntry>; MAX_POOLS],
+    math: &M,
+    from_tok: TokenId,
+    to_tok: TokenId,
+    amount_in: U256,
+    excluded: &[PoolId],
+) -> (u16, U256) {
+    let mut best_ei = NO_EDGE;
+    let mut best_out = U256::ZERO;
+    if amount_in.is_zero() {
+        return (best_ei, best_out);
+    }
+    for &ei in graph.outgoing_edges(from_tok) {
+        let e = &graph.edges[ei as usize];
+        if !e.active || e.to_token != to_tok {
+            continue;
+        }
+        let mut skip = false;
+        for &ep in excluded {
+            if ep == e.pool_id {
+                skip = true;
+                break;
+            }
+        }
+        if skip {
+            continue;
+        }
+        let pool = pool_state(graph, overlay, e.pool_id);
+        if !pool.active {
+            continue;
+        }
+        let o = math.quote(pool, e, amount_in);
+        if o > best_out {
+            best_out = o;
+            best_ei = ei;
+        }
+    }
+    (best_ei, best_out)
+}
+
+#[inline]
+fn root_sizing_bounds(root_addr: alloy_primitives::Address, decimals: u8, max_flash_weth: U256) -> (U256, U256) {
+    if root_addr == crate::limits::addrs::WETH {
+        let min_in = U256::from(10_000_000_000_000u128);
+        let max_in = if max_flash_weth.is_zero() { U256::from(1_000_000_000_000_000_000_000u128) } else { max_flash_weth };
+        return (min_in, max_in);
+    }
+    let d = decimals.min(18) as u32;
+    let unit = U256::from(10u64).pow(U256::from(d));
+    if root_addr == crate::limits::addrs::WBTC {
+        ((unit / U256::from(1000u64)).max(U256::from(1u64)), unit.saturating_mul(U256::from(200u64)))
+    } else {
+        (unit.saturating_mul(U256::from(10u64)), unit.saturating_mul(U256::from(2_000_000u64)))
+    }
+}
+
+/// Searches 2-hop and 3-hop negative cycles anchored at root (skipping WETH intermediates when
+/// skip_weth is set), sizes the top candidates, converts profit to WETH via best 1-hop when
+/// needed, and writes the best profitable cycles into results (zero heap allocation).
+fn scan_root_cycles<M: VenueMath>(
+    graph: &PoolGraph,
+    overlay: &[Option<PoolEntry>; MAX_POOLS],
+    math: &M,
+    ctx: &PlanContext,
+    p: &StrategyParams,
+    root: TokenId,
+    weth: Option<TokenId>,
+    skip_weth: bool,
+    results: &mut [MultiRootCycle; 8],
+    result_count: &mut usize,
+) -> u32 {
+    let root_entry = graph.tokens[root.0 as usize];
+    let thr = p.min_neg_log_threshold;
+    let mut evals = 0u32;
+
+    let mut cand_edges = [[NO_EDGE; 3]; 8];
+    let mut cand_lens = [0u8; 8];
+    let mut cand_costs = [0.0f64; 8];
+    let mut cand_n = 0usize;
+
+    let mut push_cand = |edges: &[u16], cost: f64| {
+        if !(cost < -thr) {
+            return;
+        }
+        for k in 0..cand_n {
+            if cand_lens[k] as usize == edges.len() && cand_edges[k][..edges.len()] == *edges {
+                return;
+            }
+        }
+        if cand_n < 8 {
+            cand_edges[cand_n][..edges.len()].copy_from_slice(edges);
+            cand_lens[cand_n] = edges.len() as u8;
+            cand_costs[cand_n] = cost;
+            cand_n += 1;
+        } else {
+            let mut worst = 0usize;
+            for k in 1..8 {
+                if cand_costs[k] > cand_costs[worst] {
+                    worst = k;
+                }
+            }
+            if cost < cand_costs[worst] {
+                cand_edges[worst][..edges.len()].copy_from_slice(edges);
+                cand_lens[worst] = edges.len() as u8;
+                cand_costs[worst] = cost;
+            }
+        }
+    };
+
+    let adj_r = graph.outgoing_edges(root);
+    for &e1i in adj_r {
+        let e1 = &graph.edges[e1i as usize];
+        if !usable(e1, e1.neg_log_rate) || e1.to_token == root {
+            continue;
+        }
+        if skip_weth && weth == Some(e1.to_token) {
+            continue;
+        }
+        let a = e1.to_token;
+        let c1 = e1.neg_log_rate;
+        for &e2i in graph.outgoing_edges(a) {
+            let e2 = &graph.edges[e2i as usize];
+            if !usable(e2, e2.neg_log_rate) || e2.pool_id == e1.pool_id {
+                continue;
+            }
+            let c2 = c1 + e2.neg_log_rate;
+            if e2.to_token == root {
+                push_cand(&[e1i, e2i], c2);
+                continue;
+            }
+            if p.max_hops < 3 || (skip_weth && weth == Some(e2.to_token)) {
+                continue;
+            }
+            let b = e2.to_token;
+            for &e3i in graph.outgoing_edges(b) {
+                let e3 = &graph.edges[e3i as usize];
+                if !usable(e3, e3.neg_log_rate) || e3.to_token != root {
+                    continue;
+                }
+                if e3.pool_id == e1.pool_id || e3.pool_id == e2.pool_id {
+                    continue;
+                }
+                push_cand(&[e1i, e2i, e3i], c2 + e3.neg_log_rate);
+            }
+        }
+    }
+
+    let (min_in, max_in) = root_sizing_bounds(root_entry.address, root_entry.decimals, ctx.max_flash_weth);
+    let gas_price = ctx.base_fee_wei.saturating_add(ctx.priority_fee_wei);
+
+    for k in 0..cand_n {
+        let len = cand_lens[k] as usize;
+        let es = &cand_edges[k][..len];
+        let Some(sized) = size_cycle(graph, overlay, math, es, min_in, max_in, p) else {
+            continue;
+        };
+        evals = evals.saturating_add(sized.evals);
+        let profit_root = sized.amount_out.saturating_sub(sized.amount_in);
+        if profit_root.is_zero() {
+            continue;
+        }
+        let mut g = BASE_GAS;
+        let mut cyc_pools = [PoolId(u16::MAX); 3];
+        for q in 0..len {
+            let pid = graph.edges[es[q] as usize].pool_id;
+            cyc_pools[q] = pid;
+            g = g.saturating_add(step_gas(graph.pool(pid).kind) as u64);
+        }
+        let (profit_to_weth_edge, profit_weth) = if Some(root) == weth {
+            (NO_EDGE, profit_root)
+        } else if let Some(wt) = weth {
+            best_1hop(graph, overlay, math, root, wt, profit_root, &cyc_pools[..len])
+        } else {
+            (NO_EDGE, profit_root)
+        };
+        if profit_weth.is_zero() {
+            continue;
+        }
+        let gas_cost = (g as u128).saturating_mul(gas_price);
+        let req_weth = (gas_cost as f64) * p.min_profit_gas_mult;
+        if super::fast_math::u256_to_f64(profit_weth) <= req_weth {
+            continue;
+        }
+        let mut mrc = MultiRootCycle {
+            root_token: root_entry.address,
+            root_id: root,
+            len: len as u8,
+            edges: [NO_EDGE; MAX_HOPS],
+            amount_in: sized.amount_in,
+            amount_out: sized.amount_out,
+            profit_root,
+            profit_weth,
+            profit_to_weth_edge,
+            estimated_gas: g,
+        };
+        mrc.edges[..len].copy_from_slice(es);
+        if *result_count < results.len() {
+            results[*result_count] = mrc;
+            *result_count += 1;
+        } else {
+            let mut worst = 0usize;
+            for j in 1..results.len() {
+                if results[j].profit_weth < results[worst].profit_weth {
+                    worst = j;
+                }
+            }
+            if mrc.profit_weth > results[worst].profit_weth {
+                results[worst] = mrc;
+            }
+        }
+    }
+    evals
+}
+
+/// Public multi-root cycle finder over SEARCH_ROOTS (WETH, USDC, USDT, WBTC).
+/// Returns profitable cycles sorted descending by profit_weth (converting non-WETH profits
+/// via best 1-hop root -> WETH).
+pub fn find_multi_root_cycles<M: VenueMath>(
+    graph: &PoolGraph,
+    overlay: &[Option<PoolEntry>; MAX_POOLS],
+    math: &M,
+    ctx: &PlanContext,
+    params: &StrategyParams,
+) -> Vec<MultiRootCycle> {
+    let p = params.clamped();
+    let weth = graph.find_token(crate::limits::addrs::WETH);
+    let mut buf = [MultiRootCycle::default(); 8];
+    let mut count = 0usize;
+    for &root_addr in &SEARCH_ROOTS {
+        let Some(root) = graph.find_token(root_addr) else { continue };
+        let skip_weth = weth != Some(root);
+        let _ = scan_root_cycles(graph, overlay, math, ctx, &p, root, weth, skip_weth, &mut buf, &mut count);
+    }
+    let mut out = buf[..count].to_vec();
+    out.sort_by(|a, b| b.profit_weth.cmp(&a.profit_weth));
+    out
+}
+
+/// Zero-allocation non-WETH multi-root search invoked from plan() for USDC, USDT, WBTC.
+/// Appends the best profitable non-WETH root routes into out.routes up to MAX_CALLS_PER_PLAN.
+fn search_non_weth_roots<M: VenueMath>(
+    graph: &PoolGraph,
+    ctx: &PlanContext,
+    p: &StrategyParams,
+    math: &M,
+    arena: &SearchArena,
+    out: &mut PlanOutput,
+) -> u32 {
+    let weth = graph.find_token(crate::limits::addrs::WETH);
+    let mut buf = [MultiRootCycle::default(); 8];
+    let mut count = 0usize;
+    let mut evals = 0u32;
+    for &root_addr in &SEARCH_ROOTS[1..] {
+        let Some(root) = graph.find_token(root_addr) else { continue };
+        evals = evals.saturating_add(scan_root_cycles(
+            graph,
+            &arena.overlay,
+            math,
+            ctx,
+            p,
+            root,
+            weth,
+            true,
+            &mut buf,
+            &mut count,
+        ));
+    }
+    if count == 0 {
+        return evals;
+    }
+    for i in 1..count {
+        let key = buf[i];
+        let mut j = i;
+        while j > 0 && buf[j - 1].profit_weth < key.profit_weth {
+            buf[j] = buf[j - 1];
+            j -= 1;
+        }
+        buf[j] = key;
+    }
+    for i in 0..count {
+        if out.route_count >= MAX_CALLS_PER_PLAN {
+            break;
+        }
+        let mrc = &buf[i];
+        let r = &mut out.routes[out.route_count];
+        *r = PlannedRoute::default();
+        let len = mrc.len as usize;
+        for q in 0..len {
+            let e = &graph.edges[mrc.edges[q] as usize];
+            r.steps[q] = build_step(graph, e, U256::ZERO);
+        }
+        apply_v4_batch_flags(&mut r.steps[..len]);
+        let v4_s = count_v4_batch_continuations(&r.steps[..len]).saturating_mul(V4_BATCH_HOP_SAVINGS);
+        let est_gas = mrc.estimated_gas.saturating_sub(v4_s).max(BASE_GAS);
+        r.step_count = len;
+        r.flash_token = mrc.root_token;
+        r.flash_source = select_flash_source(mrc.root_token, mrc.amount_in, &r.steps[..len], p.prefer_balancer_flash);
+        r.amount_in = mrc.amount_in;
+        r.expected_gross_profit = mrc.profit_root;
+        r.expected_out = mrc.amount_out;
+        r.bid_bps = 0;
+        r.min_profit = (mrc.profit_root * U256::from(p.slippage_floor_bps) / U256::from(10_000u64)).max(U256::from(1u64));
+        r.estimated_gas = est_gas;
+        out.route_count += 1;
+    }
+    evals
 }

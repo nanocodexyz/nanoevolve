@@ -467,11 +467,17 @@ mod tests {
 
     // ---- Test B: PoolGraph isolation ----
 
+    fn on_big_stack(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new().stack_size(128 << 20).spawn(f).unwrap().join().unwrap();
+    }
+
     #[test]
     fn test_b_graph_isolation_25_seeds() {
-        let (checks, passed) = test_b_poolgraph_isolation(25);
-        assert!(passed, "Bug 2 regression: original graph must be unchanged after victim simulation");
-        assert!(checks >= 25 * 3, "must run enough invariant checks: got {checks}");
+        on_big_stack(|| {
+            let (checks, passed) = test_b_poolgraph_isolation(25);
+            assert!(passed, "Bug 2 regression: original graph must be unchanged after victim simulation");
+            assert!(checks >= 25 * 3, "must run enough invariant checks: got {checks}");
+        });
     }
 
     // ---- Test C: Slot budget DST ----
@@ -591,5 +597,136 @@ mod tests {
         }
         assert_eq!(cold_verifies, 2, "TTL=50 must cold-verify only on block 0 and block 50 despite hot-pool swaps every block");
         assert_eq!(mempool_starved, 0, "phantom TOB routes must never starve mempool polling");
+    }
+
+    #[test]
+    fn test_e_zero_copy_snapshot_victim_guard_and_redacted_svr_dst() {
+        on_big_stack(|| {
+        use crate::landing::ledger::{OnChainReceipt, ReconcileOutcome, SearcherTxManifest, reconcile_searcher_receipt};
+        use crate::landing::mempool::PoolSnapshot;
+        use crate::landing::mev_share::{
+            MevShareHint, MevShareTxHint, RedactedHintKind, SimSource, VerifiedBackrunSim,
+            authorize_mev_share_send, decode_redacted_hint,
+        };
+        use crate::landing::safety::{BundleIntent, GuardDenial, SafetyConfig, SafetyGuard, SendMode};
+        use crate::venues::ExactVenueMath;
+        use alloy_primitives::{B256, Bytes};
+        use std::collections::HashSet;
+
+        let math = ExactVenueMath;
+        let mut snapshot = PoolSnapshot::new();
+        let mut graph = PoolGraph::new_boxed();
+        let weth = graph.register_token(addrs::WETH, 18);
+        let usdc = graph.register_token(addrs::USDC, 6);
+        let p0_addr = Address::repeat_byte(0x41);
+        let pid0 = graph.add_pool(PoolEntry {
+            id: PoolId(0),
+            kind: VenueKind::UniV2,
+            address: p0_addr,
+            token0: weth,
+            token1: usdc,
+            token0_addr: addrs::WETH,
+            token1_addr: addrs::USDC,
+            active: true,
+            data: PoolData::UniV2(UniV2State { reserve0: 500_000_000_000_000_000_000, reserve1: 1_500_000_000_000, fee_ppm: 3000 }),
+        });
+        let mut updater = GraphUpdater::new_boxed();
+        updater.rebuild(&graph);
+        crate::strategy::refresh_pool_edges(&mut graph, &math, &[pid0]);
+
+        let searcher = address!("0x1111111111111111111111111111111111111111");
+        let victim_eoa = address!("0x2222222222222222222222222222222222222222");
+        let mut tracked = HashSet::new();
+        tracked.insert(p0_addr);
+
+        let dir = std::env::temp_dir().join(format!("mev-live-dst-e-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut guard = SafetyGuard::new(SafetyConfig::new(&dir, SendMode::DryRun));
+
+        let mut false_positives = 0u64;
+        for seed in 0..64u64 {
+            let mut rng = Prng::new(0xE005_0000 + seed);
+            let orig = graph.pools[pid0.0 as usize].unwrap();
+            let delta_r0 = (rng.next_u64() as u128 % 50_000_000_000_000_000_000) + 1_000_000;
+            let log = make_v2_sync_log(p0_addr, 500_000_000_000_000_000_000 - delta_r0, 1_650_000_000_000);
+
+            // 1. Zero-copy in-place PoolSnapshot::run_isolated must leave graph bit-identical.
+            snapshot.run_isolated(&mut graph, &[pid0], &math, |g| {
+                let mut upd = UpdateResult::default();
+                updater.apply_logs_into(g, &[log], &mut upd);
+                if let PoolData::UniV2(v2) = g.pools[pid0.0 as usize].unwrap().data {
+                    assert_eq!(v2.reserve0, 500_000_000_000_000_000_000 - delta_r0);
+                }
+            });
+            let after = graph.pools[pid0.0 as usize].unwrap();
+            match (orig.data, after.data) {
+                (PoolData::UniV2(a), PoolData::UniV2(b)) => {
+                    assert_eq!(a.reserve0, b.reserve0, "seed {seed}: reserve0 leaked");
+                    assert_eq!(a.reserve1, b.reserve1, "seed {seed}: reserve1 leaked");
+                }
+                _ => unreachable!(),
+            }
+
+            // 2. Victim-only receipt MUST NEVER confirm our bundle (0 false positives).
+            let v_hash = B256::repeat_byte(((seed % 200) + 1) as u8);
+            let our_hash = B256::repeat_byte(((seed % 50) + 201) as u8);
+            let manifest = SearcherTxManifest::from_bundle_hashes(seed + 1, 26_600_000 + seed, searcher, &[v_hash, our_hash], &[]);
+            let v_rcpt = OnChainReceipt {
+                tx_hash: v_hash,
+                from: victim_eoa,
+                block_number: 26_600_000 + seed,
+                tx_success: true,
+                gas_used: 250_000,
+                effective_gas_price_wei: 12_000_000_000,
+                base_fee_wei: 10_000_000_000,
+                direct_coinbase_transfer_wei: 0,
+                pre_eth_wei: 10_000_000_000_000_000_000,
+                pre_weth_wei: 0,
+                post_eth_wei: 10_000_000_000_000_000_000,
+                post_weth_wei: 0,
+            };
+            match reconcile_searcher_receipt(1_700_000_000 + seed * 12, &manifest, &[v_rcpt], None) {
+                ReconcileOutcome::Confirmed { .. } => false_positives += 1,
+                ReconcileOutcome::Missed { victim_landed, .. } => assert!(victim_landed),
+            }
+
+            // 3. Redacted Chainlink SVR hint decoded & blind SimSource::Unverified rejected.
+            let svr_hint = MevShareHint {
+                hash: v_hash,
+                logs: Vec::new(),
+                txs: vec![MevShareTxHint {
+                    to: Some(address!("0x72AFAECF99C9d9C8215fF44C77B94B99C28741e8")),
+                    function_selector: Some([0x6f, 0xad, 0xcf, 0x72]),
+                    call_data: Some(Bytes::from_static(&[0x6f, 0xad, 0xcf, 0x72, 0x01, 0x02])),
+                }],
+                state_block: Some(26_600_000 + seed),
+                received_ms: 100 + seed,
+            };
+            let sig = decode_redacted_hint(&svr_hint, &tracked);
+            assert!(matches!(sig.kind, RedactedHintKind::ChainlinkSvrTransmit { .. }));
+
+            let intent = BundleIntent {
+                current_head: 26_600_000 + seed,
+                target_block: 26_600_001 + seed,
+                base_fee_wei: 10_000_000_000,
+                max_fee_per_gas_wei: 15_000_000_000,
+                gas_limit: 250_000,
+            };
+            let blind = VerifiedBackrunSim {
+                state_block: 26_600_000 + seed,
+                target_block: 26_600_001 + seed,
+                gas_used: 180_000,
+                gross_profit_wei: 50_000_000_000_000_000,
+                bid_wei: 45_000_000_000_000_000,
+                net_profit_wei: 3_200_000_000_000_000,
+                coinbase_diff_wei: 45_000_000_000_000_000,
+                executor_has_profit_guard: true,
+                source: SimSource::Unverified,
+            };
+            assert_eq!(authorize_mev_share_send(&mut guard, 1_700_000_000 + seed * 12, &intent, &blind).unwrap_err(), GuardDenial::SimNotOk);
+        }
+        assert_eq!(false_positives, 0, "must have zero false-positive victim confirmations");
+        let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }

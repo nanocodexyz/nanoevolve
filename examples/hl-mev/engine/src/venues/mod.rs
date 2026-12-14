@@ -1,4 +1,4 @@
-//! Venue math implementations for HyperLiquid MEV: 10 venues (EVM + HyperCore + HIP-1/2/3/4) + calldata encoding.
+//! Venue math implementations for HyperLiquid MEV: EVM + HyperCore + HIP-1/2/3/4 + CustomPMM/Valantis/BalancerV3 + calldata encoding.
 pub mod univ2;
 pub mod univ3;
 pub mod algebra;
@@ -12,6 +12,10 @@ pub mod hip3;
 pub mod hip4;
 pub mod encode;
 pub mod oracle;
+pub mod balance_cap;
+pub mod custom_pmm;
+pub mod valantis_stex;
+pub mod balancer_v3;
 
 use crate::types::*;
 use alloy_primitives::U256;
@@ -36,6 +40,26 @@ pub fn quote_pool(data: &PoolData, zero_for_one: bool, amount_in: U256) -> U256 
         PoolData::Hip2Hyperliquidity(s) => hip2::quote(s, zero_for_one, amount_in),
         PoolData::Hip3Perp(s) => hip3::quote(s, zero_for_one, amount_in),
         PoolData::Hip4Outcome(s) => hip4::quote(s, zero_for_one, amount_in),
+    }
+}
+
+/// Dispatch to concrete venue math AND apply the pool's real ERC-20 balance cap / quarantine.
+pub fn quote_pool_capped(
+    pool_addr: alloy_primitives::Address,
+    data: &PoolData,
+    zero_for_one: bool,
+    amount_in: U256,
+) -> U256 {
+    if balance_cap::is_global_pool_quarantined(pool_addr) {
+        return U256::ZERO;
+    }
+    let out = quote_pool(data, zero_for_one, amount_in);
+    if out.is_zero() {
+        return U256::ZERO;
+    }
+    match balance_cap::cap_output_global(pool_addr, zero_for_one, out) {
+        Some(capped) if capped >= out => out,
+        _ => U256::ZERO,
     }
 }
 
@@ -135,6 +159,17 @@ pub fn apply_swap_pool(data: &mut PoolData, zero_for_one: bool, amount_in: U256,
 
 fn apply_v3_price_move(s: &mut UniV3State, fee_ppm: u32, zero_for_one: bool, amount_in: U256) {
     if s.liquidity == 0 || s.sqrt_price_x96.is_zero() {
+        return;
+    }
+    if s.tick_count > 0 {
+        let mut eff = *s;
+        eff.fee_ppm = fee_ppm;
+        let res = univ3::quote_multi_tick(&eff, zero_for_one, amount_in);
+        if !res.end_sqrt_price_x96.is_zero() {
+            s.sqrt_price_x96 = res.end_sqrt_price_x96;
+            s.liquidity = res.end_liquidity;
+            s.tick = res.end_tick;
+        }
         return;
     }
     const P96_F64: f64 = 79_228_162_514_264_337_593_543_950_336.0;

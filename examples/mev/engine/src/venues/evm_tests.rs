@@ -503,7 +503,7 @@ fn settlement_and_input_validation_reverts() {
     let r = t.sim.send(DEPLOYER, arb, raw(0, t.u, 1, good.clone()), U256::ZERO);
     assert_eq!(selector(&r), BadBid::SELECTOR);
     let mut bad_kind = good.clone();
-    bad_kind[1].kind = 10;
+    bad_kind[1].kind = 13;
     let r = t.sim.send(DEPLOYER, arb, raw(0, WETH, 0, bad_kind), U256::ZERO);
     assert_eq!(selector(&r), UnknownKind::SELECTOR);
     let r = t.sim.send(DEPLOYER, arb, raw(7, WETH, 0, good.clone()), U256::ZERO);

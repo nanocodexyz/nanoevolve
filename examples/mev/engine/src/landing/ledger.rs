@@ -11,8 +11,9 @@
 //! day's realized PnL, so the daily loss cap survives restarts.
 
 use super::safety::utc_day;
+use super::titan::MAX_BUNDLE_TXS;
 use crate::limits::MAX_CALLS_PER_PLAN;
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
@@ -199,6 +200,32 @@ impl LedgerRecord {
         }
     }
 
+    /// Multi-victim / combo bundle submission record (up to MAX_BUNDLE_TXS = 8 txs).
+    pub fn bundle_submitted_multi(
+        ts_secs: u64,
+        bundle_id: u64,
+        target_block: u64,
+        bundle_hash: Option<String>,
+        tx_hashes: &[B256],
+        bid_wei: u128,
+        estimated_net_profit_wei: i128,
+        builders_accepted: u8,
+        live: bool,
+    ) -> Self {
+        assert!(tx_hashes.len() <= MAX_BUNDLE_TXS, "bundle has more than MAX_BUNDLE_TXS txs");
+        Self::BundleSubmitted {
+            ts_secs,
+            bundle_id,
+            target_block,
+            bundle_hash,
+            tx_hashes: tx_hashes.to_vec(),
+            bid_wei,
+            estimated_net_profit_wei,
+            builders_accepted,
+            live,
+        }
+    }
+
     pub fn safety_trip(ts_secs: u64, reason: &str, detail: &str) -> Self {
         let mut d = String::with_capacity(detail.len().min(MAX_DETAIL_BYTES));
         for ch in detail.chars() {
@@ -362,5 +389,260 @@ impl Ledger {
         self.file.sync_data()?;
         self.stats.apply(rec);
         Ok(())
+    }
+}
+
+
+// --- strict searcher-only receipt reconciliation ------------------------------------------
+
+/// On-chain receipt + searcher balance observation for reconciliation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OnChainReceipt {
+    pub tx_hash: B256,
+    pub from: Address,
+    pub block_number: u64,
+    pub tx_success: bool,
+    pub gas_used: u64,
+    pub effective_gas_price_wei: u128,
+    pub base_fee_wei: u128,
+    /// Direct ETH sent to block.coinbase during tx execution.
+    pub direct_coinbase_transfer_wei: u128,
+    pub pre_eth_wei: u128,
+    pub pre_weth_wei: u128,
+    pub post_eth_wei: u128,
+    pub post_weth_wei: u128,
+}
+
+impl OnChainReceipt {
+    /// Actual total builder payment observed on-chain: priority fee + direct coinbase ETH transfer.
+    #[inline]
+    pub fn actual_coinbase_bid_wei(&self) -> u128 {
+        let prio_per_gas = self.effective_gas_price_wei.saturating_sub(self.base_fee_wei);
+        let prio_total = (self.gas_used as u128).saturating_mul(prio_per_gas);
+        self.direct_coinbase_transfer_wei.saturating_add(prio_total)
+    }
+
+    /// Actual net ETH+WETH delta for our searcher wallet (already net of gas and coinbase bid).
+    #[inline]
+    pub fn net_eth_weth_delta_wei(&self) -> i128 {
+        balance_delta_wei(self.pre_eth_wei, self.pre_weth_wei, self.post_eth_wei, self.post_weth_wei)
+    }
+}
+
+/// Explicit manifest separating victim/oracle txs from our own signed searcher txs.
+#[derive(Clone, Debug)]
+pub struct SearcherTxManifest {
+    pub bundle_id: u64,
+    pub target_block: u64,
+    pub searcher_address: Address,
+    /// Victim or oracle tx hashes (NEVER eligible to confirm our bundle).
+    pub victim_tx_hashes: Vec<B256>,
+    /// Our own signed searcher tx hashes (primary + differential tiers / combo legs).
+    pub our_tx_hashes: Vec<B256>,
+}
+
+impl SearcherTxManifest {
+    /// Build a manifest from a 1-tx TOB or 2-tx [victim, our_arb] bundle.
+    pub fn from_bundle_hashes(
+        bundle_id: u64,
+        target_block: u64,
+        searcher_address: Address,
+        tx_hashes: &[B256],
+        alt_our_hashes: &[B256],
+    ) -> Self {
+        let mut victim_tx_hashes = Vec::new();
+        let mut our_tx_hashes = Vec::new();
+        match tx_hashes.len() {
+            0 => {}
+            1 => {
+                if tx_hashes[0] != B256::ZERO {
+                    our_tx_hashes.push(tx_hashes[0]);
+                }
+            }
+            n => {
+                // tx_hashes[0] is victim/oracle; final tx is our searcher tx.
+                if tx_hashes[0] != B256::ZERO {
+                    victim_tx_hashes.push(tx_hashes[0]);
+                }
+                for &h in &tx_hashes[1..n] {
+                    if h != B256::ZERO && !victim_tx_hashes.contains(&h) {
+                        our_tx_hashes.push(h);
+                    }
+                }
+            }
+        }
+        for &ah in alt_our_hashes {
+            if ah != B256::ZERO && !victim_tx_hashes.contains(&ah) && !our_tx_hashes.contains(&ah) {
+                our_tx_hashes.push(ah);
+            }
+        }
+        Self { bundle_id, target_block, searcher_address, victim_tx_hashes, our_tx_hashes }
+    }
+}
+
+/// Result of strict searcher-only receipt reconciliation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    Confirmed {
+        tx_hash: B256,
+        coinbase_bid_wei: u128,
+        real_pnl_wei: i128,
+        record: LedgerRecord,
+    },
+    Missed {
+        victim_landed: bool,
+        record: LedgerRecord,
+    },
+}
+
+/// Strictly reconcile receipts against a bundle manifest.
+///
+/// INVARIANT: ONLY confirms receipts matching `manifest.our_tx_hashes` (and `from == searcher_address`
+/// when non-zero). NEVER confirms any hash in `manifest.victim_tx_hashes` (never tx_hashes[0] victim tx!).
+pub fn reconcile_searcher_receipt(
+    ts_secs: u64,
+    manifest: &SearcherTxManifest,
+    receipts: &[OnChainReceipt],
+    winner_hint: Option<String>,
+) -> ReconcileOutcome {
+    for r in receipts {
+        if r.tx_hash == B256::ZERO || r.gas_used == 0 {
+            continue;
+        }
+        // Hard guard: victim/oracle tx can NEVER confirm our bundle.
+        if manifest.victim_tx_hashes.contains(&r.tx_hash) {
+            continue;
+        }
+        if !manifest.our_tx_hashes.contains(&r.tx_hash) {
+            continue;
+        }
+        if manifest.searcher_address != Address::ZERO && r.from != manifest.searcher_address {
+            continue;
+        }
+        let coinbase_bid_wei = r.actual_coinbase_bid_wei();
+        let real_pnl_wei = r.net_eth_weth_delta_wei();
+        let record = LedgerRecord::receipt_confirmed(
+            ts_secs,
+            manifest.bundle_id,
+            r.block_number,
+            r.tx_hash,
+            r.tx_success,
+            r.gas_used,
+            r.effective_gas_price_wei,
+            coinbase_bid_wei,
+            r.pre_eth_wei,
+            r.pre_weth_wei,
+            r.post_eth_wei,
+            r.post_weth_wei,
+        );
+        return ReconcileOutcome::Confirmed {
+            tx_hash: r.tx_hash,
+            coinbase_bid_wei,
+            real_pnl_wei,
+            record,
+        };
+    }
+
+    let victim_landed = receipts
+        .iter()
+        .any(|r| r.tx_hash != B256::ZERO && manifest.victim_tx_hashes.contains(&r.tx_hash));
+    let reason = if victim_landed {
+        MissReason::RivalWon
+    } else {
+        MissReason::Expired
+    };
+    ReconcileOutcome::Missed {
+        victim_landed,
+        record: LedgerRecord::BundleMissed {
+            ts_secs,
+            bundle_id: manifest.bundle_id,
+            target_block: manifest.target_block,
+            reason,
+            winner: winner_hint,
+        },
+    }
+}
+
+impl Ledger {
+    /// Reconcile receipts strictly against our searcher tx hashes and durably append the record.
+    pub fn reconcile_and_append(
+        &mut self,
+        ts_secs: u64,
+        manifest: &SearcherTxManifest,
+        receipts: &[OnChainReceipt],
+        winner_hint: Option<String>,
+    ) -> Result<ReconcileOutcome, LedgerError> {
+        let outcome = reconcile_searcher_receipt(ts_secs, manifest, receipts, winner_hint);
+        match &outcome {
+            ReconcileOutcome::Confirmed { record, .. } | ReconcileOutcome::Missed { record, .. } => {
+                self.append(record)?;
+            }
+        }
+        Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod reconciliation_tests {
+    use super::*;
+    use alloy_primitives::address;
+
+    #[test]
+    fn never_confirms_victim_tx_hash_and_records_exact_coinbase_and_eth_weth_delta() {
+        let searcher = address!("0x1111111111111111111111111111111111111111");
+        let victim_eoa = address!("0x2222222222222222222222222222222222222222");
+        let victim_hash = B256::repeat_byte(0xAA);
+        let our_hash = B256::repeat_byte(0xBB);
+
+        let manifest = SearcherTxManifest::from_bundle_hashes(
+            7,
+            26_601_100,
+            searcher,
+            &[victim_hash, our_hash],
+            &[victim_hash], // even if a buggy caller passes victim_hash as alt, must be excluded!
+        );
+
+        // Case 1: Only victim landed -> MUST be Missed with victim_landed=true (0 false positives).
+        let victim_receipt = OnChainReceipt {
+            tx_hash: victim_hash,
+            from: victim_eoa,
+            block_number: 26_601_100,
+            tx_success: true,
+            gas_used: 210_000,
+            effective_gas_price_wei: 12_000_000_000,
+            base_fee_wei: 10_000_000_000,
+            direct_coinbase_transfer_wei: 0,
+            pre_eth_wei: 1_000_000_000_000_000_000,
+            pre_weth_wei: 0,
+            post_eth_wei: 1_000_000_000_000_000_000,
+            post_weth_wei: 0,
+        };
+        let out1 = reconcile_searcher_receipt(1_700_000_000, &manifest, &[victim_receipt], None);
+        assert!(matches!(out1, ReconcileOutcome::Missed { victim_landed: true, .. }));
+
+        // Case 2: Both victim and our searcher tx landed -> confirms OUR hash with exact coinbase + delta.
+        let our_receipt = OnChainReceipt {
+            tx_hash: our_hash,
+            from: searcher,
+            block_number: 26_601_100,
+            tx_success: true,
+            gas_used: 160_000,
+            effective_gas_price_wei: 12_000_000_000,
+            base_fee_wei: 10_000_000_000,
+            direct_coinbase_transfer_wei: 45_000_000_000_000_000,
+            pre_eth_wei: 1_000_000_000_000_000_000,
+            pre_weth_wei: 500_000_000_000_000_000,
+            post_eth_wei: 998_080_000_000_000_000,
+            post_weth_wei: 507_000_000_000_000_000,
+        };
+        let out2 = reconcile_searcher_receipt(1_700_000_012, &manifest, &[victim_receipt, our_receipt], None);
+        match out2 {
+            ReconcileOutcome::Confirmed { tx_hash, coinbase_bid_wei, real_pnl_wei, .. } => {
+                assert_eq!(tx_hash, our_hash);
+                assert_eq!(coinbase_bid_wei, 45_000_000_000_000_000 + 160_000 * 2_000_000_000);
+                assert_eq!(real_pnl_wei, 5_080_000_000_000_000);
+            }
+            other => panic!("expected Confirmed, got {other:?}"),
+        }
     }
 }

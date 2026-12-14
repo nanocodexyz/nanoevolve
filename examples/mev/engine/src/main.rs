@@ -2054,7 +2054,7 @@ fn queue_pools_for_refresh(
                 }),
                 PoolData::Erc4626(_) => Some(BgPoolTarget::Erc4626 { pid: entry.id, addr: entry.address }),
                 PoolData::FluidDex(_) => Some(BgPoolTarget::FluidDex { pid: entry.id, addr: entry.address }),
-                PoolData::LitePsm(_) => None,
+                PoolData::LitePsm(_) | PoolData::Ekubo(_) | PoolData::BalancerV3(_) | PoolData::MaverickV2(_) => None,
             };
             if let Some(t) = target {
                 targets.push(t);
@@ -2504,7 +2504,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         SendMode::DryRun => SearcherSigner::from_env().unwrap_or_else(|_| SearcherSigner::random()),
     };
     let max_loss_eth: f64 = a.get("max-daily-loss-eth").and_then(|s| s.parse().ok()).unwrap_or(0.01);
-    let max_bid_bps: u16 = a.get("max-bid-bps").and_then(|s| s.parse().ok()).unwrap_or(1500).min(9900);
+    let max_bid_bps: u16 = a.get("max-bid-bps").and_then(|s| s.parse().ok()).unwrap_or(1500).min(9975);
     let min_bid_bps: u16 = a.get("min-bid-bps").and_then(|s| s.parse().ok()).unwrap_or(100).min(max_bid_bps);
     let rival_frac: f64 = a.get("rival-frac").and_then(|s| s.parse().ok()).unwrap_or(0.65);
     let max_gas_per_bundle: u64 = a.get("max-gas-per-bundle").and_then(|s| s.parse().ok()).unwrap_or(12_000_000).clamp(300_000, MAX_TX_GAS);
@@ -2529,7 +2529,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
         .get("min-profit-margin-bps")
         .and_then(|s| s.parse().ok())
         .unwrap_or(120)
-        .clamp(50, 5_000);
+        .clamp(5, 5_000);
     let liquidations_enabled = match a.get("liquidations") {
         Some(v) => v != "0" && v != "false",
         None => true,
@@ -2678,7 +2678,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     // Single persistent SharedBackend thread repinned per block (no thread-per-block churn).
     let backend = backend_at_block(&rpc, last);
     const SEND_CUTOFF_BEFORE_SLOT_MS: u64 = 1_500;
-    const LIVE_MAX_ROUTE_STEPS: usize = 6;
+    const LIVE_MAX_ROUTE_STEPS: usize = 16;
 
     eprintln!(
         "mevbot live: searcher {}, mode {:?}, start head {last}, pools={}, transfer_addrs={}, builders={builder_count} [{}], ws_nodes={} [{}], mev_share={mev_share_enabled}(refund={mev_share_refund_pct}%), max_bid_bps={max_bid_bps}, rival_frac={rival_frac:.2}, max_gas={max_gas_per_bundle}, mempool={mempool_enabled}, poll_ms={poll_ms}, max_pending_sim={max_sim_per_slot}",
@@ -2892,8 +2892,10 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                     Some((l.address, t0.0, topics, l.data.data.to_vec()))
                 })
                 .collect();
-            let _ = liq_engine.apply_block_logs(&block_logs_raw);
-            liq_engine.refresh_comet_live(&rpc, head);
+            let liq_touched = liq_engine.apply_block_logs(&block_logs_raw);
+            if liq_touched > 0 || count % 5 == 0 {
+                liq_engine.refresh_comet_live(&rpc, head);
+            }
             if count % 10 == 0 {
                 liq_engine.refresh_from_rpc(&rpc, head);
             }

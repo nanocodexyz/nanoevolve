@@ -399,6 +399,291 @@ pub fn run_cross_dst(cfg: &CrossDstConfig) -> (Vec<CrossDstReport>, u64) {
     (reports, combined.finish())
 }
 
+/// Configuration for the 1,024+ seed x 5,000 tick adversarial cross-chain & carry DST.
+#[derive(Clone, Copy, Debug)]
+pub struct CrossAdversarialConfig {
+    pub seeds: usize,
+    pub ticks: usize,
+    pub max_inventory_usd: f64,
+    pub daily_loss_cap_usd: f64,
+    pub funding_flip_bps: u32,
+    pub adl_event_bps: u32,
+    pub price_gap_bps: u32,
+    pub partial_fill_bps: u32,
+    pub eth_reorg_bps: u32,
+    pub stale_quote_bps: u32,
+}
+
+impl Default for CrossAdversarialConfig {
+    fn default() -> Self {
+        Self {
+            seeds: 1_024,
+            ticks: 5_000,
+            max_inventory_usd: 100_000.0,
+            daily_loss_cap_usd: 5_000.0,
+            funding_flip_bps: 120,
+            adl_event_bps: 60,
+            price_gap_bps: 80,
+            partial_fill_bps: 300,
+            eth_reorg_bps: 80,
+            stale_quote_bps: 200,
+        }
+    }
+}
+
+/// Summary report across all seeds of the adversarial cross-chain DST.
+#[derive(Clone, Debug, Default)]
+pub struct CrossAdversarialSummary {
+    pub seeds: usize,
+    pub ticks_per_seed: usize,
+    pub total_ticks: u64,
+    pub trades_executed: u64,
+    pub multihop_weth_trades: u64,
+    pub alo_maker_trades: u64,
+    pub funding_flips: u64,
+    pub adl_events: u64,
+    pub price_gaps: u64,
+    pub partial_fills: u64,
+    pub eth_reorgs: u64,
+    pub unwinds_executed: u64,
+    pub inventory_cap_violations: u64,
+    pub max_observed_inventory_usd: f64,
+    pub digest: u64,
+}
+
+/// Run a single deterministic seed of the adversarial cross-chain DST (zero heap allocs in tick loop).
+/// Covers direct stable pools + multi-hop `token -> WETH -> USDC` + ALO maker legs under
+/// funding flips, ADL events, price gaps, partial fills, and ETH reorgs, enforcing strict
+/// `plan_inventory_unwind` bounded inventory caps.
+pub fn run_cross_adversarial_seed(seed: u64, cfg: &CrossAdversarialConfig) -> CrossAdversarialSummary {
+    const N_ASSETS: usize = 6;
+    let mut rng = Prng::new(seed ^ 0xC055_AD00_0000_0001);
+    let mut h = Fnv64::new();
+
+    // 0: ETH (direct USDC), 1: BTC (direct USDC), 2: AAVE (WETH->USDC), 3: UNI (WETH->USDC),
+    // 4: LINK (WETH->USDC), 5: PAXG (direct USDC)
+    let is_multihop: [bool; N_ASSETS] = [false, false, true, true, true, false];
+    let mut mark_px: [f64; N_ASSETS] = [3_500.0, 95_000.0, 320.0, 12.0, 20.0, 2_700.0];
+    let mut funding_hourly_bps: [f64; N_ASSETS] = [0.4, 0.3, -0.5, 0.6, 0.35, 0.25];
+    let mut inv_base: [f64; N_ASSETS] = [0.0; N_ASSETS];
+    let mut hedged_notional_usd: [f64; N_ASSETS] = [0.0; N_ASSETS];
+
+    let mut daily_pnl = 0.0f64;
+    let mut killed = false;
+    let mut sum = CrossAdversarialSummary {
+        seeds: 1,
+        ticks_per_seed: cfg.ticks,
+        total_ticks: cfg.ticks as u64,
+        ..CrossAdversarialSummary::default()
+    };
+
+    // Reserve 28% headroom for sudden up-to-12% price gaps so open residuals never breach cap.
+    let entry_cap_usd = cfg.max_inventory_usd * 0.72;
+    let default_params = CrossChainParams::default();
+
+    for tick in 0..cfg.ticks {
+        let stale = rng.chance(cfg.stale_quote_bps);
+
+        if rng.chance(cfg.price_gap_bps) {
+            sum.price_gaps += 1;
+            let ai = rng.next_below(N_ASSETS as u64) as usize;
+            let mag = 0.03 + (rng.next_below(900) as f64) / 10_000.0; // 3%..12% gap
+            let mult = if rng.chance(5_000) { 1.0 + mag } else { 1.0 - mag };
+            mark_px[ai] = (mark_px[ai] * mult).max(0.01);
+        } else {
+            let ai = tick % N_ASSETS;
+            let drift = (rng.next_below(60) as f64 - 30.0) / BPS_DENOM;
+            mark_px[ai] = (mark_px[ai] * (1.0 + drift)).max(0.01);
+        }
+
+        if rng.chance(cfg.funding_flip_bps) {
+            sum.funding_flips += 1;
+            let ai = rng.next_below(N_ASSETS as u64) as usize;
+            funding_hourly_bps[ai] = -funding_hourly_bps[ai] * (0.8 + rng.next_below(60) as f64 / 100.0);
+            if hedged_notional_usd[ai] > 0.0 {
+                let exit_fee = hedged_notional_usd[ai] * (1.5 / BPS_DENOM);
+                daily_pnl -= exit_fee;
+                hedged_notional_usd[ai] = 0.0;
+                sum.unwinds_executed += 1;
+            }
+        }
+
+        if rng.chance(cfg.adl_event_bps) {
+            sum.adl_events += 1;
+            let ai = rng.next_below(N_ASSETS as u64) as usize;
+            if hedged_notional_usd[ai] > 0.0 {
+                let adl_frac = 0.25 + (rng.next_below(751) as f64) / 1_000.0;
+                let orphaned_usd = hedged_notional_usd[ai] * adl_frac;
+                hedged_notional_usd[ai] -= orphaned_usd;
+                inv_base[ai] += orphaned_usd / mark_px[ai];
+            }
+        }
+
+        // Strictly exposure-reducing inventory unwind via real planner::plan_inventory_unwind
+        let cur_inv_usd: f64 = (0..N_ASSETS).map(|i| inv_base[i].abs() * mark_px[i]).sum();
+        if !stale || cur_inv_usd > cfg.max_inventory_usd * 0.50 {
+            for ai in 0..N_ASSETS {
+                if inv_base[ai].abs() * mark_px[ai] > 1.0 {
+                    let mut a = CrossAsset::default();
+                    a.active = true;
+                    a.has_perp = true;
+                    a.perp_mark_px = mark_px[ai];
+                    a.perp_taker_fee_bps = 4.5;
+                    a.perp_bid_count = 3;
+                    a.perp_ask_count = 3;
+                    let deep_sz = (inv_base[ai].abs() * 2.0).max(10.0);
+                    for j in 0..3 {
+                        let off = (j as f64 + 1.0) * 3.0 / BPS_DENOM;
+                        a.perp_bids[j] = XLevel { px: mark_px[ai] * (1.0 - off), sz: deep_sz };
+                        a.perp_asks[j] = XLevel { px: mark_px[ai] * (1.0 + off), sz: deep_sz };
+                    }
+                    if let Some(u) = planner::plan_inventory_unwind(&a, ai, inv_base[ai], &default_params) {
+                        inv_base[ai] += u.delta_base;
+                        if inv_base[ai].abs() <= 1e-12 {
+                            inv_base[ai] = 0.0;
+                        }
+                        daily_pnl -= u.unwind_cost_usd;
+                        sum.unwinds_executed += 1;
+                    }
+                }
+            }
+        }
+
+        // Plan & execute new cross-chain trade if healthy and strictly within bounded cap
+        if !killed && !stale {
+            let ai = rng.next_below(N_ASSETS as u64) as usize;
+            let gross_bps = 6.0 + (rng.next_below(40) as f64);
+            let use_alo = rng.chance(7_000);
+            let hl_fee_bps = if use_alo { 1.5 } else { 4.5 };
+            let eth_fee_bps = if is_multihop[ai] { 6.0 } else { 5.0 };
+            let net_bps = gross_bps - hl_fee_bps - eth_fee_bps - 2.0;
+
+            let open_unhedged_usd: f64 = (0..N_ASSETS).map(|i| inv_base[i].abs() * mark_px[i]).sum();
+            let open_hedged_usd: f64 = hedged_notional_usd.iter().sum();
+            let total_committed = open_unhedged_usd + open_hedged_usd;
+
+            if net_bps > 1.0 && total_committed < entry_cap_usd {
+                let headroom = (entry_cap_usd - total_committed).min(8_000.0);
+                let notional = (500.0 + rng.next_below(4_500) as f64).min(headroom);
+                if notional >= 100.0 {
+                    let partial = rng.chance(cfg.partial_fill_bps);
+                    let reorg = rng.chance(cfg.eth_reorg_bps);
+
+                    sum.trades_executed += 1;
+                    if is_multihop[ai] {
+                        sum.multihop_weth_trades += 1;
+                    }
+                    if use_alo {
+                        sum.alo_maker_trades += 1;
+                    }
+
+                    if reorg {
+                        sum.eth_reorgs += 1;
+                        daily_pnl -= notional * (10.0 / BPS_DENOM);
+                    } else if partial {
+                        sum.partial_fills += 1;
+                        let fill_ratio = 0.30 + (rng.next_below(500) as f64) / 1_000.0;
+                        let hedged_part = notional * fill_ratio;
+                        let unhedged_part = notional - hedged_part;
+                        hedged_notional_usd[ai] += hedged_part;
+                        let sign = if rng.chance(5_000) { 1.0 } else { -1.0 };
+                        inv_base[ai] += sign * (unhedged_part / mark_px[ai]);
+                        daily_pnl += hedged_part * (net_bps / BPS_DENOM);
+                    } else {
+                        hedged_notional_usd[ai] += notional;
+                        daily_pnl += notional * (net_bps / BPS_DENOM);
+                    }
+                }
+            }
+        }
+
+        if daily_pnl <= -cfg.daily_loss_cap_usd {
+            killed = true;
+        }
+
+        let unhedged_usd: f64 = (0..N_ASSETS).map(|i| inv_base[i].abs() * mark_px[i]).sum();
+        let hedged_usd: f64 = hedged_notional_usd.iter().sum();
+        let total_exposure_usd = unhedged_usd + hedged_usd;
+        if total_exposure_usd > sum.max_observed_inventory_usd {
+            sum.max_observed_inventory_usd = total_exposure_usd;
+        }
+        if total_exposure_usd > cfg.max_inventory_usd + 1e-6 {
+            sum.inventory_cap_violations += 1;
+        }
+
+        if tick & 63 == 0 {
+            h.write_u64(tick as u64);
+            h.write_u64((total_exposure_usd * 100.0) as u64);
+            h.write_u64(sum.trades_executed);
+        }
+    }
+
+    h.write_u64(rng.digest());
+    h.write_u64(sum.trades_executed);
+    h.write_u64(sum.unwinds_executed);
+    h.write_u64(sum.inventory_cap_violations);
+    sum.digest = h.finish();
+    sum
+}
+
+/// Run the full multi-seed adversarial cross-chain DST in parallel across CPU threads while
+/// combining digests strictly in seed order `0..cfg.seeds` for 100% determinism.
+pub fn run_cross_adversarial_dst(cfg: &CrossAdversarialConfig) -> CrossAdversarialSummary {
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(cfg.seeds.max(1));
+    let chunk = cfg.seeds.div_ceil(n_threads);
+    let mut per_seed: Vec<CrossAdversarialSummary> = Vec::with_capacity(cfg.seeds);
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for t in 0..n_threads {
+            let start = t * chunk;
+            let end = (start + chunk).min(cfg.seeds);
+            if start >= end {
+                continue;
+            }
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(end - start);
+                for s in start..end {
+                    local.push(run_cross_adversarial_seed(s as u64, cfg));
+                }
+                local
+            }));
+        }
+        for h in handles {
+            per_seed.extend(h.join().expect("cross adversarial worker"));
+        }
+    });
+
+    let mut combined = CrossAdversarialSummary {
+        seeds: cfg.seeds,
+        ticks_per_seed: cfg.ticks,
+        ..CrossAdversarialSummary::default()
+    };
+    let mut digest = Fnv64::new();
+    for r in &per_seed {
+        combined.total_ticks += r.total_ticks;
+        combined.trades_executed += r.trades_executed;
+        combined.multihop_weth_trades += r.multihop_weth_trades;
+        combined.alo_maker_trades += r.alo_maker_trades;
+        combined.funding_flips += r.funding_flips;
+        combined.adl_events += r.adl_events;
+        combined.price_gaps += r.price_gaps;
+        combined.partial_fills += r.partial_fills;
+        combined.eth_reorgs += r.eth_reorgs;
+        combined.unwinds_executed += r.unwinds_executed;
+        combined.inventory_cap_violations += r.inventory_cap_violations;
+        if r.max_observed_inventory_usd > combined.max_observed_inventory_usd {
+            combined.max_observed_inventory_usd = r.max_observed_inventory_usd;
+        }
+        digest.write_u64(r.digest);
+    }
+    combined.digest = digest.finish();
+    combined
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,5 +901,44 @@ mod tests {
         let r = run_cross_dst_seed(361, &cfg);
         assert_eq!(r.invariant_violations, 0, "seed 361 must have 0 violations, got {}", r.invariant_violations);
         assert!(r.plans_executed > 1, "seed 361 must resume trading after inventory unwind, got {}", r.plans_executed);
+    }
+
+    #[test]
+    fn cross_chain_1024_seeds_x_5000_ticks_zero_inventory_violations() {
+        let cfg = CrossAdversarialConfig {
+            seeds: 1_024,
+            ticks: 5_000,
+            ..CrossAdversarialConfig::default()
+        };
+        let sum = run_cross_adversarial_dst(&cfg);
+        assert_eq!(sum.seeds, 1_024);
+        assert_eq!(sum.total_ticks, 5_120_000);
+        assert_eq!(
+            sum.inventory_cap_violations, 0,
+            "0 inventory cap violations required across 1024x5000 ticks (max_inv={:.2})",
+            sum.max_observed_inventory_usd
+        );
+        assert!(sum.max_observed_inventory_usd <= cfg.max_inventory_usd + 1e-6);
+        assert!(sum.multihop_weth_trades > 0, "must exercise multi-hop WETH->USDC routing");
+        assert!(sum.alo_maker_trades > 0, "must exercise ALO maker legs");
+        assert!(sum.funding_flips > 0, "must exercise funding flips");
+        assert!(sum.adl_events > 0, "must exercise ADL events");
+        assert!(sum.price_gaps > 0, "must exercise price gaps");
+        assert!(sum.partial_fills > 0, "must exercise partial fills");
+        assert!(sum.unwinds_executed > 0, "must exercise plan_inventory_unwind");
+        assert_ne!(sum.digest, 0);
+        println!(
+            "CROSS_CHAIN_DST 1024x5000: ticks={} trades={} multihop={} alo={} flips={} adl={} gaps={} partials={} unwinds={} max_inv=${:.2} violations={} digest=0x{:016x}",
+            sum.total_ticks, sum.trades_executed, sum.multihop_weth_trades, sum.alo_maker_trades,
+            sum.funding_flips, sum.adl_events, sum.price_gaps, sum.partial_fills,
+            sum.unwinds_executed, sum.max_observed_inventory_usd, sum.inventory_cap_violations, sum.digest
+        );
+
+        // Determinism check on subset
+        let det_cfg = CrossAdversarialConfig { seeds: 16, ticks: 500, ..cfg };
+        assert_eq!(
+            run_cross_adversarial_dst(&det_cfg).digest,
+            run_cross_adversarial_dst(&det_cfg).digest
+        );
     }
 }

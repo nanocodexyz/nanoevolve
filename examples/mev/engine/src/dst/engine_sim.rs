@@ -148,6 +148,8 @@ pub struct EngineStats {
     pub invalid_payloads: u64,
     pub deep_reorg_fatal: u64,
     pub pending_full_skips: u64,
+    pub false_positive_victim_confirms: u64,
+    pub coinbase_accounting_mismatches: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -926,6 +928,8 @@ pub enum ViolationKind {
     DeepReorgFatal,
     PrunedFetch,
     UnreconciledWorldLanding,
+    FalsePositiveVictimConfirm,
+    CoinbaseAccountingMismatch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -985,6 +989,12 @@ pub fn check_invariants(
     }
     if e.stats.pruned_fetches > 0 {
         viol!(ViolationKind::PrunedFetch, t, e.stats.pruned_fetches, 0);
+    }
+    if e.stats.false_positive_victim_confirms > 0 {
+        viol!(ViolationKind::FalsePositiveVictimConfirm, t, e.stats.false_positive_victim_confirms, 0);
+    }
+    if e.stats.coinbase_accounting_mismatches > 0 {
+        viol!(ViolationKind::CoinbaseAccountingMismatch, t, e.stats.coinbase_accounting_mismatches, 0);
     }
 
     // clock monotonic

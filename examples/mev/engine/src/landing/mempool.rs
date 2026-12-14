@@ -32,8 +32,66 @@ pub fn default_dex_routers() -> &'static [Address] {
         address!("0xd9e1cE17f2641f24aE83637ab66a2cca9C378B9F"), // SushiSwap Router
         address!("0x3328F7f4A1D1C57c35df56bBf0c9dCAFCA309C49"), // BananaGun Router
         address!("0x80a64c6D7f12C47B7c66c5B4E20E72bc1FCd5d9e"), // Maestro Router2
+        // UniswapX Reactors
+        address!("0x6000da47483062A0D734Ba3dc7576Ce6A0B645C4"), // UniswapX DutchOrderReactor
+        address!("0x00000011F84B9aa48e5f8aA8B9897600006289Be"), // UniswapX ExclusiveDutchOrderReactor
+        address!("0x000000001Ec5656dcdB24D90DFa42742738De729"), // UniswapX PriorityOrderReactor
+        // 0x Settler & Aggregators (OKX, Bebop, Hashflow)
+        address!("0xDf31A70a21A1931e02033dBBa7DEaCe6c45efd0f"), // 0x Settler Mainnet
+        address!("0x7D0CcAa3Fac1e5A943c5168b6CEd828691b46B36"), // OKX DEX Router
+        address!("0x3b3ae790Df4F312e745D270119c6052904FB6790"), // OKX DEX Approve/Router
+        address!("0xbbbbbBB520d69a9775E85b458C58c648259FAD5F"), // Bebop Settlement
+        address!("0x55084eE0fEf03f14a305cd24286359A35D735151"), // Hashflow Router V3
+        address!("0xF6a944F00894997a548947692652E32dA3380E16"), // Hashflow Router V2
+        // Lending / DeFi Bundlers (Fluid, Euler V2, Morpho, Aave V3)
+        address!("0x52Aa899454998Be5b000Ad077a46Bbe360F4e497"), // Fluid Liquidity
+        address!("0x394Ce45678e0019c0045194a561E2bEd0FCc6Cf0"), // Fluid Vault Factory / Router
+        address!("0x0C9a3dd6b8F28529d72d7f9cE918D493519EE383"), // Euler V2 EVC
+        address!("0x4095F064B8d3c3548A3bebfd0Bbfd04750E30077"), // Morpho Bundler V2
+        address!("0x6566194141eefa99Af43Bb5Aa71460Ca2Dc90245"), // Morpho Bundler V3
+        address!("0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"), // Aave V3 Pool
+        address!("0x8761e0370f94f68Db8EaA731f4fC581f6AD0Bd68"), // Aave V3 ParaSwapDebtSwapAdapter
+        // Chainlink SVR DualAggregator & OCR2 Price Feed Transmitters
+        address!("0x72AFAECF99C9d9C8215fF44C77B94B99C28741e8"), // Chainlink SVR ETH/USD DualAggregator
+        address!("0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419"), // Chainlink ETH/USD Aggregator Proxy
+        address!("0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c"), // Chainlink WBTC/USD Aggregator Proxy
+        address!("0x35e69f55b99043a3193f17a34d3975923632e1d5"), // Chainlink SVR Forwarder
     ];
     ROUTERS
+}
+
+/// Chainlink SVR DualAggregator and OCR2 price-feed transmitter addresses.
+pub fn chainlink_svr_transmitters() -> &'static [Address] {
+    const SVR: &[Address] = &[
+        address!("0x72AFAECF99C9d9C8215fF44C77B94B99C28741e8"), // Chainlink SVR ETH/USD DualAggregator
+        address!("0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419"), // Chainlink ETH/USD Aggregator Proxy
+        address!("0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c"), // Chainlink WBTC/USD Aggregator Proxy
+        address!("0x35e69f55b99043a3193f17a34d3975923632e1d5"), // Chainlink SVR Forwarder
+    ];
+    SVR
+}
+
+/// Fluid, Euler V2, Morpho, and Aave V3 bundler / entry-point addresses.
+pub fn defi_bundlers() -> &'static [Address] {
+    const BUNDLERS: &[Address] = &[
+        address!("0x52Aa899454998Be5b000Ad077a46Bbe360F4e497"), // Fluid Liquidity
+        address!("0x394Ce45678e0019c0045194a561E2bEd0FCc6Cf0"), // Fluid Vault Router
+        address!("0x0C9a3dd6b8F28529d72d7f9cE918D493519EE383"), // Euler V2 EVC
+        address!("0x4095F064B8d3c3548A3bebfd0Bbfd04750E30077"), // Morpho Bundler V2
+        address!("0x6566194141eefa99Af43Bb5Aa71460Ca2Dc90245"), // Morpho Bundler V3
+        address!("0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"), // Aave V3 Pool
+        address!("0x8761e0370f94f68Db8EaA731f4fC581f6AD0Bd68"), // Aave V3 ParaSwapDebtSwapAdapter
+    ];
+    BUNDLERS
+}
+
+/// Build an [AddressSet] pre-populated with all priority routers, DeFi bundlers, and SVR transmitters.
+pub fn default_priority_targets() -> AddressSet {
+    let mut set = AddressSet::default();
+    for &a in default_dex_routers() {
+        set.insert(a);
+    }
+    set
 }
 
 #[inline]
@@ -319,11 +377,19 @@ pub fn encode_victim_raw(victim: &Tx) -> Vec<u8> {
 
 use crate::types::PoolEntry;
 
-/// Snapshot of pool entries touched during victim simulation.
-/// Bounded by MAX_VICTIM_TOUCHED_POOLS to stay on the stack.
+/// Stack-allocated, zero-copy snapshot of pool entries touched during per-victim simulation.
+/// Bounded by MAX_VICTIM_TOUCHED_POOLS so victim simulations mutate and restore a single
+/// PoolGraph in-place with zero heap clones.
 pub struct PoolSnapshot {
     pub entries: [(u16, PoolEntry); MAX_VICTIM_TOUCHED_POOLS],
     pub count: usize,
+    pub overflowed: bool,
+}
+
+impl Default for PoolSnapshot {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PoolSnapshot {
@@ -341,20 +407,73 @@ impl PoolSnapshot {
                 data: crate::types::PoolData::UniV2(crate::types::UniV2State::default()),
             }); MAX_VICTIM_TOUCHED_POOLS],
             count: 0,
+            overflowed: false,
         }
     }
 
-    /// Save the pool entries that were touched (by pool ID index).
-    pub fn save_touched(&mut self, graph: &crate::graph::PoolGraph, touched: &[crate::types::PoolId]) {
+    #[inline]
+    pub fn clear(&mut self) {
         self.count = 0;
-        for pid in touched {
-            if self.count >= MAX_VICTIM_TOUCHED_POOLS {
-                break;
+        self.overflowed = false;
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    pub fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    /// Idempotently snapshot one pool BEFORE mutating it. If already saved, preserves original state.
+    pub fn save_pool(&mut self, graph: &crate::graph::PoolGraph, pid: crate::types::PoolId) -> bool {
+        let idx = pid.0 as usize;
+        if idx >= graph.pool_count {
+            return false;
+        }
+        for i in 0..self.count {
+            if self.entries[i].0 == pid.0 {
+                return true;
             }
-            let idx = pid.0 as usize;
-            if let Some(entry) = &graph.pools[idx] {
-                self.entries[self.count] = (idx as u16, *entry);
-                self.count += 1;
+        }
+        if self.count >= MAX_VICTIM_TOUCHED_POOLS {
+            self.overflowed = true;
+            return false;
+        }
+        if let Some(entry) = &graph.pools[idx] {
+            self.entries[self.count] = (pid.0, *entry);
+            self.count += 1;
+            return true;
+        }
+        false
+    }
+
+    /// Save the pool entries that will be touched (by pool ID index) BEFORE applying victim logs.
+    pub fn save_touched(&mut self, graph: &crate::graph::PoolGraph, touched: &[crate::types::PoolId]) {
+        self.clear();
+        for &pid in touched {
+            let _ = self.save_pool(graph, pid);
+        }
+    }
+
+    /// Pre-save all graph pools whose address appears in `pool_addrs` BEFORE applying victim logs.
+    pub fn save_touched_before_logs(&mut self, graph: &crate::graph::PoolGraph, pool_addrs: &[Address]) {
+        self.clear();
+        if pool_addrs.is_empty() {
+            return;
+        }
+        for i in 0..graph.pool_count {
+            if let Some(entry) = &graph.pools[i] {
+                if pool_addrs.contains(&entry.address) {
+                    let _ = self.save_pool(graph, crate::types::PoolId(i as u16));
+                }
             }
         }
     }
@@ -365,6 +484,42 @@ impl PoolSnapshot {
             let (idx, entry) = &self.entries[i];
             graph.pools[*idx as usize] = Some(*entry);
         }
+    }
+
+    /// Restore saved pool entries and reset the snapshot for reuse.
+    pub fn restore_and_clear(&mut self, graph: &mut crate::graph::PoolGraph) {
+        self.restore(graph);
+        self.clear();
+    }
+
+    /// Restore saved pool entries, refresh their graph edges in-place, and clear the snapshot.
+    pub fn restore_and_refresh<M: crate::strategy::VenueMath>(&mut self, graph: &mut crate::graph::PoolGraph, math: &M) {
+        let mut pids = [crate::types::PoolId(0); MAX_VICTIM_TOUCHED_POOLS];
+        let n = self.count;
+        for i in 0..n {
+            let (idx, entry) = &self.entries[i];
+            graph.pools[*idx as usize] = Some(*entry);
+            pids[i] = crate::types::PoolId(*idx);
+        }
+        if n > 0 {
+            crate::strategy::refresh_pool_edges(graph, math, &pids[..n]);
+        }
+        self.clear();
+    }
+
+    /// Execute `f` with zero-copy in-place pool isolation: snapshots `touched` pools before running
+    /// `f(graph)` and unconditionally restores + refreshes their edges before returning.
+    pub fn run_isolated<M: crate::strategy::VenueMath, R, F: FnOnce(&mut crate::graph::PoolGraph) -> R>(
+        &mut self,
+        graph: &mut crate::graph::PoolGraph,
+        touched: &[crate::types::PoolId],
+        math: &M,
+        f: F,
+    ) -> R {
+        self.save_touched(graph, touched);
+        let res = f(graph);
+        self.restore_and_refresh(graph, math);
+        res
     }
 }
 

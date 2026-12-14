@@ -1,18 +1,18 @@
-//! Read-only Same-Chain HyperEVM AMM <-> HyperCore L1 BBO Spread Scanner (chain 999).
+//! Same-Chain HyperEVM AMM <-> HyperCore L1 BBO Spread Scanner & SwapAndSpotSend Planner (chain 999).
 //!
 //! Compares live HyperCore L1 spot order books (via public /info l2Book)
-//! against live HyperEVM chain 999 DEX pools (V3 / Algebra / Solidly / V2 sampled
-//! via batched Multicall3 with exact on-chain fees) on the SAME chain (0 bridge latency!).
+//! against live HyperEVM chain 999 DEX pools (V3 / Algebra / Solidly / V2 / CustomPMM / Valantis / BalV3
+//! sampled via block-pinned Multicall3 with initialized ticks + real ERC-20 balance caps).
 //!
-//! Accounts for:
-//! - Exact on-chain HyperEVM DEX pool fee (fee() / globalState / factory.getFee) + AMM impact
-//! - Real HyperCore spot fees: 4.5 bps taker AND 1.5 bps ALO maker
-//! - Real HyperEVM gas cost (live eth_gasPrice * ~220,000 gas * live HYPE/USD)
-//! - Multi-size notionals ($100, $500, $2,000) walking actual HyperCore L2 book depth
-//! - Real L1Read (0x809/0x80e) & CoreWriter (0x3333...3333) non-atomic settlement constraints
+//! Fixes:
+//! - Walks real initialized V3/Algebra ticks (`tick_count > 0`) instead of single-tick virtual liquidity.
+//! - Caps every pool quote by actual ERC-20 `balanceOf(pool)`, permanently auto-quarantining
+//!   stuck/empty pools like `0xe4919984...` (phantom +315 bps bug).
+//! - Adds `SwapAndSpotSend` atomic planner: HyperEVM DEX swap + CoreWriter action=6 (SpotSend) via
+//!   `FlashArbHL.executeSwapAndSpotSend` + direct HyperCore L1 ALO/IOC hedge order.
 
 use super::discovery::{
-    Call3, discover_with_seeds, multicall3, rpc_call,
+    Call3, balanceOfCall, discover_with_seeds, multicall3_at, rpc_call,
 };
 use crate::{
     cross_chain::{
@@ -23,9 +23,22 @@ use crate::{
     graph::PoolGraph,
     limits::addrs,
     types::{PoolData, PoolId},
-    venues::univ3::u256_to_f64,
+    venues::{
+        algebra,
+        balance_cap::{
+            PoolBalanceRegistry, cap_output_global, is_global_pool_quarantined,
+            is_known_stuck_pool, quarantine_global_pool, record_global_pool_balance,
+        },
+        encode::{
+            PackedStepKind, PackedSwapStep, encode_execute_swap_and_spot_send,
+        },
+        oracle::{HYPE_USDC, HYPE_USDT, WOO},
+        solidly,
+        univ2,
+        univ3::{self, f64_to_u256, u256_to_f64},
+    },
 };
-use alloy_primitives::{Address, U256, address};
+use alloy_primitives::{Address, Bytes, U256, address};
 use alloy_sol_types::SolCall;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -52,16 +65,31 @@ pub struct CoreEvmAsset {
     pub core_coin: &'static str,
     pub evm_token: Address,
     pub decimals: u8,
+    /// HyperCore L1 spot token index for CoreWriter action=6 (SpotSend).
+    pub hl_token_id: u64,
+    /// HyperCore L1 spot wei decimals (e.g. 8 for HYPE/UBTC/UETH/USDC spot wei).
+    pub hl_wei_decimals: u8,
 }
 
 pub const CORE_EVM_ASSETS: &[CoreEvmAsset] = &[
-    CoreEvmAsset { symbol: "WHYPE", core_coin: "@107", evm_token: addrs::WHYPE, decimals: 18 },
-    CoreEvmAsset { symbol: "UBTC", core_coin: "@142", evm_token: addrs::UBTC, decimals: 8 },
-    CoreEvmAsset { symbol: "UETH", core_coin: "@151", evm_token: addrs::UETH, decimals: 18 },
-    CoreEvmAsset { symbol: "USOL", core_coin: "@156", evm_token: USOL_ADDR, decimals: 9 },
-    CoreEvmAsset { symbol: "PURR", core_coin: "PURR/USDC", evm_token: PURR_ADDR, decimals: 18 },
-    CoreEvmAsset { symbol: "kHYPE", core_coin: "@336", evm_token: KHYPE_ADDR, decimals: 18 },
+    CoreEvmAsset { symbol: "WHYPE", core_coin: "@107", evm_token: addrs::WHYPE, decimals: 18, hl_token_id: 150, hl_wei_decimals: 8 },
+    CoreEvmAsset { symbol: "UBTC", core_coin: "@142", evm_token: addrs::UBTC, decimals: 8, hl_token_id: 197, hl_wei_decimals: 8 },
+    CoreEvmAsset { symbol: "UETH", core_coin: "@151", evm_token: addrs::UETH, decimals: 18, hl_token_id: 221, hl_wei_decimals: 8 },
+    CoreEvmAsset { symbol: "USOL", core_coin: "@156", evm_token: USOL_ADDR, decimals: 9, hl_token_id: 254, hl_wei_decimals: 8 },
+    CoreEvmAsset { symbol: "PURR", core_coin: "PURR/USDC", evm_token: PURR_ADDR, decimals: 18, hl_token_id: 1, hl_wei_decimals: 5 },
+    CoreEvmAsset { symbol: "kHYPE", core_coin: "@336", evm_token: KHYPE_ADDR, decimals: 18, hl_token_id: 336, hl_wei_decimals: 8 },
 ];
+
+/// Map an EVM token address to its HyperCore L1 spot token ID & L1 wei decimals.
+pub fn hl_spot_token_meta(token: Address) -> Option<(u64, u8)> {
+    if token == addrs::USDC {
+        return Some((0, 8));
+    }
+    CORE_EVM_ASSETS
+        .iter()
+        .find(|a| a.evm_token == token)
+        .map(|a| (a.hl_token_id, a.hl_wei_decimals))
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CoreEvmSpreadObs {
@@ -101,8 +129,219 @@ pub struct CoreEvmSummary {
     pub best_taker_usd: f64,
     pub best_maker_usd: f64,
     pub best_asset: String,
+    pub quarantined_pools: usize,
     pub per_asset_best_maker_bps: HashMap<String, f64>,
     pub per_asset_best_taker_bps: HashMap<String, f64>,
+}
+
+// ============================================================================
+// Atomic SwapAndSpotSend + HyperCore L1 ALO/IOC Hedge Planner
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum HyperCoreTif {
+    /// Add-Liquidity-Only maker post-only order (1.5 bps fee).
+    Alo,
+    /// Immediate-Or-Cancel taker hedge order (4.5 bps fee).
+    Ioc,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HyperCoreHedgeOrder {
+    pub coin: String,
+    pub is_buy: bool,
+    pub limit_px_usd: f64,
+    pub size_base: f64,
+    pub tif: HyperCoreTif,
+    pub reduce_only: bool,
+    pub expected_fee_bps: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SwapAndSpotSendPlan {
+    pub symbol: String,
+    pub pool: Address,
+    pub token_in: Address,
+    pub token_out: Address,
+    pub amount_in: U256,
+    pub expected_evm_out: U256,
+    pub l1_destination: Address,
+    pub hl_token_id: u64,
+    pub spot_send_wei: u64,
+    /// ABI-encoded `FlashArbHL.executeSwapAndSpotSend(...)` calldata.
+    pub evm_calldata: Bytes,
+    /// Paired direct HyperCore L1 hedge order (ALO or IOC).
+    pub core_hedge: HyperCoreHedgeOrder,
+    pub gross_spread_bps: f64,
+    pub net_profit_bps: f64,
+    pub net_profit_usd: f64,
+}
+
+/// Convert an EVM ERC-20 amount (with `evm_decimals`) to HyperCore L1 `spotSendWei`
+/// (u64 scaled by `10^hl_wei_decimals`), rounding down so SpotSend never reverts on dust.
+pub fn evm_amount_to_spot_send_wei(amount: U256, evm_decimals: u8, hl_wei_decimals: u8) -> Option<u64> {
+    if amount.is_zero() {
+        return None;
+    }
+    let scaled = if evm_decimals >= hl_wei_decimals {
+        let diff = (evm_decimals - hl_wei_decimals) as u32;
+        amount / U256::from(10u128.pow(diff))
+    } else {
+        let diff = (hl_wei_decimals - evm_decimals) as u32;
+        amount.checked_mul(U256::from(10u128.pow(diff)))?
+    };
+    let v: u64 = scaled.try_into().ok()?;
+    (v > 0).then_some(v)
+}
+
+/// Map a `PoolGraph` pool entry into a canonical `PackedSwapStep`.
+pub fn pool_to_packed_step(
+    g: &PoolGraph,
+    pool_idx: usize,
+    zero_for_one: bool,
+) -> Option<PackedSwapStep> {
+    let p = g.pool(PoolId(pool_idx as u16));
+    let t0 = g.tokens[p.token0.0 as usize].address;
+    let t1 = g.tokens[p.token1.0 as usize].address;
+    let (tin, tout) = if zero_for_one { (t0, t1) } else { (t1, t0) };
+    match p.data {
+        PoolData::UniV2(s) => Some(PackedSwapStep::v2(p.address, tin, tout, zero_for_one, s.fee_ppm)),
+        PoolData::UniV3(s) => Some(PackedSwapStep::v3(p.address, tin, tout, zero_for_one, s.fee_ppm)),
+        PoolData::AlgebraV3(s) => Some(PackedSwapStep::algebra(p.address, tin, tout, zero_for_one, s.dynamic_fee_ppm)),
+        PoolData::Solidly(s) => Some(PackedSwapStep::solidly(p.address, tin, tout, zero_for_one, s.stable, s.fee_ppm)),
+        PoolData::Erc4626(_) => Some(PackedSwapStep {
+            kind: PackedStepKind::Erc4626,
+            pool: p.address,
+            token_in: tin,
+            token_out: tout,
+            zero_for_one,
+            is_stable: false,
+            fee_ppm: 0,
+        }),
+        PoolData::Quoted(_) => {
+            if p.address == HYPE_USDC || p.address == HYPE_USDT {
+                Some(PackedSwapStep::custom_pmm(p.address, tin, tout))
+            } else if p.address == WOO {
+                Some(PackedSwapStep::woofi(p.address, tin, tout))
+            } else {
+                Some(PackedSwapStep::valantis_stex(p.address, tin, tout, zero_for_one))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Plan an atomic HyperEVM DEX swap + CoreWriter action=6 (SpotSend) + direct HyperCore L1 ALO/IOC hedge.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_swap_and_spot_send(
+    g: &PoolGraph,
+    caps: Option<&PoolBalanceRegistry>,
+    pool_idx: usize,
+    asset: &CoreEvmAsset,
+    notional_usd: f64,
+    buy_on_evm: bool,
+    core_exec_vwap: f64,
+    hype_usd: f64,
+    evm_gas_usd: f64,
+    l1_destination: Address,
+    tif: HyperCoreTif,
+) -> Option<SwapAndSpotSendPlan> {
+    if l1_destination.is_zero() || !(notional_usd > 0.0 && core_exec_vwap > 0.0) {
+        return None;
+    }
+    let (_spot_usd, evm_exec_usd, _fee_bps, _kind, _q_lbl) =
+        quote_evm_pool_usd_with_caps(g, caps, pool_idx, asset.evm_token, notional_usd, buy_on_evm, hype_usd)?;
+
+    let gross_bps = if buy_on_evm {
+        (core_exec_vwap / evm_exec_usd - 1.0) * BPS_DENOM
+    } else {
+        (evm_exec_usd / core_exec_vwap - 1.0) * BPS_DENOM
+    };
+    let core_fee_bps = match tif {
+        HyperCoreTif::Alo => LIVE_MAKER_ALO_BPS,
+        HyperCoreTif::Ioc => LIVE_TAKER_BPS,
+    };
+    let gas_bps = evm_gas_usd / notional_usd * BPS_DENOM;
+    let net_bps = gross_bps - core_fee_bps - gas_bps;
+    if net_bps <= 0.0 {
+        return None;
+    }
+
+    let p = g.pool(PoolId(pool_idx as u16));
+    let t0 = g.tokens[p.token0.0 as usize];
+    let t1 = g.tokens[p.token1.0 as usize];
+    let base_is_t0 = t0.address == asset.evm_token;
+    if !base_is_t0 && t1.address != asset.evm_token {
+        return None;
+    }
+    // If buy_on_evm: we pay quote token on EVM to receive base token (asset), then SpotSend base to L1 & sell on L1.
+    // If !buy_on_evm: we sell base token on EVM to receive quote token (USDC), then SpotSend USDC to L1 & buy base on L1.
+    let zero_for_one = if buy_on_evm { !base_is_t0 } else { base_is_t0 };
+    let step = pool_to_packed_step(g, pool_idx, zero_for_one)?;
+
+    let (in_dec, out_dec, in_usd_px) = if zero_for_one {
+        let px = if base_is_t0 { evm_exec_usd } else if t0.address == addrs::WHYPE { hype_usd } else { 1.0 };
+        (t0.decimals, t1.decimals, px)
+    } else {
+        let px = if !base_is_t0 { evm_exec_usd } else if t1.address == addrs::WHYPE { hype_usd } else { 1.0 };
+        (t1.decimals, t0.decimals, px)
+    };
+    if !(in_usd_px > 0.0 && in_usd_px.is_finite()) {
+        return None;
+    }
+    let amount_in = f64_to_u256((notional_usd / in_usd_px) * 10f64.powi(in_dec as i32));
+    if amount_in.is_zero() {
+        return None;
+    }
+
+    let expected_evm_out = quote_pool_exact_capped(g, caps, pool_idx, zero_for_one, amount_in)?;
+    let (hl_token_id, hl_wei_dec) = hl_spot_token_meta(step.token_out)?;
+    // Apply 20 bps slippage buffer on SpotSend amount so slight block-time output drift never reverts SpotSend.
+    let safe_send_amt = expected_evm_out.saturating_mul(U256::from(9980u64)) / U256::from(10_000u64);
+    let spot_send_wei = evm_amount_to_spot_send_wei(safe_send_amt, out_dec, hl_wei_dec)?;
+
+    let evm_calldata = encode_execute_swap_and_spot_send(
+        &[step],
+        step.token_in,
+        amount_in,
+        l1_destination,
+        hl_token_id,
+        spot_send_wei,
+    )
+    .ok()?;
+
+    let size_base = notional_usd / core_exec_vwap;
+    let limit_px_usd = match (buy_on_evm, tif) {
+        (true, HyperCoreTif::Alo) => core_exec_vwap * 1.0001,  // post passive ask at/above VWAP
+        (true, HyperCoreTif::Ioc) => core_exec_vwap * 0.9990,  // cross bid aggressively within 10 bps
+        (false, HyperCoreTif::Alo) => core_exec_vwap * 0.9999, // post passive bid at/below VWAP
+        (false, HyperCoreTif::Ioc) => core_exec_vwap * 1.0010, // cross ask aggressively within 10 bps
+    };
+
+    Some(SwapAndSpotSendPlan {
+        symbol: asset.symbol.to_string(),
+        pool: p.address,
+        token_in: step.token_in,
+        token_out: step.token_out,
+        amount_in,
+        expected_evm_out,
+        l1_destination,
+        hl_token_id,
+        spot_send_wei,
+        evm_calldata,
+        core_hedge: HyperCoreHedgeOrder {
+            coin: asset.core_coin.to_string(),
+            is_buy: !buy_on_evm,
+            limit_px_usd,
+            size_base,
+            tif,
+            reduce_only: false,
+            expected_fee_bps: core_fee_bps,
+        },
+        gross_spread_bps: gross_bps,
+        net_profit_bps: net_bps,
+        net_profit_usd: notional_usd * net_bps / BPS_DENOM,
+    })
 }
 
 fn now_ms() -> u64 {
@@ -121,9 +360,52 @@ fn is_usd_stable(addr: Address) -> Option<&'static str> {
     }
 }
 
-/// Compute executable HyperEVM USD price (including exact pool fee + AMM impact)
-/// for buying or selling notional_usd of base_token in pool_idx.
-/// Returns (spot_usd, exec_usd, pool_fee_bps, pool_kind, quote_label).
+/// Exact pool output quote with real initialized tick walk AND real ERC-20 balance cap check.
+/// Returns `None` if the pool is quarantined, exhausts hydrated ticks, or exceeds real ERC-20 balance.
+fn quote_pool_exact_capped(
+    g: &PoolGraph,
+    caps: Option<&PoolBalanceRegistry>,
+    pool_idx: usize,
+    zero_for_one: bool,
+    amount_in: U256,
+) -> Option<U256> {
+    let p = g.pool(PoolId(pool_idx as u16));
+    if is_known_stuck_pool(p.address) {
+        return None;
+    }
+    if let Some(reg) = caps {
+        if reg.is_quarantined(p.address) {
+            return None;
+        }
+    } else if is_global_pool_quarantined(p.address) {
+        return None;
+    }
+
+    let raw_out = match &p.data {
+        PoolData::UniV3(s) => univ3::quote(s, zero_for_one, amount_in),
+        PoolData::AlgebraV3(s) => algebra::quote(s, zero_for_one, amount_in),
+        PoolData::UniV2(s) => univ2::quote(s, zero_for_one, amount_in),
+        PoolData::Solidly(s) => solidly::quote(s, zero_for_one, amount_in),
+        PoolData::Quoted(q) => q.side(zero_for_one).quote(amount_in),
+        _ => return None,
+    };
+    if raw_out.is_zero() {
+        return None;
+    }
+
+    let capped = match caps {
+        Some(reg) => reg.cap_output(p.address, zero_for_one, raw_out)?,
+        None => cap_output_global(p.address, zero_for_one, raw_out)?,
+    };
+    // Reject if the real ERC-20 balance is strictly less than the quoted output!
+    if capped < raw_out {
+        return None;
+    }
+    Some(raw_out)
+}
+
+/// Compute executable HyperEVM USD price using exact multi-tick walking and real ERC-20 balance caps.
+/// Backwards-compatible entrypoint that checks the global balance-cap & quarantine registry.
 pub fn quote_evm_pool_usd(
     g: &PoolGraph,
     pool_idx: usize,
@@ -132,7 +414,36 @@ pub fn quote_evm_pool_usd(
     buy_on_evm: bool,
     hype_usd: f64,
 ) -> Option<(f64, f64, f64, &'static str, &'static str)> {
+    quote_evm_pool_usd_with_caps(g, None, pool_idx, base_token, notional_usd, buy_on_evm, hype_usd)
+}
+
+/// Deterministic version of `quote_evm_pool_usd` taking an explicit `PoolBalanceRegistry`.
+/// Walks real initialized ticks when `tick_count > 0`, enforces actual ERC-20 token balance caps,
+/// and rejects/quarantines stuck or empty pools like `0xe4919984...`.
+pub fn quote_evm_pool_usd_with_caps(
+    g: &PoolGraph,
+    caps: Option<&PoolBalanceRegistry>,
+    pool_idx: usize,
+    base_token: Address,
+    notional_usd: f64,
+    buy_on_evm: bool,
+    hype_usd: f64,
+) -> Option<(f64, f64, f64, &'static str, &'static str)> {
+    if !(notional_usd > 0.0 && notional_usd.is_finite()) {
+        return None;
+    }
     let p = g.pool(PoolId(pool_idx as u16));
+    if is_known_stuck_pool(p.address) {
+        return None;
+    }
+    if let Some(reg) = caps {
+        if reg.is_quarantined(p.address) {
+            return None;
+        }
+    } else if is_global_pool_quarantined(p.address) {
+        return None;
+    }
+
     let t0 = g.tokens[p.token0.0 as usize];
     let t1 = g.tokens[p.token1.0 as usize];
 
@@ -153,81 +464,141 @@ pub fn quote_evm_pool_usd(
     };
 
     let scale = 10f64.powi(base_dec as i32 - quote_dec as i32);
-    let (spot_quote_per_base, fee_ppm, kind, impact_frac) = match p.data {
+    let base_scale = 10f64.powi(base_dec as i32);
+    let quote_scale = 10f64.powi(quote_dec as i32);
+    let zero_for_one = if buy_on_evm { !base_is_t0 } else { base_is_t0 };
+
+    let (spot_quote_per_base, fee_ppm, kind) = match &p.data {
         PoolData::UniV3(s) => {
-            if s.sqrt_price_x96.is_zero() || s.liquidity == 0 {
+            if s.sqrt_price_x96.is_zero() || s.liquidity == 0 || s.fee_ppm >= 1_000_000 {
                 return None;
             }
             let sqrt_p = u256_to_f64(s.sqrt_price_x96) / (1u128 << 96) as f64;
             let raw_t1_per_t0 = sqrt_p * sqrt_p;
             let spot_q = if base_is_t0 { raw_t1_per_t0 * scale } else { (1.0 / raw_t1_per_t0) * scale };
-            let liq_f = s.liquidity as f64;
-            let v_quote_raw = if base_is_t0 { liq_f * sqrt_p } else { liq_f / sqrt_p };
-            let v_quote_usd = (v_quote_raw / 10f64.powi(quote_dec as i32)) * quote_usd;
-            if !v_quote_usd.is_finite() || v_quote_usd < notional_usd * 2.0 {
-                return None;
+            // For unhydrated pools (tick_count == 0), keep minimum virtual depth sanity guard
+            if s.tick_count == 0 {
+                let liq_f = s.liquidity as f64;
+                let v_quote_raw = if base_is_t0 { liq_f * sqrt_p } else { liq_f / sqrt_p };
+                let v_quote_usd = (v_quote_raw / quote_scale) * quote_usd;
+                if !v_quote_usd.is_finite() || v_quote_usd < notional_usd * 2.0 {
+                    return None;
+                }
             }
-            (spot_q, s.fee_ppm, "V3", notional_usd / v_quote_usd)
+            (spot_q, s.fee_ppm, "V3")
         }
         PoolData::AlgebraV3(s) => {
-            if s.v3.sqrt_price_x96.is_zero() || s.v3.liquidity == 0 {
+            if s.v3.sqrt_price_x96.is_zero() || s.v3.liquidity == 0 || s.dynamic_fee_ppm >= 1_000_000 {
                 return None;
             }
             let sqrt_p = u256_to_f64(s.v3.sqrt_price_x96) / (1u128 << 96) as f64;
             let raw_t1_per_t0 = sqrt_p * sqrt_p;
             let spot_q = if base_is_t0 { raw_t1_per_t0 * scale } else { (1.0 / raw_t1_per_t0) * scale };
-            let liq_f = s.v3.liquidity as f64;
-            let v_quote_raw = if base_is_t0 { liq_f * sqrt_p } else { liq_f / sqrt_p };
-            let v_quote_usd = (v_quote_raw / 10f64.powi(quote_dec as i32)) * quote_usd;
-            if !v_quote_usd.is_finite() || v_quote_usd < notional_usd * 2.0 {
-                return None;
+            if s.v3.tick_count == 0 {
+                let liq_f = s.v3.liquidity as f64;
+                let v_quote_raw = if base_is_t0 { liq_f * sqrt_p } else { liq_f / sqrt_p };
+                let v_quote_usd = (v_quote_raw / quote_scale) * quote_usd;
+                if !v_quote_usd.is_finite() || v_quote_usd < notional_usd * 2.0 {
+                    return None;
+                }
             }
-            (spot_q, s.dynamic_fee_ppm, "Algebra", notional_usd / v_quote_usd)
+            (spot_q, s.dynamic_fee_ppm, "Algebra")
         }
         PoolData::UniV2(s) => {
-            if s.reserve0 == 0 || s.reserve1 == 0 {
+            if s.reserve0 == 0 || s.reserve1 == 0 || s.fee_ppm >= 1_000_000 {
                 return None;
             }
             let (r_base, r_quote) = if base_is_t0 {
-                (s.reserve0 as f64 / 10f64.powi(base_dec as i32), s.reserve1 as f64 / 10f64.powi(quote_dec as i32))
+                (s.reserve0 as f64 / base_scale, s.reserve1 as f64 / quote_scale)
             } else {
-                (s.reserve1 as f64 / 10f64.powi(base_dec as i32), s.reserve0 as f64 / 10f64.powi(quote_dec as i32))
+                (s.reserve1 as f64 / base_scale, s.reserve0 as f64 / quote_scale)
             };
-            let quote_res_usd = r_quote * quote_usd;
-            if quote_res_usd < notional_usd * 2.0 || r_base <= 0.0 {
+            if r_quote * quote_usd < notional_usd * 2.0 || r_base <= 0.0 {
                 return None;
             }
-            (r_quote / r_base, s.fee_ppm, "V2", notional_usd / quote_res_usd)
+            (r_quote / r_base, s.fee_ppm, "V2")
         }
         PoolData::Solidly(s) if !s.stable => {
-            if s.reserve0 == 0 || s.reserve1 == 0 {
+            if s.reserve0 == 0 || s.reserve1 == 0 || s.fee_ppm >= 1_000_000 {
                 return None;
             }
             let (r_base, r_quote) = if base_is_t0 {
-                (s.reserve0 as f64 / 10f64.powi(base_dec as i32), s.reserve1 as f64 / 10f64.powi(quote_dec as i32))
+                (s.reserve0 as f64 / base_scale, s.reserve1 as f64 / quote_scale)
             } else {
-                (s.reserve1 as f64 / 10f64.powi(base_dec as i32), s.reserve0 as f64 / 10f64.powi(quote_dec as i32))
+                (s.reserve1 as f64 / base_scale, s.reserve0 as f64 / quote_scale)
             };
-            let quote_res_usd = r_quote * quote_usd;
-            if quote_res_usd < notional_usd * 2.0 || r_base <= 0.0 {
+            if r_quote * quote_usd < notional_usd * 2.0 || r_base <= 0.0 {
                 return None;
             }
-            (r_quote / r_base, s.fee_ppm, "Solidly", notional_usd / quote_res_usd)
+            (r_quote / r_base, s.fee_ppm, "Solidly")
+        }
+        PoolData::Quoted(q) => {
+            let rate_raw = q.side(zero_for_one).rate();
+            if !(rate_raw > 0.0 && rate_raw.is_finite()) {
+                return None;
+            }
+            // Convert raw token_out/token_in spot rate into quote_per_base human units.
+            let spot_q = if buy_on_evm {
+                // input = quote, output = base => rate_raw = base_raw / quote_raw
+                // quote_per_base = 1 / (rate_raw * quote_scale / base_scale)
+                (base_scale / quote_scale) / rate_raw
+            } else {
+                // input = base, output = quote => rate_raw = quote_raw / base_raw
+                rate_raw * (base_scale / quote_scale)
+            };
+            let lbl = if p.address == HYPE_USDC || p.address == HYPE_USDT {
+                "CustomPMM"
+            } else if p.address == WOO {
+                "WOOFi"
+            } else {
+                "Quoted"
+            };
+            (spot_q, 0, lbl)
         }
         _ => return None,
     };
 
-    if !spot_quote_per_base.is_finite() || spot_quote_per_base <= 0.0 || fee_ppm >= 1_000_000 {
+    if !spot_quote_per_base.is_finite() || spot_quote_per_base <= 0.0 {
         return None;
     }
     let spot_usd = spot_quote_per_base * quote_usd;
-    let total_fee_frac = fee_ppm as f64 / 1_000_000.0 + extra_hop_bps / BPS_DENOM;
-    let exec_usd = if buy_on_evm {
-        spot_usd * (1.0 + total_fee_frac + impact_frac)
+    if !spot_usd.is_finite() || spot_usd <= 0.0 {
+        return None;
+    }
+
+    // Exact multi-tick + ERC-20 balance-capped execution quote!
+    let exec_usd_raw = if buy_on_evm {
+        // Pay quote token worth notional_usd -> receive base tokens
+        let quote_in_human = notional_usd / quote_usd;
+        let amount_in = f64_to_u256(quote_in_human * quote_scale);
+        if amount_in.is_zero() {
+            return None;
+        }
+        let base_out_raw = quote_pool_exact_capped(g, caps, pool_idx, zero_for_one, amount_in)?;
+        let base_out_human = u256_to_f64(base_out_raw) / base_scale;
+        if !(base_out_human > 0.0 && base_out_human.is_finite()) {
+            return None;
+        }
+        (notional_usd / base_out_human) * (1.0 + extra_hop_bps / BPS_DENOM)
     } else {
-        spot_usd * (1.0 - total_fee_frac - impact_frac).max(1e-9)
+        // Sell base tokens worth notional_usd at spot -> receive quote tokens
+        let base_in_human = notional_usd / spot_usd;
+        let amount_in = f64_to_u256(base_in_human * base_scale);
+        if amount_in.is_zero() {
+            return None;
+        }
+        let quote_out_raw = quote_pool_exact_capped(g, caps, pool_idx, zero_for_one, amount_in)?;
+        let quote_out_human = u256_to_f64(quote_out_raw) / quote_scale;
+        if !(quote_out_human > 0.0 && quote_out_human.is_finite()) {
+            return None;
+        }
+        ((quote_out_human * quote_usd) / base_in_human) * (1.0 - extra_hop_bps / BPS_DENOM).max(1e-9)
     };
-    Some((spot_usd, exec_usd, fee_ppm as f64 / 100.0 + extra_hop_bps, kind, quote_label))
+
+    if !exec_usd_raw.is_finite() || exec_usd_raw <= 0.0 {
+        return None;
+    }
+    Some((spot_usd, exec_usd_raw, fee_ppm as f64 / 100.0 + extra_hop_bps, kind, quote_label))
 }
 
 async fn fetch_core_books(client: &reqwest::Client) -> Result<(HashMap<&'static str, Value>, f64), String> {
@@ -280,45 +651,60 @@ async fn refresh_graph_prices(
         .ok()
         .and_then(|v| v.as_str().and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()))
         .unwrap_or(100_000_000);
+    let block_tag = if block > 0 { format!("0x{block:x}") } else { "latest".to_string() };
 
     let mut calls = Vec::new();
     let mut plan: Vec<(usize, u8)> = Vec::new();
     for &i in relevant_indices {
-        let p = g.pool(PoolId(i as u16));
+        let p = *g.pool(PoolId(i as u16));
+        let t0 = g.tokens[p.token0.0 as usize].address;
+        let t1 = g.tokens[p.token1.0 as usize].address;
+        // Always refresh real ERC-20 balances alongside pool state so newly-drained pools auto-quarantine!
         match p.data {
             PoolData::UniV3(_) => {
                 calls.push(Call3 { target: p.address, allowFailure: true, callData: slot0Call {}.abi_encode().into() });
                 calls.push(Call3 { target: p.address, allowFailure: true, callData: liquidityCall {}.abi_encode().into() });
                 calls.push(Call3 { target: p.address, allowFailure: true, callData: feeCall {}.abi_encode().into() });
+                calls.push(Call3 { target: t0, allowFailure: true, callData: balanceOfCall { who: p.address }.abi_encode().into() });
+                calls.push(Call3 { target: t1, allowFailure: true, callData: balanceOfCall { who: p.address }.abi_encode().into() });
                 plan.push((i, 1));
             }
             PoolData::AlgebraV3(_) => {
                 calls.push(Call3 { target: p.address, allowFailure: true, callData: globalStateCall {}.abi_encode().into() });
                 calls.push(Call3 { target: p.address, allowFailure: true, callData: liquidityCall {}.abi_encode().into() });
                 calls.push(Call3 { target: p.address, allowFailure: true, callData: feeCall {}.abi_encode().into() });
+                calls.push(Call3 { target: t0, allowFailure: true, callData: balanceOfCall { who: p.address }.abi_encode().into() });
+                calls.push(Call3 { target: t1, allowFailure: true, callData: balanceOfCall { who: p.address }.abi_encode().into() });
                 plan.push((i, 2));
             }
             PoolData::UniV2(_) | PoolData::Solidly(_) => {
                 calls.push(Call3 { target: p.address, allowFailure: true, callData: getReservesCall {}.abi_encode().into() });
+                calls.push(Call3 { target: t0, allowFailure: true, callData: balanceOfCall { who: p.address }.abi_encode().into() });
+                calls.push(Call3 { target: t1, allowFailure: true, callData: balanceOfCall { who: p.address }.abi_encode().into() });
                 plan.push((i, 3));
             }
             _ => {}
         }
     }
 
-    let mut all_res = Vec::with_capacity(calls.len());
-    for chunk in calls.chunks(180) {
-        let r = multicall3(client, rpc_url, chunk.to_vec()).await?;
-        all_res.extend(r);
-    }
+    let all_res = multicall3_at(client, rpc_url, calls, &block_tag).await?;
 
     let mut cursor = 0usize;
     for (idx, kind) in plan {
+        let p_addr = g.pool(PoolId(idx as u16)).address;
         match kind {
             1 | 2 => {
-                if cursor + 3 > all_res.len() { break; }
-                let (r0, r1, r2) = (&all_res[cursor], &all_res[cursor + 1], &all_res[cursor + 2]);
-                cursor += 3;
+                if cursor + 5 > all_res.len() { break; }
+                let (r0, r1, r2, rb0, rb1) = (
+                    &all_res[cursor], &all_res[cursor + 1], &all_res[cursor + 2],
+                    &all_res[cursor + 3], &all_res[cursor + 4],
+                );
+                cursor += 5;
+                if rb0.success || rb1.success {
+                    let b0 = if rb0.success && rb0.returnData.len() >= 32 { U256::from_be_slice(&rb0.returnData[..32]) } else { U256::ZERO };
+                    let b1 = if rb1.success && rb1.returnData.len() >= 32 { U256::from_be_slice(&rb1.returnData[..32]) } else { U256::ZERO };
+                    record_global_pool_balance(p_addr, b0, b1, block);
+                }
                 if r0.success && r0.returnData.len() >= 64 && r1.success && r1.returnData.len() >= 32 {
                     let sqrt = U256::from_be_slice(&r0.returnData[0..32]);
                     let tick = U256::from_be_slice(&r0.returnData[32..64]).as_limbs()[0] as i32;
@@ -344,13 +730,20 @@ async fn refresh_graph_prices(
                             }
                             _ => {}
                         }
+                    } else if liq == 0 {
+                        quarantine_global_pool(p_addr, "zero_liquidity_on_refresh", block);
                     }
                 }
             }
             3 => {
-                if cursor + 1 > all_res.len() { break; }
-                let r0 = &all_res[cursor];
-                cursor += 1;
+                if cursor + 3 > all_res.len() { break; }
+                let (r0, rb0, rb1) = (&all_res[cursor], &all_res[cursor + 1], &all_res[cursor + 2]);
+                cursor += 3;
+                if rb0.success || rb1.success {
+                    let b0 = if rb0.success && rb0.returnData.len() >= 32 { U256::from_be_slice(&rb0.returnData[..32]) } else { U256::ZERO };
+                    let b1 = if rb1.success && rb1.returnData.len() >= 32 { U256::from_be_slice(&rb1.returnData[..32]) } else { U256::ZERO };
+                    record_global_pool_balance(p_addr, b0, b1, block);
+                }
                 if r0.success && r0.returnData.len() >= 64 {
                     let a: u128 = U256::from_be_slice(&r0.returnData[0..32]).try_into().unwrap_or(0);
                     let b: u128 = U256::from_be_slice(&r0.returnData[32..64]).try_into().unwrap_or(0);
@@ -379,7 +772,7 @@ pub async fn run_core_evm_shadow(
 ) -> Result<CoreEvmSummary, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
-        .user_agent("hl-mev/0.1")
+        .user_agent("hl-mev/0.2")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -395,6 +788,9 @@ pub async fn run_core_evm_shadow(
     let mut relevant = Vec::new();
     for i in 0..g.pool_count {
         let p = g.pool(PoolId(i as u16));
+        if is_global_pool_quarantined(p.address) {
+            continue;
+        }
         let t0 = g.tokens[p.token0.0 as usize].address;
         let t1 = g.tokens[p.token1.0 as usize].address;
         let touches_target = target_tokens.contains(&t0) || target_tokens.contains(&t1);
@@ -412,25 +808,26 @@ pub async fn run_core_evm_shadow(
         None => None,
     };
 
-    println!("=== HyperEVM AMM <-> HyperCore L1 BBO Scanner (chain 999, 0 bridge latency) ===");
+    println!("=== HyperEVM AMM <-> HyperCore L1 BBO Scanner v2 (tick-hydrated + ERC-20 balance-capped) ===");
     println!(
-        "rpc={} head={} total_pools={} relevant_pools={} assets={} sizes={:?} core_fees=taker:{}bps/maker_alo:{}bps",
+        "rpc={} head={} total_pools={} relevant_pools={} hydrated_ticks={}/{} quarantined={} assets={} sizes={:?}",
         rpc_url,
         stats.head_block,
         g.pool_count,
         relevant.len(),
+        stats.hydrated_tick_pools,
+        stats.total_hydrated_ticks,
+        stats.quarantined_pools,
         CORE_EVM_ASSETS.len(),
         QUOTE_NOTIONALS_USD,
-        LIVE_TAKER_BPS,
-        LIVE_MAKER_ALO_BPS
     );
-    println!("constraints: CoreWriter (0x3333..3333) settles async on next L1 block (~0.2-1s non-atomic); guard with L1Read BBO precompile (0x809/0x80e).");
 
     let mut summary = CoreEvmSummary {
         best_taker_bps: f64::NEG_INFINITY,
         best_maker_bps: f64::NEG_INFINITY,
         best_taker_usd: f64::NEG_INFINITY,
         best_maker_usd: f64::NEG_INFINITY,
+        quarantined_pools: stats.quarantined_pools,
         ..Default::default()
     };
 
@@ -512,7 +909,7 @@ pub async fn run_core_evm_shadow(
                             net_taker_usd,
                             net_maker_alo_bps: net_maker_bps,
                             net_maker_alo_usd: net_maker_usd,
-                            settlement_note: "non_atomic_corewriter_async_1_l1_block",
+                            settlement_note: "atomic_swap_and_spot_send_plus_l1_hedge",
                         };
                         if best_obs.as_ref().is_none_or(|b| obs.net_maker_alo_bps > b.net_maker_alo_bps) {
                             best_obs = Some(obs);
@@ -557,7 +954,7 @@ pub async fn run_core_evm_shadow(
         );
         for o in tick_best.iter().take(4) {
             println!(
-                "  {:5} {:17} sz={:<4.0}usd {:7}/{:<5} fee={:4.1}bps gross={:+6.2}bps taker={:+6.2}bps ({:+.3}usd) maker_alo={:+6.2}bps ({:+.3}usd)",
+                "  {:5} {:17} sz={:<4.0}usd {:9}/{:<5} fee={:4.1}bps gross={:+6.2}bps taker={:+6.2}bps ({:+.3}usd) maker_alo={:+6.2}bps ({:+.3}usd)",
                 o.symbol, o.direction, o.target_notional_usd, o.pool_kind, o.quote_token,
                 o.pool_fee_bps, o.gross_spread_bps, o.net_taker_bps, o.net_taker_usd,
                 o.net_maker_alo_bps, o.net_maker_alo_usd
@@ -568,19 +965,14 @@ pub async fn run_core_evm_shadow(
         }
     }
 
-    println!(
-        "SUMMARY ticks={} obs={} pos_taker={} pos_maker={} best_taker={:+.2}bps ({:+.3}usd {}) best_maker_alo={:+.2}bps ({:+.3}usd)",
-        summary.ticks, summary.observations, summary.positive_taker_obs, summary.positive_maker_obs,
-        summary.best_taker_bps, summary.best_taker_usd, summary.best_asset,
-        summary.best_maker_bps, summary.best_maker_usd
-    );
     Ok(summary)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{PoolEntry, UniV3State};
+    use crate::limits::MAX_TICKS_PER_POOL;
+    use crate::types::{PoolEntry, TickEntry, UniV3State};
 
     #[test]
     fn quote_evm_pool_usd_computes_exact_fee_and_impact() {
@@ -609,5 +1001,108 @@ mod tests {
         assert!(buy_exec > spot * 1.00049);
         let (_, sell_exec, _, _, _) = quote_evm_pool_usd(&g, 0, addrs::WHYPE, 500.0, false, 60.0).unwrap();
         assert!(sell_exec < spot * 0.99951);
+    }
+
+    #[test]
+    fn quote_evm_pool_usd_kills_e4919984_stuck_pool_and_respects_erc20_cap_and_ticks() {
+        let mut g = PoolGraph::new_boxed();
+        let w = g.add_token(addrs::WHYPE, 18, b"WHYPE");
+        let u = g.add_token(addrs::USDC, 6, b"USDC");
+        let sp = univ3::tick_to_sqrt_price_x96(-235_000); // ~62 USDC/WHYPE
+
+        // Pool 0: stuck pool 0xe4919984... claiming massive virtual liquidity -> MUST return None!
+        let stuck = address!("0xe4919984deadbeefdeadbeefdeadbeefdeadbeef");
+        g.add_pool(PoolEntry {
+            address: stuck,
+            token0: w,
+            token1: u,
+            data: PoolData::UniV3(UniV3State {
+                sqrt_price_x96: sp,
+                liquidity: 10_000_000_000_000_000_000u128,
+                tick: -235_000,
+                fee_ppm: 500,
+                tick_spacing: 10,
+                ..Default::default()
+            }),
+        });
+        let mut caps = PoolBalanceRegistry::new();
+        caps.record(stuck, U256::from(100u128 * 10u128.pow(18)), U256::from(100_000_000_000u64), 1);
+        assert!(quote_evm_pool_usd_with_caps(&g, Some(&caps), 0, addrs::WHYPE, 500.0, true, 60.0).is_none());
+
+        // Pool 1: healthy V3 pool with initialized ticks & real ERC-20 cap of only 200 USDC
+        let good = address!("0x12df9913e9e08453440e3c4b1ae73819160b513e");
+        let mut ticks = [TickEntry::default(); MAX_TICKS_PER_POOL];
+        ticks[0] = TickEntry { tick: -236_000, liquidity_net: 5_000_000_000_000_000u128 as i128 };
+        ticks[1] = TickEntry { tick: -234_000, liquidity_net: -(5_000_000_000_000_000u128 as i128) };
+        g.add_pool(PoolEntry {
+            address: good,
+            token0: w,
+            token1: u,
+            data: PoolData::UniV3(UniV3State {
+                sqrt_price_x96: sp,
+                liquidity: 5_000_000_000_000_000u128,
+                tick: -235_000,
+                fee_ppm: 500,
+                tick_spacing: 10,
+                tick_count: 2,
+                ticks,
+            }),
+        });
+        caps.record(good, U256::from(50u128 * 10u128.pow(18)), U256::from(200_000_000u64), 1); // only $200 USDC!
+
+        // Selling $100 of WHYPE for USDC succeeds (<= $200 cap)
+        assert!(quote_evm_pool_usd_with_caps(&g, Some(&caps), 1, addrs::WHYPE, 100.0, false, 60.0).is_some());
+        // Selling $500 of WHYPE for USDC fails (> $200 real ERC-20 balance!)
+        assert!(quote_evm_pool_usd_with_caps(&g, Some(&caps), 1, addrs::WHYPE, 500.0, false, 60.0).is_none());
+    }
+
+    #[test]
+    fn swap_and_spot_send_planner_builds_valid_calldata_and_hedge() {
+        let mut g = PoolGraph::new_boxed();
+        let w = g.add_token(addrs::WHYPE, 18, b"WHYPE");
+        let u = g.add_token(addrs::USDC, 6, b"USDC");
+        let sqrt_p = (59.0_f64 / 1e12).sqrt() * (1u128 << 96) as f64;
+        let pool_addr = Address::with_last_byte(0x42);
+        g.add_pool(PoolEntry {
+            address: pool_addr,
+            token0: w,
+            token1: u,
+            data: PoolData::UniV3(UniV3State {
+                sqrt_price_x96: U256::from(sqrt_p as u128),
+                liquidity: 50_000_000_000_000_000_000u128,
+                tick: -235_500,
+                fee_ppm: 500,
+                tick_spacing: 10,
+                ..Default::default()
+            }),
+        });
+        let mut caps = PoolBalanceRegistry::new();
+        caps.record(pool_addr, U256::from(1000u128 * 10u128.pow(18)), U256::from(100_000u128 * 1_000_000), 1);
+
+        // Buy WHYPE on EVM at $59, sell on HyperCore L1 at $60.20 (+200 bps gross!)
+        let plan = plan_swap_and_spot_send(
+            &g,
+            Some(&caps),
+            0,
+            &CORE_EVM_ASSETS[0],
+            500.0,
+            true,
+            60.20,
+            60.0,
+            0.05,
+            Address::with_last_byte(0xAA),
+            HyperCoreTif::Alo,
+        )
+        .expect("must produce profitable SwapAndSpotSendPlan");
+
+        assert_eq!(plan.hl_token_id, 150);
+        assert!(plan.spot_send_wei > 0);
+        assert!(plan.net_profit_bps > 150.0);
+        assert!(!plan.core_hedge.is_buy); // bought EVM -> sell HyperCore L1
+        assert_eq!(plan.core_hedge.tif, HyperCoreTif::Alo);
+        assert_eq!(
+            &plan.evm_calldata[..4],
+            &crate::venues::encode::executeSwapAndSpotSendCall::SELECTOR
+        );
     }
 }

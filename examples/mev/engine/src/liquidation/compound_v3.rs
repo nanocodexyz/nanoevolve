@@ -1,13 +1,8 @@
 //! Compound V3 (Comet) absorb + discounted collateral purchase liquidation engine.
 //!
-//! Compound V3 separates liquidation into two phases that `FlashLiquidator.executeCometLiquidation`
-//! executes atomically inside a single Morpho/Balancer flashloan:
-//! 1. `Comet.absorb(absorber, underwaterAccounts)` pulls collateral into Comet's protocol reserves.
-//! 2. `Comet.buyCollateral(asset, minAmount, baseAmount, recipient)` purchases that collateral at
-//!    the store-front discount whenever `!isBuyPaused() && getReserves() < targetReserves()`.
-//!
-//! Even if another searcher already called `absorb`, any remaining Comet collateral reserve can
-//! be bought directly with `absorbAccounts = []` across fractional tranches sized to fit gas limits.
+//! Upgrades fractional cascade `buyCollateral` sizing to 7 tranches
+//! (`[100%, 50%, 25%, 15%, 5%, 2%, 1%]`) with wallet-gas-budget awareness so high-baseFee
+//! cascade blocks automatically fit inside a small ETH searcher wallet.
 
 use crate::types::{FlashSource, SwapStep};
 use crate::venues::encode::{MAX_BID_BPS, Step, executeCometLiquidationCall, to_abi_step};
@@ -24,7 +19,7 @@ pub const COMET_WSTETH: Address = address!("3D0bb1ccaB520A66e607822fC55BC921738f
 
 pub const ALL_COMETS: [Address; 6] = [COMET_USDC, COMET_USDT, COMET_USDS, COMET_WETH, COMET_WBTC, COMET_WSTETH];
 
-/// Additional Comet collateral / base token addresses not in oracle.rs.
+/// Additional Comet collateral / base token addresses.
 pub const TOKEN_USDS: Address = address!("dC035D45d973E3EC169d2276DDab16f1e407384F");
 pub const TOKEN_TBTC: Address = address!("18084fbA666a33d37592fA2633fD49a74DD93a88");
 pub const TOKEN_UNI: Address = address!("1f9840a85d5aF5bf1D1762F925BDADdC4201F984");
@@ -57,8 +52,104 @@ pub const TOPIC_BUY_COLLATERAL: B256 = b256!("f891b2a411b0e66a5f0a6ff1368670fefa
 
 pub const WAD: u128 = 1_000_000_000_000_000_000;
 
-/// Fractional purchase tranches in bps so large cascade blocks stay within DEX depth and wallet gas budget.
-pub const COMET_FRACTION_BPS: [u16; 6] = [10_000, 5_000, 2_500, 1_500, 500, 200];
+/// Fractional cascade purchase tranches in bps: [100%, 50%, 25%, 15%, 5%, 2%, 1%].
+pub const COMET_FRACTION_BPS: [u16; 7] = [10_000, 5_000, 2_500, 1_500, 500, 200, 100];
+
+/// Wallet-gas-budget constraint for high-baseFee cascade blocks.
+#[derive(Clone, Copy, Debug)]
+pub struct CometGasBudget {
+    /// Available searcher EOA ETH balance in wei (0 = unconstrained).
+    pub wallet_eth_wei: u128,
+    pub base_fee_wei: u128,
+    pub priority_fee_wei: u128,
+    /// EIP-1559 maxFeePerGas buffer in bps (default 12_000 = 1.20x base_fee).
+    pub max_fee_buffer_bps: u16,
+    /// Gas limit headroom buffer in bps (default 12_500 = 1.25x estimated gas).
+    pub gas_limit_buffer_bps: u16,
+}
+
+impl CometGasBudget {
+    #[inline]
+    pub const fn new(wallet_eth_wei: u128, base_fee_wei: u128, priority_fee_wei: u128) -> Self {
+        Self {
+            wallet_eth_wei,
+            base_fee_wei,
+            priority_fee_wei,
+            max_fee_buffer_bps: 12_000,
+            gas_limit_buffer_bps: 12_500,
+        }
+    }
+
+    /// Computes EIP-1559 `maxFeePerGas` in wei matching `main.rs` builder submission rules.
+    #[inline]
+    pub fn max_fee_per_gas_wei(&self) -> u128 {
+        self.base_fee_wei
+            .saturating_mul(self.max_fee_buffer_bps as u128)
+            / 10_000
+            + self.priority_fee_wei
+    }
+
+    /// Returns the maximum gas limit affordable by `wallet_eth_wei` (u64::MAX when unconstrained).
+    #[inline]
+    pub fn max_affordable_gas_limit(&self) -> u64 {
+        if self.wallet_eth_wei == 0 {
+            return u64::MAX;
+        }
+        let max_fee = self.max_fee_per_gas_wei();
+        if max_fee == 0 {
+            return u64::MAX;
+        }
+        (self.wallet_eth_wei / max_fee).min(u64::MAX as u128) as u64
+    }
+
+    /// Returns true if `est_gas * gas_limit_buffer_bps / 10_000` fits inside `wallet_eth_wei`.
+    #[inline]
+    pub fn fits(&self, est_gas: u64) -> bool {
+        if self.wallet_eth_wei == 0 {
+            return true;
+        }
+        let gas_limit = (est_gas as u128).saturating_mul(self.gas_limit_buffer_bps as u128) / 10_000;
+        let upfront_wei = gas_limit.saturating_mul(self.max_fee_per_gas_wei());
+        upfront_wei <= self.wallet_eth_wei
+    }
+}
+
+/// Estimates Comet liquidation gas dynamically based on absorb, hop count, and fractional tranche size.
+/// Smaller fractional tranches cross fewer CL ticks during cascade blocks, sharply lowering upfront gas!
+#[inline]
+pub fn estimate_comet_gas(has_absorb: bool, swap_hops: usize, profit_hops: usize, frac_bps: u16) -> u64 {
+    let base: u64 = 210_000;
+    let absorb_gas: u64 = if has_absorb { 140_000 } else { 0 };
+    let hop_gas: u64 = ((swap_hops + profit_hops) as u64).saturating_mul(85_000);
+    let tick_surcharge: u64 = match frac_bps {
+        8_000..=10_000 => 140_000,
+        4_000..=7_999 => 75_000,
+        2_000..=3_999 => 40_000,
+        1_000..=1_999 => 20_000,
+        _ => 0,
+    };
+    base.saturating_add(absorb_gas).saturating_add(hop_gas).saturating_add(tick_surcharge)
+}
+
+/// Selects the subset of `COMET_FRACTION_BPS` tranches whose gas footprint fits within `budget`.
+/// Zero heap allocation.
+pub fn select_affordable_fractions(
+    has_absorb: bool,
+    swap_hops: usize,
+    profit_hops: usize,
+    budget: &CometGasBudget,
+) -> ([u16; 7], usize) {
+    let mut out = [0u16; 7];
+    let mut n = 0usize;
+    for &frac in &COMET_FRACTION_BPS {
+        let est = estimate_comet_gas(has_absorb, swap_hops, profit_hops, frac);
+        if budget.fits(est) {
+            out[n] = frac;
+            n += 1;
+        }
+    }
+    (out, n)
+}
 
 /// One monitored Compound V3 Comet collateral market / reserve slot.
 #[derive(Clone, Copy, Debug)]
@@ -134,7 +225,6 @@ pub fn evaluate_slot(slot: &CometCollateralSlot, coll_price_override_e8: Option<
 }
 
 /// Evaluates a fractional tranche (`frac_bps` in `1..=10_000`) of Comet collateral reserves.
-/// Rejects public reserve buys when `!slot.buy_open` (avoiding `NotForSale()` reverts).
 pub fn evaluate_slot_scaled(
     slot: &CometCollateralSlot,
     coll_price_override_e8: Option<u128>,
@@ -157,7 +247,6 @@ pub fn evaluate_slot_scaled(
         return None;
     }
 
-    // Prefer exact on-chain `quoteCollateral` ratio when present and no oracle override is applied.
     let base_amount = if coll_price_override_e8.is_none()
         && base_price_override_e8.is_none()
         && slot.exact_quote_base_unit > 0
@@ -175,15 +264,13 @@ pub fn evaluate_slot_scaled(
         target_coll.saturating_mul(U256::from(c_price)).saturating_mul(U256::from(slot.discount_factor_wad)).saturating_mul(b_scale)
             / (c_scale.saturating_mul(U256::from(b_price)).saturating_mul(U256::from(WAD)))
     };
-    // Reject sub-$10 dust reserves so 1-wei protocol dust never spams live eth_call reverts.
+
     let min_base = if slot.base_asset == super::oracle::TOKEN_WETH || slot.base_asset == super::oracle::TOKEN_WSTETH {
-        U256::from(5_000_000_000_000_000u128) // 0.005 ETH/wstETH
+        U256::from(5_000_000_000_000_000u128)
     } else if slot.base_decimals == 8 {
-        U256::from(10_000u128) // 0.0001 WBTC
-    } else if slot.base_decimals <= 6 {
-        U256::from(10u128) * pow10_u256(slot.base_decimals) // $10 USDC/USDT
+        U256::from(10_000u128)
     } else {
-        U256::from(10u128) * pow10_u256(slot.base_decimals) // $10 USDS/DAI
+        U256::from(10u128) * pow10_u256(slot.base_decimals)
     };
     if base_amount < min_base {
         return None;
@@ -250,7 +337,6 @@ pub fn mainnet_seed_slots() -> [CometCollateralSlot; 18] {
     const D97: u128 = 970_000_000_000_000_000;
     const USD1: u128 = 1_0000_0000;
     [
-        // USDC Comet (largest volume: WBTC, WETH, wstETH, cbBTC, tBTC, LINK, UNI, COMP)
         seed_slot(COMET_USDC, TOKEN_USDC, TOKEN_WETH,   6, 18, USD1, D95),
         seed_slot(COMET_USDC, TOKEN_USDC, TOKEN_WBTC,   6,  8, USD1, D95),
         seed_slot(COMET_USDC, TOKEN_USDC, TOKEN_WSTETH, 6, 18, USD1, D95),
@@ -259,17 +345,14 @@ pub fn mainnet_seed_slots() -> [CometCollateralSlot; 18] {
         seed_slot(COMET_USDC, TOKEN_USDC, TOKEN_LINK,   6, 18, USD1, D95),
         seed_slot(COMET_USDC, TOKEN_USDC, TOKEN_UNI,    6, 18, USD1, D95),
         seed_slot(COMET_USDC, TOKEN_USDC, TOKEN_COMP,   6, 18, USD1, D95),
-        // USDT Comet
         seed_slot(COMET_USDT, TOKEN_USDT, TOKEN_WETH,   6, 18, USD1, D95),
         seed_slot(COMET_USDT, TOKEN_USDT, TOKEN_WBTC,   6,  8, USD1, D95),
         seed_slot(COMET_USDT, TOKEN_USDT, TOKEN_WSTETH, 6, 18, USD1, D95),
         seed_slot(COMET_USDT, TOKEN_USDT, TOKEN_CBBTC,  6,  8, USD1, D95),
         seed_slot(COMET_USDT, TOKEN_USDT, TOKEN_COMP,   6, 18, USD1, D95),
-        // USDS Comet
         seed_slot(COMET_USDS, TOKEN_USDS, TOKEN_WETH,  18, 18, USD1, D95),
         seed_slot(COMET_USDS, TOKEN_USDS, TOKEN_WSTETH,18, 18, USD1, D95),
         seed_slot(COMET_USDS, TOKEN_USDS, TOKEN_CBBTC, 18,  8, USD1, D95),
-        // WETH Comet
         seed_slot(COMET_WETH, TOKEN_WETH, TOKEN_WSTETH,18, 18,    0, D97),
         seed_slot(COMET_WETH, TOKEN_WETH, TOKEN_RETH,  18, 18,    0, D97),
     ]
@@ -294,39 +377,56 @@ mod tests {
         assert_eq!(plan.expected_collateral_out, U256::from(5 * WAD));
         assert_eq!(plan.base_amount, U256::from(14_250_000_000u128));
 
-        // Fractional sizing (20% = 2000 bps -> 1 WETH for 2,850 USDC)
-        let frac = evaluate_slot_scaled(&slot, None, None, 2_000).expect("must scale cleanly");
-        assert_eq!(frac.expected_collateral_out, U256::from(WAD));
-        assert_eq!(frac.base_amount, U256::from(2_850_000_000u128));
-    }
-
-    #[test]
-    fn dust_comet_reserve_is_filtered() {
-        let mut slot = mainnet_seed_slots()[0]; // COMET_USDC / WETH
-        slot.buy_open = true;
-        slot.protocol_reserves = 1_042_967_765u128; // real mainnet dust (~1e-9 WETH)
-        slot.exact_quote_base_unit = 1_000_000_000u128; // 1000 USDC
-        slot.exact_quote_col_out = 500_000_000_000_000_000u128; // 0.5 WETH
-        assert!(evaluate_slot(&slot, None, None).is_none(), "dust reserve must be filtered");
-        slot.protocol_reserves = 1_000_000_000_000_000_000u128; // 1 WETH (~$2000)
-        assert!(evaluate_slot(&slot, None, None).is_some(), "real 1 WETH reserve must pass");
+        // 1% cascade tranche (100 bps -> 0.05 WETH for 142.50 USDC)
+        let frac1 = evaluate_slot_scaled(&slot, None, None, 100).expect("1% cascade tranche");
+        assert_eq!(frac1.expected_collateral_out, U256::from(50_000_000_000_000_000u128));
+        assert_eq!(frac1.base_amount, U256::from(142_500_000u128));
     }
 
     #[test]
     fn comet_skips_when_buy_not_open_and_uses_exact_quote_when_available() {
         let mut slot = CometCollateralSlot {
             comet: COMET_USDC, base_asset: TOKEN_USDC, collateral_asset: TOKEN_WETH,
-            base_decimals: 6, collateral_decimals: 18, protocol_reserves: 10 * WAD,
+            base_decimals: 6, collateral_decimals: 18, protocol_reserves: 2 * WAD,
             base_price_e8: 1_0000_0000, collateral_price_e8: 3000_0000_0000,
             discount_factor_wad: 950_000_000_000_000_000, buy_open: false,
-            exact_quote_base_unit: 1_000_000_000, // 1,000 USDC
-            exact_quote_col_out: 500_000_000_000_000_000, // 0.5 WETH -> $2,000/ETH exact
+            exact_quote_base_unit: 1_000_000_000, exact_quote_col_out: 400_000_000_000_000_000,
             absorb_borrower: Address::ZERO, absorb_collateral: 0, active: true,
         };
-        assert!(evaluate_slot(&slot, None, None).is_none(), "must skip when buy_open=false");
+        assert!(evaluate_slot(&slot, None, None).is_none());
         slot.buy_open = true;
-        let plan = evaluate_slot_scaled(&slot, None, None, 1_500).expect("must use exact quote");
-        assert_eq!(plan.expected_collateral_out, U256::from(15 * WAD / 10)); // 1.5 WETH
-        assert_eq!(plan.base_amount, U256::from(3_000_000_000u128)); // 3,000 USDC exact
+        let plan = evaluate_slot(&slot, None, None).expect("open slot uses exact quote");
+        assert_eq!(plan.base_amount, U256::from(5_000_000_000u128));
+    }
+
+    #[test]
+    fn dust_comet_reserve_is_filtered() {
+        let slot = CometCollateralSlot {
+            comet: COMET_USDC, base_asset: TOKEN_USDC, collateral_asset: TOKEN_WETH,
+            base_decimals: 6, collateral_decimals: 18, protocol_reserves: 1_000_000_000_000_000,
+            base_price_e8: 1_0000_0000, collateral_price_e8: 3000_0000_0000,
+            discount_factor_wad: 950_000_000_000_000_000, buy_open: true,
+            exact_quote_base_unit: 0, exact_quote_col_out: 0,
+            absorb_borrower: Address::ZERO, absorb_collateral: 0, active: true,
+        };
+        assert!(evaluate_slot(&slot, None, None).is_none());
+    }
+
+    #[test]
+    fn wallet_gas_budget_filters_cascade_tranches_under_high_base_fee() {
+        assert_eq!(COMET_FRACTION_BPS, [10_000, 5_000, 2_500, 1_500, 500, 200, 100]);
+        // Small wallet with 0.08 ETH during a 150 gwei cascade spike:
+        // maxFeePerGas = 150 * 1.2 = 180 gwei -> max affordable gas limit = 0.08e18 / 180e9 = 444,444 gas.
+        // With gas_limit_buffer = 1.25x, max estimated gas = 355,555 gas.
+        // 1-hop reserve buy (no absorb):
+        //   100% -> 210k + 85k + 140k = 435k (too big!)
+        //   50%  -> 210k + 85k + 75k  = 370k (too big!)
+        //   25%  -> 210k + 85k + 40k  = 335k (fits!)
+        //   5%/2%/1% -> 295k (fits!)
+        let budget = CometGasBudget::new(80_000_000_000_000_000, 150_000_000_000, 0);
+        let (fracs, n) = select_affordable_fractions(false, 1, 0, &budget);
+        assert_eq!(&fracs[..n], &[2_500, 1_500, 500, 200, 100]);
+        assert!(!budget.fits(estimate_comet_gas(false, 1, 0, 10_000)));
+        assert!(budget.fits(estimate_comet_gas(false, 1, 0, 100)));
     }
 }

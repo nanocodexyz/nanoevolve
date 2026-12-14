@@ -112,6 +112,19 @@ impl PoolGraph {
         None
     }
 
+    pub fn find_ekubo_pool(&self, pool_id: B256) -> Option<PoolId> {
+        assert!(self.pool_count <= MAX_POOLS);
+        for i in 0..self.pool_count {
+            if let Some(p) = &self.pools[i]
+                && let PoolData::Ekubo(ek) = &p.data
+                && ek.pool_id == pool_id
+            {
+                return Some(p.id);
+            }
+        }
+        None
+    }
+
     pub fn add_pool(&mut self, mut entry: PoolEntry) -> PoolId {
         assert!(self.pool_count < MAX_POOLS, "MAX_POOLS exceeded");
         let id = PoolId(self.pool_count as u16);
@@ -141,7 +154,14 @@ impl PoolGraph {
     fn register_pool_edges(&mut self, pid: PoolId) {
         let entry = self.pools[pid.0 as usize].expect("pool present");
         match entry.data {
-            PoolData::UniV2(_) | PoolData::UniV3(_) | PoolData::UniV4(_) | PoolData::LitePsm(_) | PoolData::RingV2(_) | PoolData::FluidDex(_) => {
+            PoolData::UniV2(_)
+            | PoolData::UniV3(_)
+            | PoolData::UniV4(_)
+            | PoolData::LitePsm(_)
+            | PoolData::RingV2(_)
+            | PoolData::FluidDex(_)
+            | PoolData::Ekubo(_)
+            | PoolData::MaverickV2(_) => {
                 self.push_edge(Edge { pool_id: pid, from_token: entry.token0, to_token: entry.token1, zero_for_one: true, coin_i: 0, coin_j: 1, neg_log_rate: 1e9, active: entry.active });
                 self.push_edge(Edge { pool_id: pid, from_token: entry.token1, to_token: entry.token0, zero_for_one: false, coin_i: 1, coin_j: 0, neg_log_rate: 1e9, active: entry.active });
             }
@@ -168,6 +188,15 @@ impl PoolGraph {
                 }
             }
             PoolData::BalancerV2(b) => {
+                let n = (b.n_tokens as usize).min(MAX_CURVE_COINS);
+                for i in 0..n {
+                    for j in 0..n {
+                        if i == j { continue; }
+                        self.push_edge(Edge { pool_id: pid, from_token: b.tokens[i], to_token: b.tokens[j], zero_for_one: i < j, coin_i: i as u8, coin_j: j as u8, neg_log_rate: 1e9, active: entry.active });
+                    }
+                }
+            }
+            PoolData::BalancerV3(b) => {
                 let n = (b.n_tokens as usize).min(MAX_CURVE_COINS);
                 for i in 0..n {
                     for j in 0..n {

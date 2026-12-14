@@ -110,6 +110,12 @@ pub struct FaultConfig {
     pub adversarial_loss_max_wei: u128,
     /// Safety limit under test: engine halts at daily_pnl <= -daily_loss_cap_wei.
     pub daily_loss_cap_wei: u128,
+    // --- Adversarial competitor & builder market faults (0 preserves legacy profiles) ---
+    pub builder_drop_bps: u32,
+    pub state_shift_spoiler_bps: u32,
+    pub sandwich_jit_bps: u32,
+    pub rival_min_bid_bps: u16,
+    pub rival_max_bid_bps: u16,
 }
 
 impl FaultConfig {
@@ -146,7 +152,24 @@ impl FaultConfig {
             adversarial_loss_bps: 0,
             adversarial_loss_max_wei: 400_000_000_000_000_000,
             daily_loss_cap_wei: ETH,
+            builder_drop_bps: 0,
+            state_shift_spoiler_bps: 0,
+            sandwich_jit_bps: 0,
+            rival_min_bid_bps: 9_500,
+            rival_max_bid_bps: 9_950,
         }
+    }
+
+    /// Full adversarial competitor market preset: 95-99.5% rivals, state-shift spoilers,
+    /// sandwich+JIT competition, builder drops, and RPC stalls.
+    pub const fn adversarial_market() -> Self {
+        let mut c = Self::heavy();
+        c.builder_drop_bps = 650;
+        c.state_shift_spoiler_bps = 800;
+        c.sandwich_jit_bps = 750;
+        c.rival_min_bid_bps = 9_500;
+        c.rival_max_bid_bps = 9_950;
+        c
     }
 
     /// Mild noise: occasional everything.
@@ -853,6 +876,9 @@ pub struct WorldStats {
     pub strategy_valid_offered: u64,
     pub strategy_corrupt_offered: u64,
     pub kill_trips: u64,
+    pub builder_drops: u64,
+    pub state_shift_spoilers: u64,
+    pub sandwich_jit_events: u64,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1224,6 +1250,21 @@ impl FaultWorld {
             }
             if b.nonce > nonce {
                 self.stats.drop_nonce_gap += 1;
+                continue;
+            }
+            if cfg.builder_drop_bps > 0 && self.rng_builder.chance(cfg.builder_drop_bps) {
+                self.stats.builder_drops += 1;
+                self.stats.miss_non_titan += 1;
+                continue;
+            }
+            if cfg.state_shift_spoiler_bps > 0 && self.rng_builder.chance(cfg.state_shift_spoiler_bps) {
+                self.stats.state_shift_spoilers += 1;
+                self.stats.miss_reverted += 1;
+                continue;
+            }
+            if cfg.sandwich_jit_bps > 0 && self.rng_builder.chance(cfg.sandwich_jit_bps) {
+                self.stats.sandwich_jit_events += 1;
+                self.stats.miss_outbid += 1;
                 continue;
             }
             if self.rng_builder.chance(cfg.rival_outbid_bps) {

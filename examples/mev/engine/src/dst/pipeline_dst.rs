@@ -293,6 +293,30 @@ pub fn hash_pool(h: &mut Fnv64, p: &PoolEntry) {
             h.write_u128(s.debt_i1);
             h.write_u64(s.fee_ppm as u64);
         }
+        PoolData::Ekubo(s) => {
+            h_u256(h, s.sqrt_ratio_x128);
+            h.write_u128(s.liquidity);
+            h.write_u64(s.tick as u32 as u64);
+            h.write_u64(s.fee_x64);
+            h_ticks(h, s.tick_count, &s.ticks);
+        }
+        PoolData::BalancerV3(s) => {
+            for k in 0..MAX_CURVE_COINS {
+                h_u256(h, s.balances[k]);
+                h_u256(h, s.balances_scaled18[k]);
+            }
+        }
+        PoolData::MaverickV2(s) => {
+            h.write_u64(s.active_tick as u32 as u64);
+            h.write_u64(s.fee_a_in);
+            h.write_u64(s.fee_b_in);
+            h.write_u64(s.bin_count as u64);
+            for k in 0..(s.bin_count as usize).min(s.bins.len()) {
+                h.write_u64(s.bins[k].tick as u32 as u64);
+                h.write_u128(s.bins[k].reserve_a);
+                h.write_u128(s.bins[k].reserve_b);
+            }
+        }
     }
 }
 
@@ -1100,6 +1124,15 @@ impl World {
                 let r = if e.zero_for_one { s.col_r0.saturating_add(s.debt_r0) } else { s.col_r1.saturating_add(s.debt_r1) };
                 r as f64
             }
+            PoolData::Ekubo(s) => (s.liquidity as f64).max(1_000.0),
+            PoolData::BalancerV3(s) => f64::from(s.balances[i]),
+            PoolData::MaverickV2(s) => {
+                let mut tot = 0u128;
+                for k in 0..(s.bin_count as usize).min(s.bins.len()) {
+                    tot = tot.saturating_add(if e.zero_for_one { s.bins[k].reserve_a } else { s.bins[k].reserve_b });
+                }
+                tot as f64
+            }
         };
         d.max(1_000.0)
     }
@@ -1369,31 +1402,84 @@ impl World {
     fn run_route(&mut self, route: &PlannedRoute, min_profit: u128, logs: &mut Vec<Log>) -> RouteExec {
         let backup = self.truth.clone();
         let mark = logs.len();
-        let weth = addrs::WETH;
+        let _weth = addrs::WETH;
+        let flash_tok = route.flash_token;
         let (mut weth_in, mut weth_out) = (U256::ZERO, U256::ZERO);
         let mut prev: Option<(Address, U256)> = None;
+        let mut in_split = false;
+        let mut split_base = U256::ZERO;
+        let mut split_spent = U256::ZERO;
+        let mut split_out = U256::ZERO;
+        let mut split_in_tok = Address::ZERO;
+        let mut split_out_tok = Address::ZERO;
         let n = route.step_count;
         let mut fail: Option<RouteExec> = None;
         for idx in 0..n {
             let s = &route.steps[idx];
-            let start = !s.amount_override.is_zero() || idx == 0;
-            let amt = if !s.amount_override.is_zero() {
-                s.amount_override
-            } else if idx == 0 {
-                route.amount_in
-            } else {
-                prev.map(|p| p.1).unwrap_or(U256::ZERO)
-            };
-            if start {
-                if s.token_in != weth {
-                    fail = Some(RouteExec::Malformed("cycle does not start in the flash token"));
+            let is_split_flag = (s.flags & crate::venues::encode::FLAG_SPLIT_LEG) != 0;
+            let amt = if is_split_flag {
+                if !in_split {
+                    in_split = true;
+                    split_base = if idx == 0 {
+                        if s.token_in != flash_tok {
+                            fail = Some(RouteExec::Malformed("cycle does not start in the flash token"));
+                            break;
+                        }
+                        weth_in += route.amount_in;
+                        route.amount_in
+                    } else {
+                        if prev.map(|p| p.0) != Some(s.token_in) {
+                            fail = Some(RouteExec::Malformed("step input does not chain from previous output"));
+                            break;
+                        }
+                        prev.map(|p| p.1).unwrap_or(U256::ZERO)
+                    };
+                    split_spent = U256::ZERO;
+                    split_out = U256::ZERO;
+                    split_in_tok = s.token_in;
+                    split_out_tok = s.token_out;
+                } else if s.token_in != split_in_tok || s.token_out != split_out_tok {
+                    fail = Some(RouteExec::Malformed("split leg token mismatch"));
                     break;
                 }
-                weth_in += amt;
-            } else if prev.map(|p| p.0) != Some(s.token_in) {
-                fail = Some(RouteExec::Malformed("step input does not chain from previous output"));
-                break;
-            }
+                let leg_amt = if s.amount_override.is_zero() {
+                    split_base.saturating_sub(split_spent)
+                } else {
+                    s.amount_override
+                };
+                split_spent += leg_amt;
+                leg_amt
+            } else if in_split {
+                if s.token_in != split_in_tok || s.token_out != split_out_tok {
+                    fail = Some(RouteExec::Malformed("split final leg token mismatch"));
+                    break;
+                }
+                if s.amount_override.is_zero() {
+                    split_base.saturating_sub(split_spent)
+                } else {
+                    s.amount_override
+                }
+            } else {
+                let start = !s.amount_override.is_zero() || idx == 0;
+                let a = if !s.amount_override.is_zero() {
+                    s.amount_override
+                } else if idx == 0 {
+                    route.amount_in
+                } else {
+                    prev.map(|p| p.1).unwrap_or(U256::ZERO)
+                };
+                if start {
+                    if s.token_in != flash_tok {
+                        fail = Some(RouteExec::Malformed("cycle does not start in the flash token"));
+                        break;
+                    }
+                    weth_in += a;
+                } else if prev.map(|p| p.0) != Some(s.token_in) {
+                    fail = Some(RouteExec::Malformed("step input does not chain from previous output"));
+                    break;
+                }
+                a
+            };
             let Some((pi, ei)) = self.resolve_step(s) else {
                 fail = Some(RouteExec::Malformed("step names no known pool/edge"));
                 break;
@@ -1402,13 +1488,26 @@ impl World {
                 fail = Some(RouteExec::Revert);
                 break;
             };
-            prev = Some((s.token_out, out));
-            if idx + 1 == n || !route.steps[idx + 1].amount_override.is_zero() {
-                if s.token_out != weth {
+            if is_split_flag {
+                split_out += out;
+                continue;
+            }
+            let effective_out = if in_split {
+                in_split = false;
+                split_out + out
+            } else {
+                out
+            };
+            prev = Some((s.token_out, effective_out));
+            let next_is_new_cycle = idx + 1 < n
+                && !route.steps[idx + 1].amount_override.is_zero()
+                && (route.steps[idx + 1].flags & crate::venues::encode::FLAG_SPLIT_LEG) == 0;
+            if idx + 1 == n || next_is_new_cycle {
+                if s.token_out != flash_tok {
                     fail = Some(RouteExec::Malformed("cycle does not end in the flash token"));
                     break;
                 }
-                weth_out += out;
+                weth_out += effective_out;
             }
         }
         if fail.is_none() {
@@ -1640,31 +1739,79 @@ fn conc_depth(sqrt_x96: U256, liquidity: u128, zero_for_one: bool) -> f64 {
 impl World {
     /// Replay a route on a copy of some pool state (no logs). Err = structurally broken route.
     fn replay(&self, pools: &mut [PoolEntry], route: &PlannedRoute) -> Result<u128, &'static str> {
-        let weth = addrs::WETH;
+        let flash_tok = route.flash_token;
         if route.step_count == 0 || route.step_count > MAX_STEPS_PER_TX {
             return Err("step count out of range");
         }
         let (mut win, mut wout) = (U256::ZERO, U256::ZERO);
         let mut prev: Option<(Address, U256)> = None;
+        let mut in_split = false;
+        let mut split_base = U256::ZERO;
+        let mut split_spent = U256::ZERO;
+        let mut split_out = U256::ZERO;
+        let mut split_in_tok = Address::ZERO;
+        let mut split_out_tok = Address::ZERO;
         let n = route.step_count;
         for idx in 0..n {
             let s = &route.steps[idx];
-            let start = !s.amount_override.is_zero() || idx == 0;
-            let amt = if !s.amount_override.is_zero() {
-                s.amount_override
-            } else if idx == 0 {
-                route.amount_in
-            } else {
-                prev.map(|p| p.1).unwrap_or(U256::ZERO)
-            };
-            if start {
-                if s.token_in != weth {
-                    return Err("cycle does not start in the flash token");
+            let is_split_flag = (s.flags & crate::venues::encode::FLAG_SPLIT_LEG) != 0;
+            let amt = if is_split_flag {
+                if !in_split {
+                    in_split = true;
+                    split_base = if idx == 0 {
+                        if s.token_in != flash_tok {
+                            return Err("cycle does not start in the flash token");
+                        }
+                        win += route.amount_in;
+                        route.amount_in
+                    } else {
+                        if prev.map(|p| p.0) != Some(s.token_in) {
+                            return Err("step input does not chain from previous output");
+                        }
+                        prev.map(|p| p.1).unwrap_or(U256::ZERO)
+                    };
+                    split_spent = U256::ZERO;
+                    split_out = U256::ZERO;
+                    split_in_tok = s.token_in;
+                    split_out_tok = s.token_out;
+                } else if s.token_in != split_in_tok || s.token_out != split_out_tok {
+                    return Err("split leg token mismatch");
                 }
-                win += amt;
-            } else if prev.map(|p| p.0) != Some(s.token_in) {
-                return Err("step input does not chain from previous output");
-            }
+                let leg_amt = if s.amount_override.is_zero() {
+                    split_base.saturating_sub(split_spent)
+                } else {
+                    s.amount_override
+                };
+                split_spent += leg_amt;
+                leg_amt
+            } else if in_split {
+                if s.token_in != split_in_tok || s.token_out != split_out_tok {
+                    return Err("split final leg token mismatch");
+                }
+                if s.amount_override.is_zero() {
+                    split_base.saturating_sub(split_spent)
+                } else {
+                    s.amount_override
+                }
+            } else {
+                let start = !s.amount_override.is_zero() || idx == 0;
+                let a = if !s.amount_override.is_zero() {
+                    s.amount_override
+                } else if idx == 0 {
+                    route.amount_in
+                } else {
+                    prev.map(|p| p.1).unwrap_or(U256::ZERO)
+                };
+                if start {
+                    if s.token_in != flash_tok {
+                        return Err("cycle does not start in the flash token");
+                    }
+                    win += a;
+                } else if prev.map(|p| p.0) != Some(s.token_in) {
+                    return Err("step input does not chain from previous output");
+                }
+                a
+            };
             let Some((pi, ei)) = self.resolve_step(s) else { return Err("step names no known pool/edge") };
             let edge = self.edges[ei];
             let out = quote_pool(&pools[pi], &edge, amt);
@@ -1672,12 +1819,25 @@ impl World {
                 return Err("zero quote inside a planned route");
             }
             apply_swap(&mut pools[pi], &edge, amt, out);
-            prev = Some((s.token_out, out));
-            if idx + 1 == n || !route.steps[idx + 1].amount_override.is_zero() {
-                if s.token_out != weth {
+            if is_split_flag {
+                split_out += out;
+                continue;
+            }
+            let effective_out = if in_split {
+                in_split = false;
+                split_out + out
+            } else {
+                out
+            };
+            prev = Some((s.token_out, effective_out));
+            let next_is_new_cycle = idx + 1 < n
+                && !route.steps[idx + 1].amount_override.is_zero()
+                && (route.steps[idx + 1].flags & crate::venues::encode::FLAG_SPLIT_LEG) == 0;
+            if idx + 1 == n || next_is_new_cycle {
+                if s.token_out != flash_tok {
                     return Err("cycle does not end in the flash token");
                 }
-                wout += out;
+                wout += effective_out;
             }
         }
         if wout <= win {
@@ -1736,6 +1896,22 @@ fn visible_eq(a: &PoolEntry, b: &PoolEntry) -> bool {
                     && x.debt_i0 == y.debt_i0
                     && x.debt_i1 == y.debt_i1
                     && x.fee_ppm == y.fee_ppm
+            }
+            (PoolData::Ekubo(x), PoolData::Ekubo(y)) => {
+                x.sqrt_ratio_x128 == y.sqrt_ratio_x128
+                    && x.liquidity == y.liquidity
+                    && x.tick == y.tick
+                    && x.fee_x64 == y.fee_x64
+                    && x.tick_count == y.tick_count
+                    && x.ticks[..x.tick_count as usize] == y.ticks[..y.tick_count as usize]
+            }
+            (PoolData::BalancerV3(x), PoolData::BalancerV3(y)) => {
+                x.balances == y.balances && x.balances_scaled18 == y.balances_scaled18
+            }
+            (PoolData::MaverickV2(x), PoolData::MaverickV2(y)) => {
+                x.active_tick == y.active_tick
+                    && x.bin_count == y.bin_count
+                    && x.bins[..x.bin_count as usize] == y.bins[..y.bin_count as usize]
             }
             _ => false,
         }
@@ -2227,9 +2403,12 @@ impl PipelineSim {
             let route = self.engine.plan_out.routes[r];
             let gross = u256_sat(route.expected_gross_profit);
             let mut msg: Option<String> = None;
-            if route.flash_token != addrs::WETH {
-                msg = Some("flash token is not WETH".into());
-            } else if route.amount_in.is_zero() || route.amount_in > U256::from(MAX_FLASH_WEI) {
+            let is_known_root = crate::strategy::search::SEARCH_ROOTS.contains(&route.flash_token);
+            if !is_known_root {
+                msg = Some("flash token is not a supported search root".into());
+            } else if route.flash_token != addrs::WETH && route.bid_bps != 0 {
+                msg = Some("non-WETH multi-root route must not set WETH coinbase bid_bps".into());
+            } else if route.amount_in.is_zero() || (route.flash_token == addrs::WETH && route.amount_in > U256::from(MAX_FLASH_WEI)) {
                 msg = Some(format!("flash amount {} out of range", route.amount_in));
             } else if gross == 0 {
                 msg = Some("route without gross profit".into());
@@ -2237,9 +2416,9 @@ impl PipelineSim {
                 msg = Some(format!("bid bps {} above the configured max {}", route.bid_bps, clamped.max_bid_bps));
             }
             if msg.is_none() {
-                // Route 0 stacks every cycle on the current state. Routes 1.. are those cycles on their
-                // own, each sized after the cycles before it, so they replay cumulatively.
-                let res = if r == 0 {
+                // Route 0 stacks every cycle on the current state. Routes 1.. WETH single-cycles replay
+                // cumulatively; non-WETH multi-root routes are planned against clean pre-trade state.
+                let res = if r == 0 || route.flash_token != addrs::WETH {
                     let mut scratch = pools.clone();
                     self.world.replay(&mut scratch, &route)
                 } else {

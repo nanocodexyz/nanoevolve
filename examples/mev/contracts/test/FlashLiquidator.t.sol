@@ -782,7 +782,7 @@ contract FlashLiquidatorTest {
         liq.executeMorphoLiquidation(m, BORROWER, 1e18, 0, 0, 0, empty, empty);
 
         vm.expectRevert(FlashLiquidator.BadFlashSource.selector);
-        liq.executeAaveV3Liquidation(2, address(wbtc), WETH, BORROWER, 1e18, 0, 0, s, empty);
+        liq.executeAaveV3Liquidation(5, address(wbtc), WETH, BORROWER, 1e18, 0, 0, s, empty);
 
         vm.expectRevert(FlashLiquidator.ZeroLiquidation.selector);
         liq.executeAaveV3Liquidation(0, address(wbtc), WETH, BORROWER, 0, 0, 0, s, empty);

@@ -419,17 +419,17 @@ fn cross_chain_hot_path_allocates_nothing() {
         let mid = planner::eth_pool_mid_price(&state.assets[0].eth_pools[0]);
 
         // Run delta-neutral profit calculation
-        let dn_profit = planner::delta_neutral_profit(
+        let _dn_profit = planner::delta_neutral_profit(
             &state.assets[0], &state.assets[0].eth_pools[0], &state.params,
             1.0, CrossDirection::BuyEthSellHl);
 
         // Run bridge spot profit calculation
-        let bs_profit = planner::bridge_spot_profit(
+        let _bs_profit = planner::bridge_spot_profit(
             &state.assets[1], &state.assets[1].eth_pools[0], &state.params,
             0.1, CrossDirection::BuyEthSellHl);
 
         // Run optimal size search
-        let (opt_q, opt_p) = planner::find_optimal_size(
+        let (_opt_q, _opt_p) = planner::find_optimal_size(
             &state.assets[0], &state.assets[0].eth_pools[0], &state.params,
             CrossMode::DeltaNeutral, CrossDirection::BuyEthSellHl);
 

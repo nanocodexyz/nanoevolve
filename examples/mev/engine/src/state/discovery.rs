@@ -71,6 +71,24 @@ mod ev {
             event Withdraw(address indexed sender, address indexed receiver, address indexed owner, uint256 assets, uint256 shares);
         }
     }
+    pub mod ekubo {
+        use super::sol;
+        sol! {
+            event PoolInitialized(bytes32 indexed poolId, address token0, address token1, bytes32 config, int32 tick, uint192 sqrtRatio);
+        }
+    }
+    pub mod bal_v3 {
+        use super::sol;
+        sol! {
+            event Swap(address indexed pool, address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut, uint256 swapFeePercentage, uint256 swapFeeAmount);
+        }
+    }
+    pub mod mav_v2 {
+        use super::sol;
+        sol! {
+            event PoolSwap(address sender, address recipient, uint256 amount, bool tokenAIn, bool exactOutput, int32 tickLimit, uint256 amountIn, uint256 amountOut);
+        }
+    }
 }
 
 /// Block Uniswap V4's PoolManager was deployed at (earliest Initialize log).
@@ -112,6 +130,12 @@ pub struct DiscoveryConfig {
     pub cap_vault: usize,
     /// Ring V2 pairs hydrated, by activity.
     pub cap_ring: usize,
+    /// Ekubo Core pools hydrated, by activity.
+    pub cap_ekubo: usize,
+    /// Balancer V3 Vault pools hydrated, by activity.
+    pub cap_balancer_v3: usize,
+    /// Maverick V2 pools hydrated, by activity.
+    pub cap_maverick_v2: usize,
     /// Hydrate the Maker LitePSM (USDC <-> DAI) when it is deployed at the block.
     pub lite_psm: bool,
     /// Hydrate Fluid DexT1 pools via FluidDexReservesResolver when deployed at the block.
@@ -139,6 +163,9 @@ impl Default for DiscoveryConfig {
             cap_balancer: 40,
             cap_vault: 40,
             cap_ring: 60,
+            cap_ekubo: 80,
+            cap_balancer_v3: 60,
+            cap_maverick_v2: 60,
             lite_psm: true,
             fluid_dex: true,
             tick_words: 4,
@@ -157,13 +184,17 @@ impl DiscoveryConfig {
     pub fn live_expanded() -> Self {
         Self {
             lookback_blocks: 256,
-            cap_v2: 400,
-            cap_v3: 600,
-            cap_v4: 450,
-            cap_curve: 120,
-            cap_balancer: 60,
-            cap_vault: 60,
+            cap_v2: 600,
+            cap_v3: 900,
+            cap_v4: 700,
+            cap_curve: 180,
+            cap_balancer: 100,
+            cap_vault: 80,
             cap_ring: 80,
+            cap_ekubo: 160,
+            cap_balancer_v3: 120,
+            cap_maverick_v2: 100,
+            allow_v4_hooks: true,
             tick_words: 4,
             ..Self::default()
         }
@@ -381,6 +412,9 @@ enum Family {
     CurveCrypto,
     CurveTri,
     Vault,
+    Ekubo,
+    BalancerV3,
+    MaverickV2,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -395,7 +429,7 @@ struct Candidate {
 /// Counts swap / exchange / vault events per emitter over the recent blocks and returns the
 /// emitters ranked by activity within each family.
 fn scan(rpc: &ChainRpc, head: u64, cfg: &DiscoveryConfig) -> Vec<Candidate> {
-    let topics: [(B256, Family); 10] = [
+    let topics: [(B256, Family); 13] = [
         (ev::v2::Swap::SIGNATURE_HASH, Family::V2),
         (ev::v3::Swap::SIGNATURE_HASH, Family::V3),
         (ev::v4::Swap::SIGNATURE_HASH, Family::V4),
@@ -406,6 +440,9 @@ fn scan(rpc: &ChainRpc, head: u64, cfg: &DiscoveryConfig) -> Vec<Candidate> {
         (ev::vault::Deposit::SIGNATURE_HASH, Family::Vault),
         (ev::vault::Withdraw::SIGNATURE_HASH, Family::Vault),
         (ev::pancake_v3::Swap::SIGNATURE_HASH, Family::V3),
+        (ev::ekubo::PoolInitialized::SIGNATURE_HASH, Family::Ekubo),
+        (ev::bal_v3::Swap::SIGNATURE_HASH, Family::BalancerV3),
+        (ev::mav_v2::PoolSwap::SIGNATURE_HASH, Family::MaverickV2),
     ];
     let t0s: Vec<B256> = topics.iter().map(|t| t.0).collect();
     let first = head.saturating_sub(cfg.lookback_blocks.saturating_sub(1));
@@ -429,6 +466,10 @@ fn scan(rpc: &ChainRpc, head: u64, cfg: &DiscoveryConfig) -> Vec<Candidate> {
                 Family::V4 => continue,
                 Family::Balancer if addr == addrs::BALANCER_V2_VAULT && tps.len() == 4 => (family, addr, tps[1]),
                 Family::Balancer => continue,
+                Family::BalancerV3 if addr == addrs::BALANCER_V3_VAULT && tps.len() == 4 => (family, Address::from_word(tps[1]), B256::ZERO),
+                Family::BalancerV3 => continue,
+                Family::Ekubo if addr == addrs::EKUBO_CORE && tps.len() >= 2 => (family, addr, tps[1]),
+                Family::Ekubo => continue,
                 Family::V2 if tps.len() == 3 => (family, addr, B256::ZERO),
                 Family::V3 if tps.len() == 3 => (family, addr, B256::ZERO),
                 Family::V2 | Family::V3 => continue,
@@ -1477,16 +1518,252 @@ fn hydrate_balancer(rpc: &ChainRpc, block: u64, cands: &[&Candidate]) -> Vec<Raw
     out
 }
 
+fn call_addr(sig: &str, a: Address) -> Bytes {
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&sel(sig));
+    out.extend_from_slice(&[0u8; 12]);
+    out.extend_from_slice(a.as_slice());
+    Bytes::from(out)
+}
+
+/// Hydrates Balancer V3 Vault pools via getPoolTokenInfo, getStaticSwapFeePercentage, and weighted/stable views.
+fn hydrate_balancer_v3(rpc: &ChainRpc, block: u64, cands: &[&Candidate]) -> Vec<Raw> {
+    if cands.is_empty() {
+        return Vec::new();
+    }
+    let mut reqs = Vec::with_capacity(cands.len() * 5);
+    for c in cands {
+        reqs.push((addrs::BALANCER_V3_VAULT, call_addr("getPoolTokenInfo(address)", c.addr)));
+        reqs.push((addrs::BALANCER_V3_VAULT, call_addr("getStaticSwapFeePercentage(address)", c.addr)));
+        reqs.push((addrs::BALANCER_V3_VAULT, call_addr("getPoolTokenRates(address)", c.addr)));
+        reqs.push((c.addr, sel("getNormalizedWeights()")));
+        reqs.push((c.addr, sel("getAmplificationParameter()")));
+    }
+    let res = rpc.calls(block, &reqs);
+    let mut out = Vec::new();
+    for (k, c) in cands.iter().enumerate() {
+        let r = &res[k * 5..k * 5 + 5];
+        let Some(info_bytes) = r[0].as_deref() else { continue };
+        let Some(fee) = r[1].as_deref().and_then(|o| word(o, 0)) else { continue };
+        let Some(rates_bytes) = r[2].as_deref() else { continue };
+        let Some(tok_off) = word(info_bytes, 0).and_then(|w| usize::try_from(w).ok()) else { continue };
+        let Some(bal_off) = word(info_bytes, 2).and_then(|w| usize::try_from(w).ok()) else { continue };
+        let Some(s18_off) = word(info_bytes, 3).and_then(|w| usize::try_from(w).ok()) else { continue };
+        let Some(toks_slice) = info_bytes.get(tok_off..) else { continue };
+        let Some(bals_slice) = info_bytes.get(bal_off..) else { continue };
+        let Some(s18_slice) = info_bytes.get(s18_off..) else { continue };
+        let Some(n) = word(toks_slice, 0).and_then(|w| usize::try_from(w).ok()) else { continue };
+        if n < 2 || n > MAX_CURVE_COINS {
+            continue;
+        }
+        let mut st = BalancerV3State { n_tokens: n as u8, swap_fee: fee, ..Default::default() };
+        let mut addrs_arr = [Address::ZERO; MAX_CURVE_COINS];
+        let mut ok = true;
+        for i in 0..n {
+            let (Some(ta), Some(br), Some(bs)) = (addr_word(toks_slice, 1 + i), word(bals_slice, 1 + i), word(s18_slice, 1 + i)) else {
+                ok = false;
+                break;
+            };
+            if br.is_zero() || bs.is_zero() {
+                ok = false;
+                break;
+            }
+            st.token_addrs[i] = ta;
+            st.balances[i] = br;
+            st.balances_scaled18[i] = bs;
+            addrs_arr[i] = ta;
+        }
+        if !ok {
+            continue;
+        }
+        if let (Some(doff), Some(roff)) = (
+            word(rates_bytes, 0).and_then(|w| usize::try_from(w).ok()),
+            word(rates_bytes, 1).and_then(|w| usize::try_from(w).ok()),
+        ) {
+            if let (Some(ds), Some(rs)) = (rates_bytes.get(doff..), rates_bytes.get(roff..)) {
+                for i in 0..n {
+                    st.decimal_scaling_factors[i] = word(ds, 1 + i).unwrap_or(U256::from(1u64));
+                    st.token_rates[i] = word(rs, 1 + i).unwrap_or(U256::from(1_000_000_000_000_000_000u64));
+                }
+            }
+        }
+        if let Some(w_bytes) = r[3].as_deref() {
+            if let Some(off) = word(w_bytes, 0).and_then(|w| usize::try_from(w).ok()).and_then(|o| w_bytes.get(o..)) {
+                if word(off, 0).and_then(|w| usize::try_from(w).ok()) == Some(n) {
+                    for i in 0..n {
+                        st.weights[i] = word(off, 1 + i).unwrap_or(U256::ZERO);
+                    }
+                }
+            }
+        } else if let Some(a_bytes) = r[4].as_deref() {
+            if let (Some(v), Some(prec)) = (word(a_bytes, 0), word(a_bytes, 2)) {
+                st.is_stable = true;
+                st.amp = if prec.is_zero() { v } else { v / prec * U256::from(1000u64) };
+            }
+        } else {
+            continue;
+        }
+        let mut raw = raw2(blank_entry(VenueKind::BalancerV3, c.addr, PoolData::BalancerV3(st), addrs_arr[0], addrs_arr[1]), c.events);
+        raw.addrs = addrs_arr;
+        raw.n = n;
+        out.push(raw);
+    }
+    out
+}
+
+/// Hydrates Maverick V2 pools validated against MAVERICK_V2_FACTORY.
+fn hydrate_maverick_v2(rpc: &ChainRpc, block: u64, cands: &[&Candidate]) -> Vec<Raw> {
+    if cands.is_empty() {
+        return Vec::new();
+    }
+    let mut reqs = Vec::with_capacity(cands.len() * 6);
+    for c in cands {
+        reqs.push((c.addr, sel("factory()")));
+        reqs.push((c.addr, sel("tokenA()")));
+        reqs.push((c.addr, sel("tokenB()")));
+        reqs.push((c.addr, sel("tickSpacing()")));
+        reqs.push((c.addr, sel("getState()")));
+        let mut fee_call = Vec::with_capacity(36);
+        fee_call.extend_from_slice(&sel("fee(bool)"));
+        fee_call.extend_from_slice(&[0u8; 31]);
+        fee_call.push(1u8);
+        reqs.push((c.addr, Bytes::from(fee_call)));
+    }
+    let res = rpc.calls(block, &reqs);
+    let mut out = Vec::new();
+    for (k, c) in cands.iter().enumerate() {
+        let r = &res[k * 6..k * 6 + 6];
+        if r[0].as_deref().and_then(|o| addr_word(o, 0)) != Some(addrs::MAVERICK_V2_FACTORY) {
+            continue;
+        }
+        let (Some(ta), Some(tb), Some(ts), Some(state_b)) = (
+            r[1].as_deref().and_then(|o| addr_word(o, 0)),
+            r[2].as_deref().and_then(|o| addr_word(o, 0)),
+            r[3].as_deref().and_then(|o| i32_word(o, 0)),
+            r[4].as_deref(),
+        ) else {
+            continue;
+        };
+        if ts <= 0 || ta == tb {
+            continue;
+        }
+        let Some(res_a) = u128_word(state_b, 0) else { continue };
+        let Some(res_b) = u128_word(state_b, 1) else { continue };
+        let active_tick = i32_word(state_b, 3).unwrap_or(0);
+        if res_a == 0 && res_b == 0 {
+            continue;
+        }
+        let fee_wad = r[5].as_deref().and_then(|o| word(o, 0)).map(|w| w.saturating_to::<u64>()).unwrap_or(500_000_000_000_000);
+        let mut st = MaverickV2State {
+            active_tick,
+            tick_spacing: ts,
+            fee_a_in: fee_wad,
+            fee_b_in: fee_wad,
+            dec0: 18,
+            dec1: 18,
+            bin_count: 1,
+            bins: [MaverickBinEntry::default(); MAX_MAVERICK_BINS],
+        };
+        st.bins[0] = MaverickBinEntry { tick: active_tick, reserve_a: res_a, reserve_b: res_b };
+        out.push(raw2(blank_entry(VenueKind::MaverickV2, c.addr, PoolData::MaverickV2(st), ta, tb), c.events));
+    }
+    out
+}
+
+/// Hydrates Ekubo Core pools from recent PoolInitialized logs + Core.getPoolState(bytes32).
+fn hydrate_ekubo(rpc: &ChainRpc, block: u64, cands: &[&Candidate]) -> Vec<Raw> {
+    if cands.is_empty() {
+        return Vec::new();
+    }
+    let init_topic = ev::ekubo::PoolInitialized::SIGNATURE_HASH;
+    let ids: Vec<B256> = cands.iter().map(|c| c.id).collect();
+    let lo = block.saturating_sub(V4_INIT_WINDOW - 1);
+    let mut log_reqs = Vec::new();
+    for chunk in ids.chunks(V4_INIT_IDS_PER_QUERY) {
+        log_reqs.push((
+            "eth_getLogs",
+            json!([{"address": addrs::EKUBO_CORE, "fromBlock": format!("0x{lo:x}"), "toBlock": format!("0x{block:x}"), "topics": [init_topic, chunk]}]),
+        ));
+    }
+    let mut keys: HashMap<B256, (Address, Address, B256)> = HashMap::new();
+    for resp in rpc.batch(log_reqs).into_iter().flatten() {
+        let Some(logs) = resp.as_array() else { continue };
+        for log in logs {
+            let tps: Vec<B256> = log["topics"].as_array().map(|a| a.iter().filter_map(|t| t.as_str().and_then(|s| s.parse().ok())).collect()).unwrap_or_default();
+            let Some(data) = hex_value(&log["data"]) else { continue };
+            if tps.len() < 2 || data.len() < 96 {
+                continue;
+            }
+            let (Some(t0), Some(t1), Some(cfg_w)) = (addr_word(&data, 0), addr_word(&data, 1), word(&data, 2)) else {
+                continue;
+            };
+            keys.insert(tps[1], (t0, t1, B256::from(cfg_w.to_be_bytes::<32>())));
+        }
+    }
+    let matched: Vec<(&Candidate, (Address, Address, B256))> = cands.iter().filter_map(|c| keys.get(&c.id).map(|k| (*c, *k))).collect();
+    if matched.is_empty() {
+        return Vec::new();
+    }
+    let mut reqs = Vec::with_capacity(matched.len());
+    for (c, _) in &matched {
+        let mut call = Vec::with_capacity(36);
+        call.extend_from_slice(&sel("getPoolState(bytes32)"));
+        call.extend_from_slice(c.id.as_slice());
+        reqs.push((addrs::EKUBO_CORE, Bytes::from(call)));
+    }
+    let res = rpc.calls(block, &reqs);
+    let mut out = Vec::new();
+    for (i, (c, (t0, t1, cfg))) in matched.iter().enumerate() {
+        let Some(state_b) = res[i].as_deref() else { continue };
+        let (Some(sqrt_r), Some(tick), Some(liq)) = (word(state_b, 0), i32_word(state_b, 1), u128_word(state_b, 2)) else {
+            continue;
+        };
+        if sqrt_r.is_zero() || liq == 0 {
+            continue;
+        }
+        let cfg_b = cfg.as_slice();
+        let ext = Address::from_slice(&cfg_b[0..20]);
+        let fee_x64 = u64::from_be_bytes(cfg_b[20..28].try_into().expect("8B"));
+        let tick_spacing = u32::from_be_bytes(cfg_b[28..32].try_into().expect("4B"));
+        let eth0 = *t0 == Address::ZERO;
+        let (a0, a1) = (eth_to_weth(*t0), eth_to_weth(*t1));
+        let st = EkuboState {
+            pool_id: c.id,
+            config: *cfg,
+            extension: ext,
+            sqrt_ratio_x128: sqrt_r,
+            liquidity: liq,
+            tick,
+            fee_x64,
+            tick_spacing,
+            token0_is_eth: eth0,
+            tick_count: 0,
+            ticks: [TickEntry::default(); MAX_TICKS_PER_POOL],
+        };
+        out.push(raw2(blank_entry(VenueKind::Ekubo, addrs::EKUBO_CORE, PoolData::Ekubo(st), a0, a1), c.events));
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------------------------
 // Assembling the graph
 // ---------------------------------------------------------------------------------------------
 
 fn edges_of(entry: &PoolEntry) -> usize {
     match &entry.data {
-        PoolData::UniV2(_) | PoolData::UniV3(_) | PoolData::UniV4(_) | PoolData::Erc4626(_) | PoolData::LitePsm(_) | PoolData::RingV2(_) | PoolData::FluidDex(_) => 2,
+        PoolData::UniV2(_)
+        | PoolData::UniV3(_)
+        | PoolData::UniV4(_)
+        | PoolData::Erc4626(_)
+        | PoolData::LitePsm(_)
+        | PoolData::RingV2(_)
+        | PoolData::FluidDex(_)
+        | PoolData::Ekubo(_)
+        | PoolData::MaverickV2(_) => 2,
         PoolData::CurveStable(c) => (c.n_coins as usize) * (c.n_coins as usize - 1),
         PoolData::CurveCrypto(c) => (c.n_coins as usize) * (c.n_coins as usize - 1),
         PoolData::BalancerV2(b) => (b.n_tokens as usize) * (b.n_tokens as usize - 1),
+        PoolData::BalancerV3(b) => (b.n_tokens as usize) * (b.n_tokens as usize - 1),
     }
 }
 
@@ -1510,6 +1787,7 @@ fn add_raw(graph: &mut PoolGraph, raw: &Raw, decimals: &HashMap<Address, u8>) ->
         PoolData::CurveStable(c) => c.coins = ids,
         PoolData::CurveCrypto(c) => c.coins = ids,
         PoolData::BalancerV2(b) => b.tokens = ids,
+        PoolData::BalancerV3(b) => b.tokens = ids,
         PoolData::Erc4626(v) => {
             v.asset = ids[0];
             v.share = ids[1];
@@ -1517,6 +1795,10 @@ fn add_raw(graph: &mut PoolGraph, raw: &Raw, decimals: &HashMap<Address, u8>) ->
         PoolData::FluidDex(f) => {
             f.dec0 = decimals.get(&raw.addrs[0]).copied().unwrap_or(18);
             f.dec1 = decimals.get(&raw.addrs[1]).copied().unwrap_or(18);
+        }
+        PoolData::MaverickV2(m) => {
+            m.dec0 = decimals.get(&raw.addrs[0]).copied().unwrap_or(18);
+            m.dec1 = decimals.get(&raw.addrs[1]).copied().unwrap_or(18);
         }
         _ => {}
     }
@@ -1553,6 +1835,9 @@ pub fn discover(rpc: &ChainRpc, block: Option<u64>, cfg: &DiscoveryConfig) -> Re
     raws.extend(hydrate_v4(rpc, head, cfg, &top(&cands, &[Family::V4], cfg.cap_v4)));
     raws.extend(hydrate_curve(rpc, head, &top(&cands, &[Family::CurveStable, Family::CurveCrypto, Family::CurveTri], cfg.cap_curve)));
     raws.extend(hydrate_balancer(rpc, head, &top(&cands, &[Family::Balancer], cfg.cap_balancer)));
+    raws.extend(hydrate_balancer_v3(rpc, head, &top(&cands, &[Family::BalancerV3], cfg.cap_balancer_v3)));
+    raws.extend(hydrate_ekubo(rpc, head, &top(&cands, &[Family::Ekubo], cfg.cap_ekubo)));
+    raws.extend(hydrate_maverick_v2(rpc, head, &top(&cands, &[Family::MaverickV2], cfg.cap_maverick_v2)));
     raws.extend(hydrate_vault(rpc, head, &top(&cands, &[Family::Vault], cfg.cap_vault)));
     // Count how many hydrated pools touch each token: degree-1 tokens can never form an arb cycle.
     // Prioritizing multi-pool (degree >= 2) pools prevents dead-end V2 memecoins from exhausting MAX_TOKENS (512)
@@ -1564,7 +1849,7 @@ pub fn discover(rpc: &ChainRpc, block: Option<u64>, cfg: &DiscoveryConfig) -> Re
         }
     }
     let is_cycle_capable = |r: &Raw| -> bool {
-        matches!(r.entry.kind, VenueKind::CurveStable | VenueKind::CurveCrypto | VenueKind::BalancerV2 | VenueKind::Erc4626 | VenueKind::LitePsm | VenueKind::FluidDex)
+        matches!(r.entry.kind, VenueKind::CurveStable | VenueKind::CurveCrypto | VenueKind::BalancerV2 | VenueKind::BalancerV3 | VenueKind::Ekubo | VenueKind::MaverickV2 | VenueKind::Erc4626 | VenueKind::LitePsm | VenueKind::FluidDex)
             || r.addrs[..r.n].iter().all(|a| tok_deg.get(a).copied().unwrap_or(0) >= 2)
     };
     // Cycle-capable multi-venue pools first (most active first), then single-pool fallbacks if slots remain.
@@ -1704,7 +1989,11 @@ mod tests {
             + exp.cap_balancer
             + exp.cap_vault
             + exp.cap_ring
+            + exp.cap_ekubo
+            + exp.cap_balancer_v3
+            + exp.cap_maverick_v2
             + usize::from(exp.lite_psm);
+        assert!(exp.allow_v4_hooks, "live_expanded enables UniV4 hooked pools");
         assert!(cap_sum <= MAX_POOLS, "expanded caps {cap_sum} exceed MAX_POOLS {MAX_POOLS}");
         assert!(exp.cap_v3 > def.cap_v3 && exp.cap_v4 > def.cap_v4 && exp.cap_curve > def.cap_curve);
         assert!(def.v2_factories.contains(&(super::PANCAKE_V2_FACTORY, 2500)));

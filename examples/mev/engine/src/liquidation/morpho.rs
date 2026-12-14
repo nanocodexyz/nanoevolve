@@ -1,4 +1,5 @@
-//! Morpho Blue liquidation math, market watchlist, and FlashLiquidator calldata encoding.
+//! Morpho Blue liquidation math, dynamic market discovery (up to 64 markets / 2048 positions),
+//! high-debt market prioritization, and FlashLiquidator calldata encoding.
 //!
 //! Morpho Blue natively supports flash-liquidations via `IMorpho.liquidate(..., callbackData)`
 //! which transfers seized collateral to the liquidator BEFORE pulling `repaidAssets` in
@@ -23,6 +24,8 @@ pub const SEL_ID_TO_MARKET_PARAMS: [u8; 4] = [0x2c, 0x3c, 0x91, 0x57];
 /// IOracle.price() selector (0xa035b1fe).
 pub const SEL_ORACLE_PRICE: [u8; 4] = [0xa0, 0x35, 0xb1, 0xfe];
 
+/// CreateMarket(bytes32 indexed id, (address,address,address,address,uint256) marketParams) topic0.
+pub const TOPIC_CREATE_MARKET: B256 = b256!("ac4b2400f169220b0c0afdde7a0b32e775ba727ea1cb30b35f935cdaab8683ac");
 /// Borrow(bytes32,address,address,address,uint256,uint256) event topic0.
 pub const TOPIC_BORROW: B256 = b256!("570954540bed6b1304a87dfe815a5eda4a648f7097a16240dcd85c9b5fd42a43");
 /// Repay(bytes32,address,address,uint256,uint256) event topic0.
@@ -36,7 +39,7 @@ pub const TOPIC_WITHDRAW_COLLATERAL: B256 = b256!("e80ebd7cc9223d7382aab2e0d1d61
 
 pub const WAD: u128 = 1_000_000_000_000_000_000;
 /// Morpho Blue `ORACLE_PRICE_SCALE = 10^36`.
-pub const ORACLE_PRICE_SCALE_U128_LO: u128 = 1_000_000_000_000_000_000; // squared = 1e36
+pub const ORACLE_PRICE_SCALE_U128_LO: u128 = 1_000_000_000_000_000_000;
 /// Morpho Blue `LIQUIDATION_CURSOR = 0.3e18`.
 pub const LIF_CURSOR_WAD: u128 = 300_000_000_000_000_000;
 /// Morpho Blue `MAX_LIQUIDATION_INCENTIVE_FACTOR = 1.15e18`.
@@ -82,6 +85,69 @@ impl MorphoMarket {
     }
 }
 
+/// Decodes ABI-encoded `IMorpho.idToMarketParams(bytes32)` (or `CreateMarket` log data: 5 words)
+/// into a `MorphoMarket` and verifies its canonical market ID.
+pub fn decode_id_to_market_params(expected_id: B256, raw: &[u8]) -> Option<MorphoMarket> {
+    if raw.len() < 160 {
+        return None;
+    }
+    let loan_token = Address::from_slice(&raw[12..32]);
+    let collateral_token = Address::from_slice(&raw[44..64]);
+    let oracle = Address::from_slice(&raw[76..96]);
+    let irm = Address::from_slice(&raw[108..128]);
+    let lltv_wad = U256::from_be_slice(&raw[128..160]).saturating_to::<u128>();
+    if loan_token == Address::ZERO || collateral_token == Address::ZERO || lltv_wad == 0 {
+        return None;
+    }
+    let computed = MorphoMarket::compute_id(loan_token, collateral_token, oracle, irm, lltv_wad);
+    if !expected_id.is_zero() && computed != expected_id {
+        return None;
+    }
+    Some(MorphoMarket {
+        id: computed,
+        loan_token,
+        collateral_token,
+        oracle,
+        irm,
+        lltv_wad,
+        oracle_price_e36: U256::ZERO,
+        total_borrow_assets: 0,
+        total_borrow_shares: 0,
+    })
+}
+
+/// Priority score for dynamic market retention (64-market cap).
+/// Prioritizes high-debt, high-liquidation markets (WBTC/USDC, cbBTC/USDC, dCOMP/USDC, WBTC/USDT,
+/// wstETH/USDC, wstETH/WETH) while ranking dynamically discovered markets by normalized borrow volume.
+#[inline]
+pub fn market_priority_score(market: &MorphoMarket) -> u128 {
+    use super::oracle::{TOKEN_CBBTC, TOKEN_DCOMP, TOKEN_USDC, TOKEN_USDT, TOKEN_WBTC, TOKEN_WETH, TOKEN_WSTETH};
+    if market.id.is_zero() || market.loan_token == Address::ZERO {
+        return 0;
+    }
+    let is_tier1_pair = matches!(
+        (market.collateral_token, market.loan_token),
+        (TOKEN_WBTC, TOKEN_USDC)
+            | (TOKEN_CBBTC, TOKEN_USDC)
+            | (TOKEN_DCOMP, TOKEN_USDC)
+            | (TOKEN_WBTC, TOKEN_USDT)
+            | (TOKEN_WSTETH, TOKEN_USDC)
+            | (TOKEN_WSTETH, TOKEN_WETH)
+            | (TOKEN_WETH, TOKEN_USDC)
+            | (TOKEN_CBBTC, TOKEN_USDT)
+    );
+    // Normalize 6-dec stablecoin debt vs 18-dec token debt into comparable ~USD-scale units.
+    let approx_usd = if market.loan_token == TOKEN_USDC || market.loan_token == TOKEN_USDT {
+        market.total_borrow_assets / 1_000_000
+    } else if market.loan_token == TOKEN_WETH {
+        (market.total_borrow_assets / WAD).saturating_mul(3_000)
+    } else {
+        market.total_borrow_assets / WAD
+    };
+    let tier_bonus: u128 = if is_tier1_pair { 10_000_000_000 } else { 0 };
+    tier_bonus.saturating_add(approx_usd).max(1)
+}
+
 /// One watched borrower position inside a Morpho Blue market.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MorphoPosition {
@@ -111,7 +177,7 @@ pub struct MorphoLiqPlan {
 #[inline]
 pub fn liquidation_incentive_factor(lltv_wad: u128) -> u128 {
     let lltv = lltv_wad.min(WAD);
-    let penalty_gap = ((WAD - lltv) as u128).saturating_mul(LIF_CURSOR_WAD) / WAD;
+    let penalty_gap = (WAD - lltv).saturating_mul(LIF_CURSOR_WAD) / WAD;
     let denom = WAD.saturating_sub(penalty_gap).max(1);
     let raw = U256::from(WAD).saturating_mul(U256::from(WAD)) / U256::from(denom);
     raw.saturating_to::<u128>().min(MAX_LIF_WAD)
@@ -139,15 +205,12 @@ pub fn compute_health_factor_wad(collateral: u128, borrow_assets: U256, oracle_p
         return 0;
     }
     let scale_e36 = U256::from(ORACLE_PRICE_SCALE_U128_LO) * U256::from(ORACLE_PRICE_SCALE_U128_LO);
-    // max_borrow = collateral * price / 1e36 * lltv / 1e18
     let coll_in_loan = U256::from(collateral).saturating_mul(oracle_price_e36) / scale_e36;
     let max_borrow = coll_in_loan.saturating_mul(U256::from(lltv_wad)) / U256::from(WAD);
-    // hf_wad = max_borrow * 1e18 / borrow_assets
     (max_borrow.saturating_mul(U256::from(WAD)) / borrow_assets).saturating_to::<u128>()
 }
 
 /// Computes the current Morpho Blue health factor in WAD for a tracked position.
-/// Returns u128::MAX for inactive or zero-debt positions so eviction drops them first.
 #[inline]
 pub fn position_health_factor_wad(market: &MorphoMarket, pos: &MorphoPosition) -> u128 {
     if !pos.active || pos.borrow_shares == 0 {
@@ -161,7 +224,6 @@ pub fn position_health_factor_wad(market: &MorphoMarket, pos: &MorphoPosition) -
 }
 
 /// Evaluates whether a Morpho Blue position is liquidatable under `oracle_price_e36`.
-/// Returns `Some(MorphoLiqPlan)` with exact `seized_assets` and `repaid_assets` if HF < 1.0.
 pub fn evaluate_position(market_idx: u16, market: &MorphoMarket, pos: &MorphoPosition, oracle_price_override: Option<U256>) -> Option<MorphoLiqPlan> {
     if !pos.active || pos.collateral == 0 || pos.borrow_shares == 0 {
         return None;
@@ -181,16 +243,12 @@ pub fn evaluate_position(market_idx: u16, market: &MorphoMarket, pos: &MorphoPos
 
     let lif_wad = liquidation_incentive_factor(market.lltv_wad);
     let scale_e36 = U256::from(ORACLE_PRICE_SCALE_U128_LO) * U256::from(ORACLE_PRICE_SCALE_U128_LO);
-    // Max collateral seizable if full debt is repaid:
-    // seized_for_full_debt = borrow_assets * LIF * 1e36 / (1e18 * price_e36)
     let seized_for_full = borrow_assets.saturating_mul(U256::from(lif_wad)).saturating_mul(scale_e36) / (U256::from(WAD).saturating_mul(price_e36));
 
     let coll_u256 = U256::from(pos.collateral);
     let (seized_assets, repaid_assets, repaid_shares) = if seized_for_full <= coll_u256 {
-        // Healthy enough collateral to cover 100% of borrow_shares with full LIF.
         (seized_for_full, borrow_assets, U256::from(pos.borrow_shares))
     } else {
-        // Bad-debt boundary: seize 100% of collateral, repay proportional loan assets.
         let repaid = coll_u256.saturating_mul(price_e36).saturating_mul(U256::from(WAD)) / (U256::from(lif_wad).saturating_mul(scale_e36));
         if repaid.is_zero() {
             return None;
@@ -215,7 +273,6 @@ pub fn evaluate_position(market_idx: u16, market: &MorphoMarket, pos: &MorphoPos
 }
 
 /// Encodes `FlashLiquidator.executeMorphoLiquidation(...)` calldata.
-/// Exactly one of `seized_assets` or `repaid_shares` must be non-zero (matching Morpho Blue).
 pub fn encode_execute_morpho_liquidation(
     market: &MorphoMarket,
     borrower: Address,
@@ -253,51 +310,25 @@ pub fn encode_execute_morpho_liquidation(
 }
 
 /// Canonical high-TVL Ethereum mainnet Morpho Blue markets for default monitoring.
-/// Includes 4 original markets + 6 high-liquidation markets from 14-day mainnet scan
-/// (1,303 total liquidations). All oracle addresses verified on-chain via idToMarketParams(id).
+/// Dynamic discovery expands this seed list up to `MAX_MORPHO_MARKETS = 64` live markets.
 pub fn mainnet_seed_markets() -> Vec<MorphoMarket> {
     use super::oracle::{TOKEN_CBBTC, TOKEN_DCOMP, TOKEN_EURCV, TOKEN_EUSDE, TOKEN_LBTC, TOKEN_RLUSD, TOKEN_USDC, TOKEN_USDE, TOKEN_USDS, TOKEN_USDT, TOKEN_WBTC, TOKEN_WETH, TOKEN_WSTETH, TOKEN_YFI};
     let configs: &[(Address, Address, Address, Address, u128)] = &[
-        // ── Original 4 markets (kept) ───────────────────────────────────────────────
-        // wstETH / WETH 94.5% LLTV
         (TOKEN_WETH, TOKEN_WSTETH, address!("2a01EB9496094dA03c4E364Def50f5aD1280AD72"), MORPHO_ADAPTIVE_IRM, 945_000_000_000_000_000u128),
-        // wstETH / USDC 86% LLTV (oracle verified: 0x48F7E36EB6B826B2dF4B2E630B62Cd25e89E40e2)
         (TOKEN_USDC, TOKEN_WSTETH, address!("48F7E36EB6B826B2dF4B2E630B62Cd25e89E40e2"), MORPHO_ADAPTIVE_IRM, 860_000_000_000_000_000u128),
-        // cbBTC / USDC 86% LLTV (oracle verified: 0xA6D6950c9F177F1De7f7757FB33539e3Ec60182a)
         (TOKEN_USDC, TOKEN_CBBTC, address!("A6D6950c9F177F1De7f7757FB33539e3Ec60182a"), MORPHO_ADAPTIVE_IRM, 860_000_000_000_000_000u128),
-        // ── 6 new high-liquidation markets (oracle addresses verified on-chain) ─────
-        // dCOMP / USDC 62.5% LLTV — 618 liqs/14d (top market!)
-        // collateralToken=0x91d14789... oracle=0x0798dE3D... verified via idToMarketParams
         (TOKEN_USDC, TOKEN_DCOMP, address!("0798dE3DDb22c289A653c020863AaA7ef33C05d7"), MORPHO_ADAPTIVE_IRM, 625_000_000_000_000_000u128),
-        // WBTC / USDC 86% LLTV (high-volume variant) — 125 liqs/14d
-        // Different oracle than original: 0xDddd770B...a2B6b83 verified via idToMarketParams
         (TOKEN_USDC, TOKEN_WBTC, address!("Dddd770BADd886dF3864029e4B377B5F6a2B6b83"), MORPHO_ADAPTIVE_IRM, 860_000_000_000_000_000u128),
-        // WBTC / USDT 86% LLTV — 86 liqs/14d
-        // oracle=0x008bF4B1... verified via idToMarketParams
         (TOKEN_USDT, TOKEN_WBTC, address!("008bF4B1cDA0cc9f0e882E0697f036667652E1ef"), MORPHO_ADAPTIVE_IRM, 860_000_000_000_000_000u128),
-        // WBTC / EURCV 86% LLTV — 23 liqs/14d
-        // loanToken=0x5F7827F...EURCV oracle=0x40721232... verified via idToMarketParams
         (TOKEN_EURCV, TOKEN_WBTC, address!("40721232bBd09e15E5Fc6c4F1E20a8465Be6A8E4"), MORPHO_ADAPTIVE_IRM, 860_000_000_000_000_000u128),
-        // YFI / USDC 77% LLTV — 23 liqs/14d
-        // collateralToken=0x0bc529c0...YFI oracle=0x637060c4... verified via idToMarketParams
         (TOKEN_USDC, TOKEN_YFI, address!("637060c43e0Bf6ab68AB59e7ad72ceE45cE84Ad5"), MORPHO_ADAPTIVE_IRM, 770_000_000_000_000_000u128),
-        // wstETH / USDT 86% LLTV — 21 liqs/14d
-        // oracle=0x95DB30fa... verified via idToMarketParams
         (TOKEN_USDT, TOKEN_WSTETH, address!("95DB30fAb9A3754e42423000DF27732CB2396992"), MORPHO_ADAPTIVE_IRM, 860_000_000_000_000_000u128),
-        // ── 7 additional top-liquidation mainnet markets (verified on-chain via idToMarketParams + market()) ──
-        // WETH / USDC 86% LLTV — 20 liqs/14d
         (TOKEN_USDC, TOKEN_WETH, address!("0f948cba8231db7898ef36a4212581ad7b1b4580"), MORPHO_ADAPTIVE_IRM, 860_000_000_000_000_000u128),
-        // cbBTC / USDT 86% LLTV — 12 liqs/14d
         (TOKEN_USDT, TOKEN_CBBTC, address!("0e053750dfa4e809e5f7b119832c799c2aa138ac"), MORPHO_ADAPTIVE_IRM, 860_000_000_000_000_000u128),
-        // WBTC / RLUSD 86% LLTV — 10 liqs/14d
         (TOKEN_RLUSD, TOKEN_WBTC, address!("f58725eb213161e9054c97f970dc80b2d0327e8d"), MORPHO_ADAPTIVE_IRM, 860_000_000_000_000_000u128),
-        // eUSDe / USDe 91.5% LLTV — 10 liqs/14d
         (TOKEN_USDE, TOKEN_EUSDE, address!("ae4750d0813b5e37a51f7629beedd72af1f9ca35"), MORPHO_ADAPTIVE_IRM, 915_000_000_000_000_000u128),
-        // LBTC / USDC 86% LLTV — 9 liqs/14d
         (TOKEN_USDC, TOKEN_LBTC, address!("dcc04ffacd7b49035ccdbbba59a5f955944129db"), MORPHO_ADAPTIVE_IRM, 860_000_000_000_000_000u128),
-        // cbBTC / EURCV 86% LLTV — 9 liqs/14d
         (TOKEN_EURCV, TOKEN_CBBTC, address!("ba75fd248bf33d669d4c5adf25d3e32779656e47"), MORPHO_ADAPTIVE_IRM, 860_000_000_000_000_000u128),
-        // cbBTC / USDS 86% LLTV — 8 liqs/14d
         (TOKEN_USDS, TOKEN_CBBTC, address!("a5aeb90f9f122989fe69ae6224ed923a0caf33b4"), MORPHO_ADAPTIVE_IRM, 860_000_000_000_000_000u128),
     ];
     configs
@@ -322,24 +353,20 @@ mod tests {
 
     #[test]
     fn lif_matches_morpho_blue_spec() {
-        // 86% LLTV => denom = 1 - 0.3 * 0.14 = 0.958 => LIF = 1 / 0.958 = 1.0438413361169102...
         let lif_86 = liquidation_incentive_factor(860_000_000_000_000_000);
         assert!(lif_86 > 1_043_800_000_000_000_000 && lif_86 < 1_043_900_000_000_000_000, "lif_86={lif_86}");
-        // Very low LLTV caps at 1.15e18
         let lif_50 = liquidation_incentive_factor(500_000_000_000_000_000);
         assert_eq!(lif_50, MAX_LIF_WAD);
     }
 
     #[test]
     fn underwater_morpho_position_evaluates_seized_and_repaid() {
-        let mut market = mainnet_seed_markets()[0]; // wstETH / WETH 94.5% LLTV
+        let mut market = mainnet_seed_markets()[0];
         market.total_borrow_assets = 1_000 * WAD;
         market.total_borrow_shares = 1_000 * WAD;
-        // 1 wstETH = 1.10 WETH (1.10e36)
         let scale_e36 = U256::from(WAD) * U256::from(WAD);
         market.oracle_price_e36 = scale_e36 * U256::from(110u64) / U256::from(100u64);
 
-        // Collateral = 10 wstETH (worth 11 WETH, max_borrow = 10.395 WETH), debt = 10.5 WETH -> underwater!
         let pos = MorphoPosition {
             market_idx: 0,
             borrower: address!("1234567890123456789012345678901234567890"),
@@ -358,18 +385,55 @@ mod tests {
         let markets = mainnet_seed_markets();
         assert_eq!(markets.len(), 16);
         let expected_ids = [
-            b256!("c54d7acf14de29e0e5527cabd7a576506870346a78a11a6762e2cca66322ec41"), // wstETH/WETH 94.5%
-            b256!("b323495f7e4148be5643a4ea4a8221eef163e4bccfdedc2a6f4696baacbc86cc"), // wstETH/USDC 86%
-            b256!("64d65c9a2d91c36d56fbc42d69e979335320169b3df63bf92789e2c8883fcc64"), // cbBTC/USDC 86%
-            b256!("24852d8d7464402ddcd717415e009d42bf7427d6a8893487f83c75ee0f4a0ea6"), // dCOMP/USDC 62.5%
-            b256!("3a85e619751152991742810df6ec69ce473daef99e28a64ab2340d7b7ccfee49"), // WBTC/USDC 86%
-            b256!("a921ef34e2fc7a27ccc50ae7e4b154e16c9799d3387076c421423ef52ac4df99"), // WBTC/USDT 86%
-            b256!("b7a75cabc2e8eadd0bc661340a9e359d9828bed6d5cbbcd64188bca8c01e399e"), // WBTC/EURCV 86%
-            b256!("973e9dd45799efe8775417bcc420a3ab84a583587b2108985746e2fe201d0c83"), // YFI/USDC 77%
-            b256!("e7e9694b754c4d4f7e21faf7223f6fa71abaeb10296a4c43a54a7977149687d2"), // wstETH/USDT 86%
+            b256!("c54d7acf14de29e0e5527cabd7a576506870346a78a11a6762e2cca66322ec41"),
+            b256!("b323495f7e4148be5643a4ea4a8221eef163e4bccfdedc2a6f4696baacbc86cc"),
+            b256!("64d65c9a2d91c36d56fbc42d69e979335320169b3df63bf92789e2c8883fcc64"),
+            b256!("24852d8d7464402ddcd717415e009d42bf7427d6a8893487f83c75ee0f4a0ea6"),
+            b256!("3a85e619751152991742810df6ec69ce473daef99e28a64ab2340d7b7ccfee49"),
+            b256!("a921ef34e2fc7a27ccc50ae7e4b154e16c9799d3387076c421423ef52ac4df99"),
+            b256!("b7a75cabc2e8eadd0bc661340a9e359d9828bed6d5cbbcd64188bca8c01e399e"),
+            b256!("973e9dd45799efe8775417bcc420a3ab84a583587b2108985746e2fe201d0c83"),
+            b256!("e7e9694b754c4d4f7e21faf7223f6fa71abaeb10296a4c43a54a7977149687d2"),
         ];
         for (i, exp) in expected_ids.iter().enumerate() {
             assert_eq!(markets[i].id, *exp, "market index {i} ID mismatch");
         }
+    }
+
+    #[test]
+    fn dynamic_market_decode_and_priority_ranking() {
+        assert_eq!(
+            TOPIC_CREATE_MARKET,
+            keccak256("CreateMarket(bytes32,(address,address,address,address,uint256))")
+        );
+        let seed = mainnet_seed_markets()[4]; // WBTC/USDC 86%
+        let mp = MarketParams {
+            loanToken: seed.loan_token,
+            collateralToken: seed.collateral_token,
+            oracle: seed.oracle,
+            irm: seed.irm,
+            lltv: U256::from(seed.lltv_wad),
+        };
+        let raw = mp.abi_encode();
+        let decoded = decode_id_to_market_params(seed.id, &raw).expect("decodes MarketParams");
+        assert_eq!(decoded.id, seed.id);
+        assert_eq!(decoded.loan_token, seed.loan_token);
+        assert_eq!(decoded.collateral_token, seed.collateral_token);
+
+        // High-debt priority market outranks an unknown small-debt market.
+        let mut high = seed;
+        high.total_borrow_assets = 50_000_000 * 1_000_000; // $50M USDC
+        let low = MorphoMarket {
+            id: B256::repeat_byte(0x99),
+            loan_token: address!("1111111111111111111111111111111111111111"),
+            collateral_token: address!("2222222222222222222222222222222222222222"),
+            oracle: Address::ZERO,
+            irm: MORPHO_ADAPTIVE_IRM,
+            lltv_wad: 770_000_000_000_000_000,
+            oracle_price_e36: U256::ZERO,
+            total_borrow_assets: 100 * WAD,
+            total_borrow_shares: 100 * WAD,
+        };
+        assert!(market_priority_score(&high) > market_priority_score(&low));
     }
 }

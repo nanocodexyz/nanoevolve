@@ -120,7 +120,7 @@ pub const MIN_TICK: i32 = -887_272;
 pub const MAX_TICK: i32 = 887_272;
 
 /// Open-addressing table size: a power of two above twice MAX_POOLS.
-const INDEX_CAP: usize = 4096;
+const INDEX_CAP: usize = 8192;
 const _: () = assert!(INDEX_CAP.is_power_of_two() && INDEX_CAP >= 2 * MAX_POOLS);
 const EMPTY: u16 = u16::MAX;
 const MARK_WORDS: usize = MAX_POOLS / 64;
@@ -254,16 +254,27 @@ fn slots_insert(slots: &mut [Slot; INDEX_CAP], key: u64, pool: u16) {
 
 impl GraphUpdater {
     pub fn new_boxed() -> Box<Self> {
-        Box::new(Self {
-            addr_slots: [Slot { key: 0, pool: EMPTY }; INDEX_CAP],
-            id_slots: [Slot { key: 0, pool: EMPTY }; INDEX_CAP],
-            edge_start: [0; MAX_POOLS],
-            edge_len: [0; MAX_POOLS],
-            marks: [0; MARK_WORDS],
-            psm_pools: [EMPTY; MAX_LITE_PSMS],
-            ring_pools: [EMPTY; MAX_RING_PAIRS],
-            topics: Topics::new(),
-        })
+        let mut uninit = Box::<Self>::new_uninit();
+        let ptr = uninit.as_mut_ptr();
+        unsafe {
+            let a_ptr = std::ptr::addr_of_mut!((*ptr).addr_slots) as *mut Slot;
+            let i_ptr = std::ptr::addr_of_mut!((*ptr).id_slots) as *mut Slot;
+            for k in 0..INDEX_CAP {
+                a_ptr.add(k).write(Slot { key: 0, pool: EMPTY });
+                i_ptr.add(k).write(Slot { key: 0, pool: EMPTY });
+            }
+            let es_ptr = std::ptr::addr_of_mut!((*ptr).edge_start) as *mut u32;
+            let el_ptr = std::ptr::addr_of_mut!((*ptr).edge_len) as *mut u16;
+            for k in 0..MAX_POOLS {
+                es_ptr.add(k).write(0);
+                el_ptr.add(k).write(0);
+            }
+            std::ptr::addr_of_mut!((*ptr).marks).write([0; MARK_WORDS]);
+            std::ptr::addr_of_mut!((*ptr).psm_pools).write([EMPTY; MAX_LITE_PSMS]);
+            std::ptr::addr_of_mut!((*ptr).ring_pools).write([EMPTY; MAX_RING_PAIRS]);
+            std::ptr::addr_of_mut!((*ptr).topics).write(Topics::new());
+            uninit.assume_init()
+        }
     }
 
     /// Rebuilds the lookup tables and the pool -> edge ranges from the graph (startup / pool set change).
@@ -291,6 +302,7 @@ impl GraphUpdater {
             match &p.data {
                 PoolData::UniV4(v) => slots_insert(&mut self.id_slots, id_key(&v.pool_id), i as u16),
                 PoolData::BalancerV2(b) => slots_insert(&mut self.id_slots, id_key(&b.pool_id), i as u16),
+                PoolData::Ekubo(ek) => slots_insert(&mut self.id_slots, id_key(&ek.pool_id), i as u16),
                 _ => slots_insert(&mut self.addr_slots, addr_key(&p.address), i as u16),
             }
         }
@@ -339,6 +351,7 @@ impl GraphUpdater {
                 let matches = match &p.data {
                     PoolData::UniV4(v) => v.pool_id == *id,
                     PoolData::BalancerV2(b) => b.pool_id == *id,
+                    PoolData::Ekubo(ek) => ek.pool_id == *id,
                     _ => false,
                 };
                 if matches {
@@ -899,6 +912,18 @@ pub fn edge_ln_rate(p: &PoolEntry, e: &Edge) -> Option<f64> {
         }
         PoolData::FluidDex(f) => {
             let r = crate::venues::fluid::spot_rate(f, e.zero_for_one);
+            (r > 0.0 && r.is_finite()).then(|| r.ln())
+        }
+        PoolData::Ekubo(ek) => {
+            let r = crate::venues::ekubo::spot_rate(ek, e.zero_for_one);
+            (r > 0.0 && r.is_finite()).then(|| r.ln())
+        }
+        PoolData::BalancerV3(b) => {
+            let r = crate::venues::balancer_v3::spot_rate(b, i, j);
+            (r > 0.0 && r.is_finite()).then(|| r.ln())
+        }
+        PoolData::MaverickV2(m) => {
+            let r = crate::venues::maverick_v2::spot_rate(m, e.zero_for_one);
             (r > 0.0 && r.is_finite()).then(|| r.ln())
         }
     }

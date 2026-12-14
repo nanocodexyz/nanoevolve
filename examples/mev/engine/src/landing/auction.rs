@@ -45,8 +45,8 @@ pub mod calibration {
 }
 
 pub const BID_BPS_MIN: u16 = 5_000;
-pub const BID_BPS_MAX: u16 = 9_900;
-pub const BID_BPS_STEP: u16 = 10;
+pub const BID_BPS_MAX: u16 = 9_975;
+pub const BID_BPS_STEP: u16 = 5;
 /// Number of grid points searched by [AuctionModel::optimal_bid_bps] (compile-time bound).
 pub const BID_GRID_POINTS: usize = ((BID_BPS_MAX - BID_BPS_MIN) / BID_BPS_STEP) as usize + 1;
 /// Returned by [AuctionModel::optimal_bid_bps] when no bid in the grid leaves net profit > 0.
@@ -55,7 +55,7 @@ pub const NO_PROFITABLE_BID_BPS: u16 = 0;
 const PRIOR_STRENGTH: f64 = 20.0;
 const SHARE_DECAY: f64 = 0.995;
 const RIVAL_FRAC_MIN: f64 = 0.05;
-const RIVAL_FRAC_MAX: f64 = 0.995;
+const RIVAL_FRAC_MAX: f64 = 0.9975;
 const Z_CLAMP: f64 = 40.0;
 
 /// Share (0..1) of blocks built by this builder in the calibration sample.
@@ -71,7 +71,7 @@ pub fn calibrated_share(kind: BuilderKind) -> f64 {
         BuilderKind::BobTheBuilder => 50,
         BuilderKind::BobaBuilder => 50,
         // Flashbots' relay forwards into BuilderNet: counted there, not twice.
-        BuilderKind::Flashbots | BuilderKind::Custom => 0,
+        BuilderKind::Flashbots | BuilderKind::BuilderNetEu | BuilderKind::MevBlocker | BuilderKind::Custom => 0,
     };
     bps as f64 / 10_000.0
 }
@@ -472,5 +472,73 @@ mod backrun_bid_tests {
         });
         assert!(model.rival_frac() > rf_before, "miss on our builder should raise rival_frac");
         assert_eq!(model.observations(), 1);
+    }
+}
+
+
+/// Dynamic priority-fee vs direct block.coinbase transfer payment split for a single bundle.
+/// Conserves priority_fee_total_wei + coinbase_transfer_wei == total_bid_wei.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BidPaymentSplit {
+    pub total_bid_wei: u128,
+    pub priority_fee_per_gas_wei: u128,
+    pub priority_fee_total_wei: u128,
+    pub coinbase_transfer_wei: u128,
+    pub max_fee_per_gas_wei: u128,
+}
+
+/// Optimize the split of total_bid_wei between EIP-1559 priority fee and direct block.coinbase
+/// transfer for a given builder and observed pool coinbase payment ratio.
+pub fn optimize_bid_payment_split(
+    total_bid_wei: u128,
+    gas_used: u64,
+    base_fee_wei: u128,
+    builder: BuilderKind,
+    is_mev_share: bool,
+    observed_coinbase_share_bps: Option<u16>,
+) -> BidPaymentSplit {
+    let gas = gas_used.max(21_000) as u128;
+    let mut priority_share_bps: u16 = match builder {
+        BuilderKind::MevBlocker => 1_500,
+        BuilderKind::Flashbots if is_mev_share => 1_000,
+        BuilderKind::Titan
+        | BuilderKind::BuilderNet
+        | BuilderKind::BuilderNetEu
+        | BuilderKind::Beaverbuild
+        | BuilderKind::Quasar
+        | BuilderKind::Eureka
+        | BuilderKind::Btcs
+        | BuilderKind::Bombora => 100,
+        BuilderKind::BobTheBuilder | BuilderKind::BobaBuilder | BuilderKind::Flashbots | BuilderKind::Custom => 250,
+    };
+
+    if let Some(cb_bps) = observed_coinbase_share_bps {
+        let rival_prio_bps = 10_000u16.saturating_sub(cb_bps.min(10_000));
+        if rival_prio_bps > 5_000 {
+            priority_share_bps = priority_share_bps.max((rival_prio_bps / 3).min(3_500));
+        } else if cb_bps >= 9_500 && !matches!(builder, BuilderKind::MevBlocker) {
+            priority_share_bps = priority_share_bps.min(50);
+        }
+    }
+
+    let target_prio_total = total_bid_wei.saturating_mul(priority_share_bps as u128) / 10_000;
+    let priority_fee_per_gas_wei = target_prio_total / gas;
+    let priority_fee_total_wei = priority_fee_per_gas_wei.saturating_mul(gas).min(total_bid_wei);
+    let coinbase_transfer_wei = total_bid_wei.saturating_sub(priority_fee_total_wei);
+    let base_headroom = base_fee_wei.saturating_mul(113) / 100;
+    let max_fee_per_gas_wei = base_headroom.saturating_add(priority_fee_per_gas_wei).max(base_fee_wei);
+
+    assert_eq!(
+        priority_fee_total_wei.saturating_add(coinbase_transfer_wei),
+        total_bid_wei,
+        "payment split must conserve total_bid_wei"
+    );
+
+    BidPaymentSplit {
+        total_bid_wei,
+        priority_fee_per_gas_wei,
+        priority_fee_total_wei,
+        coinbase_transfer_wei,
+        max_fee_per_gas_wei,
     }
 }
