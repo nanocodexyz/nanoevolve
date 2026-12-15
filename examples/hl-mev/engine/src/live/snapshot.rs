@@ -274,6 +274,42 @@ impl Sampler {
     }
 }
 
+/// Probe up to `MAX_EVM_VERIFY` FlashArbHL calldatas against live "latest" state in ONE `eth_call`
+/// via `FlashProbeHL` state override, returning exact verified `(success, gasSpent, delta, reason)`
+/// for every route simultaneously with zero extra `eth_estimateGas` round-trips.
+pub async fn probe_routes(
+    client: &reqwest::Client,
+    rpc: &str,
+    trials: &[(Bytes, u64)],
+) -> Result<Vec<Observation>, String> {
+    if trials.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trials.len() > MAX_EVM_VERIFY {
+        return Err("too many trials".into());
+    }
+    let calldata = probeCall {
+        routes: trials.iter().map(|(cd, _)| cd.clone()).collect(),
+        budgets: trials.iter().map(|(_, gas)| U256::from(*gas)).collect(),
+    }
+    .abi_encode();
+    let req = json!({
+        "to": format!("{PROBE:#x}"),
+        "data": hex::encode_prefixed(&calldata),
+        "gasPrice": "0x3b9aca00",
+    });
+    let overrides = json!({
+        format!("{PROBE:#x}"): { "code": PROBE_CODE.trim() }
+    });
+    let result = rpc_call(client, rpc, "eth_call", json!([req, "latest", overrides])).await?;
+    let raw = hex::decode(result.as_str().ok_or("probe missing response")?).map_err(|e| e.to_string())?;
+    let obs = probeCall::abi_decode_returns(&raw).map_err(|e| e.to_string())?;
+    if obs.len() != trials.len() {
+        return Err("incomplete probe response".into());
+    }
+    Ok(obs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
