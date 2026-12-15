@@ -26,6 +26,7 @@ fn main() {
         "wallet" => cmd_wallet(&args[2..]),
         "deploy-executor" => cmd_deploy_executor(&args[2..]),
         "flash-shadow" => cmd_flash_shadow(&args[2..]),
+        "flash-live" => cmd_flash_live(&args[2..]),
         "lend-replay" => cmd_lend_replay(&args[2..]),
         "live" => cmd_live(&args[2..]),
         "hl-eth-shadow" => cmd_hl_eth_shadow(&args[2..]),
@@ -330,6 +331,36 @@ fn cmd_flash_shadow(args: &[String]) {
     }
 }
 
+
+
+fn cmd_flash_live(args: &[String]) {
+    let rpc = arg_val(args, "--rpc").unwrap_or_else(|| "https://rpc.hyperliquid.xyz/evm".to_string());
+    let executor: alloy_primitives::Address = arg_val(args, "--executor")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| { eprintln!("flash-live: --executor <addr> required"); process::exit(2); });
+    let dir = arg_val(args, "--data-dir").unwrap_or_else(|| "/home/hand/hl-live".to_string());
+    let max_pools = arg_val(args, "--max-pools").and_then(|s| s.parse().ok()).unwrap_or(236);
+    let send = arg_val(args, "--mode").map(|m| m.eq_ignore_ascii_case("send")).unwrap_or(false);
+    let min_mult = arg_val(args, "--min-mult").and_then(|s| s.parse().ok()).unwrap_or(8);
+    let min_profit_hype = arg_val(args, "--min-profit-hype").and_then(|s| s.parse().ok()).unwrap_or(0.0004);
+    let max_priority_gwei = arg_val(args, "--max-priority-gwei").and_then(|s| s.parse().ok()).unwrap_or(0.30);
+    let max_daily_loss_hype = arg_val(args, "--max-daily-loss-hype").and_then(|s| s.parse().ok()).unwrap_or(0.05);
+    let ticks = arg_val(args, "--ticks").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let seeds: Vec<alloy_primitives::Address> = arg_val(args, "--pool-file").map_or_else(Vec::new, |path| {
+        let raw = fs::read(path).expect("read --pool-file");
+        assert!(raw.len() <= 32 * 1024, "pool catalog too large");
+        serde_json::from_slice(&raw).expect("expected a JSON array of pool addresses")
+    });
+    let cfg = hl_mev::live::observe::FlashLiveConfig {
+        rpc, executor, data_dir: dir, max_pools, seeds, send,
+        min_mult, min_profit_hype, max_priority_gwei, max_daily_loss_hype, ticks,
+    };
+    let rt = tokio::runtime::Runtime::new().expect("tokio");
+    if let Err(e) = rt.block_on(hl_mev::live::observe::run_flash_live(&cfg)) {
+        eprintln!("flash-live: {e}");
+        process::exit(1);
+    }
+}
 
 fn cmd_lend_replay(args: &[String]) {
     let mut url = None;

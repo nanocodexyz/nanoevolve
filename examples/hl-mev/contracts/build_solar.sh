@@ -10,7 +10,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 mkdir -p "$OUT" "$TMP/arb" "$TMP/liq" "$TMP/mocks" "$TMP/probe"
 cd "$HERE"
-"$SOLAR" --evm-version prague -O gas --emit abi,bin,bin-runtime --out-dir "$TMP/arb" src/FlashArbHL.sol
+"$SOLAR" --evm-version prague -O size --emit abi,bin,bin-runtime --out-dir "$TMP/arb" src/FlashArbHL.sol
 "$SOLAR" --evm-version prague -O gas --emit abi,bin,bin-runtime --out-dir "$TMP/liq" src/FlashLiquidatorHL.sol
 "$SOLAR" --evm-version prague -O gas --emit abi,bin,bin-runtime --out-dir "$TMP/mocks" test/MocksHL.sol
 

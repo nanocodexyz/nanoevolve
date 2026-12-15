@@ -331,6 +331,327 @@ pub async fn run(rpc: &str, dir: &Path, blocks: usize, max_pools: usize, seeds: 
     Ok(())
 }
 
+
+/// Configuration for live HyperEVM flash-loan arbitrage (`hl-mev flash-live`).
+#[derive(Clone, Debug)]
+pub struct FlashLiveConfig {
+    pub rpc: String,
+    pub executor: Address,
+    pub data_dir: String,
+    pub max_pools: usize,
+    pub seeds: Vec<Address>,
+    pub send: bool,
+    pub min_mult: u64,
+    pub min_profit_hype: f64,
+    pub max_priority_gwei: f64,
+    pub max_daily_loss_hype: f64,
+    pub ticks: usize,
+}
+
+async fn read_whype_balance(client: &reqwest::Client, rpc: &str, holder: Address) -> u128 {
+    use alloy_sol_types::SolCall;
+    let cd = super::discovery::balanceOfCall { who: holder }.abi_encode();
+    let call_obj = json!({"to": format!("{:#x}", addrs::WHYPE), "data": format!("0x{}", alloy_primitives::hex::encode(&cd))});
+    super::discovery::rpc_call(client, rpc, "eth_call", json!([call_obj, "latest"]))
+        .await
+        .ok()
+        .and_then(|v| v.as_str().map(|s| u128::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(0)))
+        .unwrap_or(0)
+}
+
+fn sign_flash_tx(
+    signer: &alloy_signer_local::PrivateKeySigner,
+    nonce: u64,
+    to: Address,
+    gas_limit: u64,
+    max_fee_per_gas: u128,
+    max_priority_fee_per_gas: u128,
+    input: Bytes,
+) -> Result<Vec<u8>, String> {
+    use alloy_consensus::{SignableTransaction, TxEip1559};
+    use alloy_primitives::TxKind;
+    use alloy_signer::SignerSync;
+    let tx = TxEip1559 {
+        chain_id: crate::limits::CHAIN_ID,
+        nonce,
+        gas_limit,
+        max_fee_per_gas,
+        max_priority_fee_per_gas,
+        to: TxKind::Call(to),
+        value: U256::ZERO,
+        access_list: Default::default(),
+        input,
+    };
+    let hash = tx.signature_hash();
+    let sig = signer.sign_hash_sync(&hash).map_err(|e| format!("sign: {e}"))?;
+    let signed = tx.into_signed(sig);
+    let mut raw = Vec::with_capacity(signed.eip2718_encoded_length());
+    signed.eip2718_encode(&mut raw);
+    Ok(raw)
+}
+
+/// Live HyperEVM flash-loan arbitrage runner over the full 236-pool catalog.
+/// Pre-verifies every candidate via live `eth_call` + `eth_estimateGas` against the deployed
+/// `FlashArbHL` contract with `minProfit >= min_mult * gas_cost` before broadcasting via PGA.
+pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
+    if !(2..=240).contains(&cfg.max_pools) || cfg.seeds.len() > 512 {
+        return Err("expected 2..=240 pools and <= 512 seeds".into());
+    }
+    if cfg.executor.is_zero() {
+        return Err("flash-live requires a non-zero --executor address".into());
+    }
+    let dir = Path::new(&cfg.data_dir);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut ledger = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(dir.join("flash_live_ledger.jsonl"))
+        .map_err(|e| e.to_string())?;
+    let client = build_rpc_client()?;
+    let chain_val = super::discovery::rpc_call(&client, &cfg.rpc, "eth_chainId", json!([])).await?;
+    let chain_id = u64::from_str_radix(chain_val.as_str().unwrap_or("0x0").trim_start_matches("0x"), 16).unwrap_or(0);
+    if chain_id != crate::limits::CHAIN_ID {
+        return Err(format!("wrong chain id {chain_id}, expected {}", crate::limits::CHAIN_ID));
+    }
+    let code_val = super::discovery::rpc_call(&client, &cfg.rpc, "eth_getCode", json!([format!("{:#x}", cfg.executor), "latest"])).await?;
+    if code_val.as_str().is_none_or(|s| s.len() < 100) {
+        return Err(format!("no contract code at executor {:#x}", cfg.executor));
+    }
+    let signer: Option<alloy_signer_local::PrivateKeySigner> = if cfg.send {
+        let raw_key = std::env::var("MEV_KEY")
+            .or_else(|_| std::env::var("HL_PRIVATE_KEY"))
+            .map_err(|_| "flash-live --mode send requires MEV_KEY or HL_PRIVATE_KEY env var".to_string())?;
+        Some(raw_key.trim().parse().map_err(|_| "invalid signing key".to_string())?)
+    } else {
+        None
+    };
+    let from = signer.as_ref().map(|s| s.address()).unwrap_or(Address::ZERO);
+    let (mut g, liquidity, stats) = discover_with_seeds(&client, &cfg.rpc, 30, cfg.max_pools, &cfg.seeds).await?;
+    super::quoted::add_markets(&mut g)?;
+    let cycles = Cycles::new(&g)?;
+    if cycles.is_empty() {
+        return Err("no WHYPE cycles".into());
+    }
+    let sampler = Sampler::new(&g)?;
+    let min_profit_wei = ((cfg.min_profit_hype.max(0.0001)) * 1e18) as u128;
+    let max_priority_wei = ((cfg.max_priority_gwei.clamp(0.01, 5.0)) * 1e9) as u128;
+    let max_daily_loss_wei = ((cfg.max_daily_loss_hype.clamp(0.005, 1.0)) * 1e18) as i128;
+    let no_shock = ShockFilterConfig::disabled();
+    println!(
+        "[flash-live] started mode={} executor={:#x} sender={:#x} pools={} ({} tick-hydrated/{} ticks, {} quarantined) paths={} min_mult={}x min_profit={:.5} HYPE max_tip={:.2}gwei max_loss={:.4} HYPE",
+        if cfg.send { "SEND" } else { "DRY" },
+        cfg.executor, from, g.pool_count, stats.hydrated_tick_pools, stats.total_hydrated_ticks,
+        stats.quarantined_pools, cycles.len(), cfg.min_mult, cfg.min_profit_hype, cfg.max_priority_gwei, cfg.max_daily_loss_hype
+    );
+    let mut last_block = 0u64;
+    let mut tick_idx = 0usize;
+    let mut txs_sent = 0u64;
+    let mut txs_won = 0u64;
+    let mut txs_rev = 0u64;
+    let mut preflight_pass = 0u64;
+    let mut preflight_fail = 0u64;
+    let mut cumulative_net_wei: i128 = 0;
+    let mut path_cooldown: std::collections::HashMap<Vec<Address>, u64> = std::collections::HashMap::new();
+    let mut consec_errs = 0u32;
+    while cfg.ticks == 0 || tick_idx < cfg.ticks {
+        if dir.join("KILL").exists() || dir.join("KILL_SWITCH").exists() {
+            println!("[flash-live] kill switch detected — stopping.");
+            break;
+        }
+        if cumulative_net_wei <= -max_daily_loss_wei {
+            println!("[flash-live] daily loss cap reached ({:.6} HYPE) — halting sends cleanly.", cumulative_net_wei as f64 / 1e18);
+            break;
+        }
+        let loop_start = tokio::time::Instant::now();
+        let snapshot = match sampler.read(&client, &cfg.rpc, &mut g, &[], last_block).await {
+            Ok(s) => {
+                consec_errs = 0;
+                s
+            }
+            Err(e) => {
+                consec_errs += 1;
+                eprintln!("[flash-live] sampler err ({consec_errs}): {e}");
+                tokio::time::sleep(Duration::from_millis(500 * u64::from(consec_errs.min(6)))).await;
+                continue;
+            }
+        };
+        let stamp = snapshot.stamp;
+        if stamp.block <= last_block {
+            tokio::time::sleep_until(loop_start + Duration::from_millis(350)).await;
+            continue;
+        }
+        last_block = stamp.block;
+        tick_idx += 1;
+        let plan = cycles.rank_with_filter(&g, stamp.base_fee, &no_shock, None);
+        let mut tried_this_block = 0usize;
+        for i in 0..plan.count {
+            if tried_this_block >= 3 {
+                break;
+            }
+            let route = &plan.routes[i];
+            let Some(probe_enc) = route_to_flash_calldata(&g, route, &liquidity, U256::from(1u64)) else {
+                continue;
+            };
+            if probe_enc.start_token != addrs::WHYPE
+                || !matches!(probe_enc.source, FlashSource::CallbackV3 | FlashSource::CallbackV2 | FlashSource::MorphoBlue)
+            {
+                continue;
+            }
+            let path: Vec<Address> = route.edges[..route.hop_count]
+                .iter()
+                .map(|&idx| g.pool(g.edges[idx as usize].pool_id).address)
+                .collect();
+            if path_cooldown.get(&path).is_some_and(|&until| until > stamp.block) {
+                continue;
+            }
+            let bf_u128 = u128::from(stamp.base_fee);
+            let est_gas_cost = (probe_enc.estimated_gas as u128).saturating_mul(bf_u128.saturating_add(50_000_000));
+            let preflight_floor = min_profit_wei.max(est_gas_cost.saturating_mul(cfg.min_mult.max(2) as u128));
+            if probe_enc.gross_profit_wei < U256::from(preflight_floor) {
+                continue;
+            }
+            let Some(preflight_enc) = route_to_flash_calldata(&g, route, &liquidity, U256::from(preflight_floor)) else {
+                continue;
+            };
+            tried_this_block += 1;
+            let sim_from = if from.is_zero() { cfg.executor } else { from };
+            let real_gas = match super::executor::verify_flash_eth_call(&client, &cfg.rpc, sim_from, cfg.executor, &preflight_enc.calldata).await {
+                Ok(gas) if (21_000..=1_400_000).contains(&gas) => {
+                    preflight_pass += 1;
+                    gas
+                }
+                _ => {
+                    preflight_fail += 1;
+                    path_cooldown.insert(path, stamp.block.saturating_add(4));
+                    continue;
+                }
+            };
+            let gas_limit = (real_gas.saturating_mul(125) / 100).min(1_500_000);
+            let real_gas_cost = (real_gas as u128).saturating_mul(bf_u128);
+            // Share ~20% of the verified profit floor as PGA priority tip to win idx=0..2.
+            let tip_wei = ((preflight_floor / 5) / (gas_limit as u128)).clamp(30_000_000, max_priority_wei);
+            let max_fee: u128 = bf_u128.saturating_mul(2).saturating_add(tip_wei).max(200_000_000);
+            let send_min_profit = real_gas_cost.saturating_mul(3).max(min_profit_wei / 2);
+            let Some(send_enc) = route_to_flash_calldata(&g, route, &liquidity, U256::from(send_min_profit)) else {
+                continue;
+            };
+            if !cfg.send {
+                println!(
+                    "[flash-live DRY] blk={} src={} est_gross={:.6} floor={:.6} HYPE real_gas={} tip={:.3}gwei",
+                    stamp.block, send_enc.source.label(),
+                    crate::venues::univ3::u256_to_f64(send_enc.gross_profit_wei) / 1e18,
+                    preflight_floor as f64 / 1e18, real_gas, tip_wei as f64 / 1e9
+                );
+                break;
+            }
+            let Some(ref sgn) = signer else { break };
+            let (nonce_v, bal_v, pre_whype) = match tokio::try_join!(
+                super::discovery::rpc_call(&client, &cfg.rpc, "eth_getTransactionCount", json!([format!("{from:#x}"), "pending"])),
+                super::discovery::rpc_call(&client, &cfg.rpc, "eth_getBalance", json!([format!("{from:#x}"), "latest"])),
+                async { Ok::<u128, String>(read_whype_balance(&client, &cfg.rpc, cfg.executor).await) }
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("[flash-live] pre-send rpc err: {e}");
+                    break;
+                }
+            };
+            let nonce = u64::from_str_radix(nonce_v.as_str().unwrap_or("0x0").trim_start_matches("0x"), 16).unwrap_or(0);
+            let pre_hype = u128::from_str_radix(bal_v.as_str().unwrap_or("0x0").trim_start_matches("0x"), 16).unwrap_or(0);
+            let worst_gas_wei = max_fee.saturating_mul(gas_limit as u128);
+            if pre_hype <= worst_gas_wei.saturating_mul(5) {
+                eprintln!("[flash-live] low HYPE balance ({:.6}) — skipping send", pre_hype as f64 / 1e18);
+                break;
+            }
+            let raw = match sign_flash_tx(sgn, nonce, cfg.executor, gas_limit, max_fee, tip_wei, send_enc.calldata.clone()) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("[flash-live] sign err: {e}");
+                    break;
+                }
+            };
+            match super::discovery::rpc_call(&client, &cfg.rpc, "eth_sendRawTransaction", json!([format!("0x{}", alloy_primitives::hex::encode(&raw))])).await {
+                Ok(hv) => {
+                    let tx_hash = hv.as_str().unwrap_or("").to_string();
+                    txs_sent += 1;
+                    let mut rcpt: Option<Value> = None;
+                    for _ in 0..25 {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        if let Ok(r) = super::discovery::rpc_call(&client, &cfg.rpc, "eth_getTransactionReceipt", json!([tx_hash])).await {
+                            if !r.is_null() {
+                                rcpt = Some(r);
+                                break;
+                            }
+                        }
+                    }
+                    let post_hype = super::discovery::rpc_call(&client, &cfg.rpc, "eth_getBalance", json!([format!("{from:#x}"), "latest"]))
+                        .await
+                        .ok()
+                        .and_then(|v| v.as_str().map(|s| u128::from_str_radix(s.trim_start_matches("0x"), 16).unwrap_or(pre_hype)))
+                        .unwrap_or(pre_hype);
+                    let post_whype = read_whype_balance(&client, &cfg.rpc, cfg.executor).await;
+                    let whype_delta = (post_whype as i128) - (pre_whype as i128);
+                    let hype_delta = (post_hype as i128) - (pre_hype as i128);
+                    let net_wei = whype_delta + hype_delta;
+                    cumulative_net_wei = cumulative_net_wei.saturating_add(net_wei);
+                    let (status_str, rc_blk, rc_gas) = match rcpt {
+                        Some(ref r) => {
+                            let st = r.get("status").and_then(|v| v.as_str()).unwrap_or("0x0").to_string();
+                            let bn = r.get("blockNumber").and_then(|v| v.as_str()).and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+                            let gu = r.get("gasUsed").and_then(|v| v.as_str()).and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+                            (st, bn, gu)
+                        }
+                        None => ("timeout".to_string(), 0, 0),
+                    };
+                    if status_str == "0x1" && net_wei > 0 {
+                        txs_won += 1;
+                    } else {
+                        txs_rev += 1;
+                        path_cooldown.insert(path.clone(), stamp.block.saturating_add(10));
+                    }
+                    let _ = write_event(&mut ledger, json!({
+                        "event": "flash_live_tx",
+                        "signal_block": stamp.block,
+                        "mined_block": rc_blk,
+                        "tx_hash": tx_hash,
+                        "status": status_str,
+                        "source": send_enc.source.label(),
+                        "path": path,
+                        "preflight_floor_wei": preflight_floor.to_string(),
+                        "gas_used": rc_gas,
+                        "tip_wei": tip_wei.to_string(),
+                        "whype_delta_wei": whype_delta.to_string(),
+                        "hype_delta_wei": hype_delta.to_string(),
+                        "net_wei": net_wei.to_string(),
+                        "cumulative_net_wei": cumulative_net_wei.to_string(),
+                    }));
+                    println!(
+                        "[flash-live {}] blk={}->{} tx={} src={} gas={} tip={:.3}gwei whype={:+.6} hype={:+.6} NET={:+.6} HYPE (cum={:+.6} W/R={}/{})",
+                        if status_str == "0x1" && net_wei > 0 { "WIN" } else { "REVERT" },
+                        stamp.block, rc_blk, tx_hash, send_enc.source.label(), rc_gas,
+                        tip_wei as f64 / 1e9, whype_delta as f64 / 1e18, hype_delta as f64 / 1e18,
+                        net_wei as f64 / 1e18, cumulative_net_wei as f64 / 1e18, txs_won, txs_rev
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[flash-live] send err: {e}");
+                    path_cooldown.insert(path, stamp.block.saturating_add(6));
+                }
+            }
+            break;
+        }
+        if tick_idx % 60 == 1 {
+            println!(
+                "[flash-live] tick={} blk={} bf={:.3}gwei plan={} preflight={}/{} sent={} won={} rev={} cum_net={:+.6} HYPE",
+                tick_idx, stamp.block, stamp.base_fee as f64 / 1e9, plan.count,
+                preflight_pass, preflight_fail, txs_sent, txs_won, txs_rev, cumulative_net_wei as f64 / 1e18
+            );
+        }
+        tokio::time::sleep_until(loop_start + Duration::from_millis(350)).await;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
