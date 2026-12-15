@@ -400,42 +400,37 @@ pub struct FlashBidPlan {
     pub expected_net_wei: u128,
 }
 
-/// Hard calm-block base fee ceiling (0.15 gwei): skip 98-100%-full shock blocks where
-/// institutional bots bid 1,500-5,800 gwei and baseFee spikes 5x mid-flight.
-const CALM_BASE_FEE_CEIL_WEI: u128 = 150_000_000;
-/// Hard max_fee ceiling (0.30 gwei): prevents paying 0.50+ gwei if baseFee surges after send.
-const HARD_MAX_FEE_CEIL_WEI: u128 = 300_000_000;
+/// Skip active full-block shock waves (gasUsed / gasLimit >= 80%) where HFT bots bid 1,500-5,800 gwei.
+const MAX_BLOCK_UTIL_PCT: u64 = 80;
+/// Maximum real baseFee we will ever trade into (2.0 gwei), strictly gated by verified_delta >= 2.2x real base cost.
+const MAX_REAL_BASE_FEE_WEI: u128 = 2_000_000_000;
 
-/// Calm-block, persistent-arb positive-EV PGA pricing calibrated from live HyperEVM fills
-/// and zero-bias shadow telemetry (3-4 hop persistent callback_v3 cycles: 45-61% +1b WR,
-/// 32-47% +2b WR, 3.5x-11.4x profit factor).
+/// True-baseFee, persistent-arb positive-EV PGA pricing (V2.7).
+/// Uses the REAL `baseFeePerGas` from `eth_getBlockByNumber("latest")` (never `Multicall3.getBasefee()`,
+/// which HyperEVM's RPC hardcodes to 0.100 gwei inside `eth_call`!).
 pub fn price_flash_bid(
     hop_count: usize,
     verified_delta_wei: u128,
     total_gas: u64,
-    base_fee_wei: u128,
+    real_base_fee_wei: u128,
     min_profit_wei: u128,
     max_priority_wei: u128,
 ) -> Option<FlashBidPlan> {
-    if !(21_000..=1_400_000).contains(&total_gas) || base_fee_wei == 0 || base_fee_wei > CALM_BASE_FEE_CEIL_WEI {
+    if !(21_000..=1_400_000).contains(&total_gas) || real_base_fee_wei == 0 || real_base_fee_wei > MAX_REAL_BASE_FEE_WEI {
         return None;
     }
     let gas_u128 = u128::from(total_gas);
-    let base_cost = gas_u128.saturating_mul(base_fee_wei);
-    // 3-hop & 4-hop persistent uncontested cycles need only gentle tips (0.025..0.15 gwei)
-    // so each revert costs ~0.00006 HYPE while wins net +0.00010..0.00200+ HYPE.
+    let base_cost = gas_u128.saturating_mul(real_base_fee_wei);
     let (floor_wei, mult_num, mult_den, share_bps, min_tip, cap_tip) = if hop_count >= 3 {
-        (min_profit_wei.clamp(140_000_000_000_000, 180_000_000_000_000), 22u128, 10u128, 800u128, 25_000_000u128, max_priority_wei.min(150_000_000))
+        (min_profit_wei.clamp(140_000_000_000_000, 180_000_000_000_000), 22u128, 10u128, 1000u128, 30_000_000u128, max_priority_wei.min(250_000_000))
     } else {
-        // 2-hop only admitted when 3+ blocks persistent and >= 0.00025 HYPE with tight tip cap.
-        (min_profit_wei.max(250_000_000_000_000u128), 30u128, 10u128, 1000u128, 30_000_000u128, max_priority_wei.min(150_000_000))
+        (min_profit_wei.max(250_000_000_000_000u128), 30u128, 10u128, 1200u128, 40_000_000u128, max_priority_wei.min(250_000_000))
     };
     if verified_delta_wei < floor_wei || verified_delta_wei.saturating_mul(mult_den) < base_cost.saturating_mul(mult_num) {
         return None;
     }
     let surplus = verified_delta_wei.checked_sub(base_cost)?;
-    // Cap expected gas+tip at <= 45% of verified profit and max_fee at <= 45% of verified profit / gas
-    // (and <= HARD_MAX_FEE_CEIL_WEI = 0.28 gwei) so a sudden baseFee spike can NEVER eat our margin.
+    // Cap expected gas+tip at <= 45% of verified profit so EV stays strictly positive.
     let max_total_cost = verified_delta_wei.saturating_mul(45) / 100;
     if base_cost >= max_total_cost {
         return None;
@@ -445,7 +440,7 @@ pub fn price_flash_bid(
     let lo_tip = min_tip.min(max_tip_by_ev);
     let hi_tip = cap_tip.min(max_tip_by_ev).max(lo_tip);
     let tip_wei = raw_tip.clamp(lo_tip, hi_tip);
-    let expected_cost = gas_u128.saturating_mul(base_fee_wei.saturating_add(tip_wei));
+    let expected_cost = gas_u128.saturating_mul(real_base_fee_wei.saturating_add(tip_wei));
     if expected_cost >= verified_delta_wei {
         return None;
     }
@@ -453,16 +448,16 @@ pub fn price_flash_bid(
     if expected_net_wei < 70_000_000_000_000u128 {
         return None;
     }
+    // Always cover at least 1.35x real_base_fee + tip (up to 55% of verified_delta / gas) so
+    // a 1-2 block EIP-1559 baseFee drift never stalls inclusion while capping worst-case cost.
+    let min_fee = (real_base_fee_wei.saturating_mul(135) / 100).saturating_add(tip_wei);
     let max_fee_by_ev = (verified_delta_wei.saturating_mul(55) / 100) / gas_u128;
-    let min_fee = base_fee_wei.saturating_add(tip_wei);
-    let max_fee_wei = base_fee_wei
+    let max_fee_wei = real_base_fee_wei
         .saturating_mul(2)
         .saturating_add(tip_wei)
         .min(max_fee_by_ev.max(min_fee))
-        .min(HARD_MAX_FEE_CEIL_WEI)
         .max(min_fee);
     let gas_limit = (total_gas.saturating_mul(125) / 100).clamp(150_000, 1_500_000);
-    // On-chain strict net-positive guard covering worst-case cost up to min(max_fee, 1.3 * expected).
     let send_min_profit_wei = expected_cost.saturating_mul(115) / 100 + 1;
     Some(FlashBidPlan {
         gas_limit,
@@ -471,6 +466,25 @@ pub fn price_flash_bid(
         send_min_profit_wei,
         expected_net_wei,
     })
+}
+
+/// Fetch real `baseFeePerGas` and block gas utilization (`gasUsed`, `gasLimit`) from the live header.
+/// HyperEVM's `eth_call` hardcodes `block.basefee = 0.100 gwei`, so header inspection is mandatory.
+async fn fetch_live_block_fee(client: &reqwest::Client, rpc: &str) -> Result<(u128, u64, u64), String> {
+    let blk = super::discovery::rpc_call(client, rpc, "eth_getBlockByNumber", json!(["latest", false])).await?;
+    let parse_u128 = |k: &str| {
+        blk.get(k)
+            .and_then(|v| v.as_str())
+            .and_then(|s| u128::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0)
+    };
+    let bf = parse_u128("baseFeePerGas");
+    let gu = parse_u128("gasUsed") as u64;
+    let gl = (parse_u128("gasLimit") as u64).max(1);
+    if bf == 0 {
+        return Err("missing baseFeePerGas in latest block".into());
+    }
+    Ok((bf, gu, gl))
 }
 
 async fn sync_sender_state(
@@ -543,12 +557,12 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
         (0, 0, 0)
     };
     println!(
-        "[flash-live v2.6] started mode={} executor={:#x} sender={:#x} nonce={} bal={:.6} HYPE whype={:.6} pools={} ({} tick-hydrated/{} ticks, {} quarantined) paths={} calm_bf<={:.3}gwei max_fee<={:.3}gwei max_loss={:.4} HYPE",
+        "[flash-live v2.7] started mode={} executor={:#x} sender={:#x} nonce={} bal={:.6} HYPE whype={:.6} pools={} ({} tick-hydrated/{} ticks, {} quarantined) paths={} max_util<{}% max_real_bf<={:.2}gwei max_loss={:.4} HYPE",
         if cfg.send { "SEND" } else { "DRY" },
         cfg.executor, from, cached_nonce, cached_hype as f64 / 1e18, cached_whype as f64 / 1e18,
         g.pool_count, stats.hydrated_tick_pools, stats.total_hydrated_ticks,
-        stats.quarantined_pools, cycles.len(), CALM_BASE_FEE_CEIL_WEI as f64 / 1e9,
-        HARD_MAX_FEE_CEIL_WEI as f64 / 1e9, cfg.max_daily_loss_hype
+        stats.quarantined_pools, cycles.len(), MAX_BLOCK_UTIL_PCT,
+        MAX_REAL_BASE_FEE_WEI as f64 / 1e9, cfg.max_daily_loss_hype
     );
     let mut last_block = 0u64;
     let mut tick_idx = 0usize;
@@ -590,16 +604,15 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
         };
         let stamp = snapshot.stamp;
         if stamp.block <= last_block {
-            tokio::time::sleep_until(loop_start + Duration::from_millis(180)).await;
+            tokio::time::sleep_until(loop_start + Duration::from_millis(280)).await;
             continue;
         }
         last_block = stamp.block;
         tick_idx += 1;
         let plan = cycles.rank_with_filter(&g, stamp.base_fee, &no_shock, None);
         plan_seen += plan.count as u64;
-        let bf_u128 = u128::from(stamp.base_fee);
 
-        // Collect up to MAX_EVM_VERIFY persistent callback_v3/v2 candidates on calm blocks.
+        // Collect up to MAX_EVM_VERIFY persistent callback_v3/v2 candidates (real baseFee & util fetched in parallel with probe).
         struct Candidate {
             route: PlannedRoute,
             path: Vec<Address>,
@@ -610,11 +623,7 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
             streak: u32,
         }
         let mut cands: Vec<Candidate> = Vec::with_capacity(MAX_EVM_VERIFY);
-        if bf_u128 > CALM_BASE_FEE_CEIL_WEI {
-            if plan.count > 0 {
-                skip_congestion += 1;
-            }
-        } else {
+        {
             for i in 0..plan.count {
                 if cands.len() >= MAX_EVM_VERIFY {
                     break;
@@ -689,8 +698,23 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
         if !cands.is_empty() {
             let trials: Vec<(Bytes, u64)> = cands.iter().map(|c| (c.calldata.clone(), c.budget)).collect();
             probed_total += trials.len() as u64;
-            match super::snapshot::probe_routes(&client, &cfg.rpc, &trials).await {
-                Ok(obs_list) => {
+            // Fetch REAL baseFeePerGas & gas utilization in parallel with FlashProbeHL (zero extra latency!).
+            let (probe_res, fee_res) = tokio::join!(
+                super::snapshot::probe_routes(&client, &cfg.rpc, &trials),
+                fetch_live_block_fee(&client, &cfg.rpc),
+            );
+            let (real_bf, blk_gu, blk_gl) = match fee_res {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("[flash-live] header fee err: {e}");
+                    (0, 1, 1)
+                }
+            };
+            let util_pct = blk_gu.saturating_mul(100) / blk_gl.max(1);
+            if real_bf == 0 || util_pct >= MAX_BLOCK_UTIL_PCT {
+                skip_congestion += 1;
+            } else if let Ok(obs_list) = probe_res {
+                {
                     let mut best: Option<(usize, u128, u64, FlashBidPlan)> = None;
                     for (idx, (cand, obs)) in cands.iter().zip(&obs_list).enumerate() {
                         if !obs.success || obs.delta.is_zero() {
@@ -704,7 +728,7 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
                             cand.route.hop_count,
                             verified_delta,
                             total_gas,
-                            bf_u128,
+                            real_bf,
                             min_profit_wei,
                             max_priority_wei,
                         ) else {
@@ -748,8 +772,8 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
                                             let mut rcpt: Option<Value> = None;
                                             let mut cancel_hash: Option<String> = None;
                                             let mut canceled = false;
-                                            // Fast 2.4s window (8 x 300ms): if not mined within ~2-3 HyperEVM blocks, arb is stale.
-                                            for _ in 0..8 {
+                                            // 4.5s window (15 x 300ms): covers HyperEVM RPC propagation + 3-4 blocks before canceling.
+                                            for _ in 0..15 {
                                                 tokio::time::sleep(Duration::from_millis(300)).await;
                                                 if let Ok(r) = super::discovery::rpc_call(&client, &cfg.rpc, "eth_getTransactionReceipt", json!([tx_hash])).await {
                                                     if !r.is_null() {
@@ -760,8 +784,8 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
                                             }
                                             // Self-cancel stale unmined tx with a 21k-gas 0-value self-transfer (~15x cheaper than a stale 400k revert).
                                             if rcpt.is_none() {
-                                                let cancel_tip = bid.tip_wei.saturating_mul(2).clamp(1_000_000_000, 10_000_000_000);
-                                                let cancel_max_fee = bid.max_fee_wei.saturating_mul(2).max(cancel_tip.saturating_add(1_000_000_000));
+                                                let cancel_tip = bid.tip_wei.saturating_mul(2).clamp(500_000_000, 10_000_000_000);
+                                                let cancel_max_fee = real_bf.saturating_mul(3).max(bid.max_fee_wei.saturating_mul(2)).max(cancel_tip.saturating_add(real_bf.saturating_mul(2)));
                                                 if let Ok(cancel_raw) = sign_flash_tx(sgn, send_nonce, from, 21_000, cancel_max_fee, cancel_tip, Bytes::new()) {
                                                     if let Ok(chv) = super::discovery::rpc_call(
                                                         &client, &cfg.rpc, "eth_sendRawTransaction",
@@ -870,22 +894,21 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
                         }
                     }
                 }
-                Err(e) => {
-                    eprintln!("[flash-live] probe err: {e}");
-                }
+            } else if let Err(e) = probe_res {
+                eprintln!("[flash-live] probe err: {e}");
             }
         }
         if tick_idx % 60 == 1 {
             println!(
-                "[flash-live] tick={} blk={} bf={:.3}gwei plan={} skip_cong={} skip_pers={} probed={} ok={} rej_ev={} sent={} W/R/C={}/{}/{} cum_net={:+.6} HYPE",
-                tick_idx, stamp.block, stamp.base_fee as f64 / 1e9, plan_seen, skip_congestion, skip_persist,
+                "[flash-live] tick={} blk={} plan={} skip_cong={} skip_pers={} probed={} ok={} rej_ev={} sent={} W/R/C={}/{}/{} cum_net={:+.6} HYPE",
+                tick_idx, stamp.block, plan_seen, skip_congestion, skip_persist,
                 probed_total, probe_ok, probe_rej_ev, txs_sent, txs_won, txs_rev, txs_canceled,
                 cumulative_net_wei as f64 / 1e18
             );
         }
         if !sent_this_block {
-            // Phase-lock to HyperEVM's 1s block cadence to save RPC budget and catch new blocks ~90ms faster.
-            tokio::time::sleep_until(loop_start + Duration::from_millis(550)).await;
+            // Phase-lock to HyperEVM's 1s block cadence with headroom to avoid RPC -32005 rate limits.
+            tokio::time::sleep_until(loop_start + Duration::from_millis(620)).await;
         }
     }
     Ok(())
@@ -916,25 +939,25 @@ mod tests {
     }
 
     #[test]
-    fn price_flash_bid_enforces_calm_block_and_hard_max_fee_cap() {
-        let bf = 100_000_000u128; // 0.1 gwei calm block
+    fn price_flash_bid_uses_real_base_fee_and_rejects_unprofitable_post_shock_blocks() {
+        let calm_bf = 100_000_000u128; // 0.1 gwei
+        let high_bf = 862_000_000u128; // 0.862 gwei (like blk 54004914 where multicall lied 0.100 gwei!)
         let max_tip = 5_000_000_000u128;
-        let min_profit = 150_000_000_000_000u128; // 0.00015 HYPE
+        let min_profit = 140_000_000_000_000u128;
 
-        // Congested block (0.20 gwei > 0.15 gwei ceiling) is strictly rejected!
-        assert!(price_flash_bid(4, 5_000_000_000_000_000, 500_000, 200_000_000, min_profit, max_tip).is_none());
+        // 0.00025 HYPE 4-hop when real baseFee is 0.862 gwei -> strictly REJECTED (zero bogus cancels!)
+        assert!(price_flash_bid(4, 250_000_000_000_000, 540_000, high_bf, min_profit, max_tip).is_none());
 
-        // 4-hop persistent 0.000313 HYPE @ 539k gas -> admitted with tight tip <= 0.15 gwei & hard max_fee <= 0.28 gwei
-        let b4 = price_flash_bid(4, 313_000_000_000_000, 539_000, bf, min_profit, max_tip).expect("4-hop admitted");
-        assert!(b4.tip_wei >= 25_000_000 && b4.tip_wei <= 150_000_000, "tip={}", b4.tip_wei);
-        assert!(b4.max_fee_wei <= HARD_MAX_FEE_CEIL_WEI, "max_fee={}", b4.max_fee_wei);
-        assert!(b4.expected_net_wei >= 200_000_000_000_000, "net={}", b4.expected_net_wei);
+        // 0.000313 HYPE 4-hop when real baseFee is calm 0.100 gwei -> ADMITTED with max_fee >= 1.35*bf + tip
+        let b4 = price_flash_bid(4, 313_000_000_000_000, 539_000, calm_bf, min_profit, max_tip).expect("calm 4-hop admitted");
+        assert!(b4.tip_wei >= 30_000_000 && b4.tip_wei <= 250_000_000);
+        assert!(b4.max_fee_wei >= calm_bf * 135 / 100 + b4.tip_wei);
+        assert!(b4.expected_net_wei >= 200_000_000_000_000);
 
-        // Even huge 0.022 HYPE 2-hop stays capped at <= 0.20 gwei tip & <= 0.28 gwei max_fee (never burns 5 gwei!)
-        let b2 = price_flash_bid(2, 22_000_000_000_000_000, 260_000, bf, min_profit, max_tip).expect("persistent 2-hop admitted");
-        assert!(b2.tip_wei <= 200_000_000);
-        assert!(b2.max_fee_wei <= HARD_MAX_FEE_CEIL_WEI);
-        assert!(b2.send_min_profit_wei > u128::from(260_000u64) * (bf + b2.tip_wei));
+        // Big 0.00264 HYPE 4-hop even at 0.30 gwei real baseFee -> ADMITTED with max_fee covering real_bf!
+        let b_big = price_flash_bid(4, 2_640_000_000_000_000, 550_000, 300_000_000, min_profit, max_tip).expect("big 4-hop admitted");
+        assert!(b_big.max_fee_wei >= 300_000_000 * 135 / 100 + b_big.tip_wei);
+        assert!(b_big.send_min_profit_wei > u128::from(550_000u64) * (300_000_000 + b_big.tip_wei));
     }
 }
 
