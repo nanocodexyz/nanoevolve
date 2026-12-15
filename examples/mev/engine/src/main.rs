@@ -2439,6 +2439,60 @@ fn verify_live_candidates(
 
 /// Immediately disables an ERC-4626 vault direction in the live graph when on-chain EVM verification
 /// returns an explicit maxRedeem / maxDeposit / SparkVault revert, preventing repeated phantom TOB loops.
+/// Auto-quarantines a live TOB pool whose on-chain EVM verification reverts repeatedly
+/// (e.g. V1 CurveCrypto drifting price_scale or broken V4 pool) until the next full rehydration.
+fn quarantine_reverting_tob_pool(
+    graph: &mut mevbot::graph::PoolGraph,
+    math: &ExactVenueMath,
+    route: &PlannedRoute,
+    reason: &str,
+    head: u64,
+    revert_counts: &mut std::collections::HashMap<(Address, B256), (u32, u64)>,
+) -> bool {
+    let trackable = reason.starts_with("InsufficientProfit")
+        || reason.starts_with("BadStep")
+        || reason.starts_with("V4PoolMismatch");
+    if !trackable || route.step_count == 0 {
+        return false;
+    }
+    let step0 = route.steps[0];
+    let key = if step0.pool == addrs::UNI_V4_POOL_MANAGER {
+        (step0.pool, step0.pool_id)
+    } else {
+        (step0.pool, B256::ZERO)
+    };
+    let entry = revert_counts.entry(key).or_insert((0, head));
+    if head.saturating_sub(entry.1) > 100 {
+        *entry = (1, head);
+        return false;
+    }
+    entry.0 = entry.0.saturating_add(1);
+    if entry.0 < 4 {
+        return false;
+    }
+    let mut disabled = Vec::new();
+    for pid in 0..graph.pool_count {
+        let Some(p) = &mut graph.pools[pid] else { continue };
+        if !p.active || p.address != step0.pool { continue; }
+        if step0.pool == addrs::UNI_V4_POOL_MANAGER {
+            let matches_id = matches!(&p.data, PoolData::UniV4(v) if v.pool_id == step0.pool_id);
+            if !matches_id { continue; }
+        }
+        p.active = false;
+        disabled.push(p.id);
+    }
+    if !disabled.is_empty() {
+        mevbot::strategy::refresh_pool_edges(graph, math, &disabled);
+        eprintln!(
+            "tob_quarantine blk {head}: pool={:#x} id={:#x} reverts={} reason={reason} (disabled until rehydrate)",
+            step0.pool, key.1, entry.0
+        );
+        revert_counts.remove(&key);
+        return true;
+    }
+    false
+}
+
 fn auto_disable_reverted_erc4626(
     graph: &mut mevbot::graph::PoolGraph,
     math: &ExactVenueMath,
@@ -2652,6 +2706,8 @@ fn cmd_live(a: &Args) -> Result<(), String> {
     let pending_filter = PendingFilter::new(signer.address());
     let mut victim_graph = graph.clone();
     let mut phantom_tob = mevbot::landing::live_loop::PhantomTobCache::new();
+    let mut failed_liq_cache: std::collections::HashMap<(u8, Address), u64> = std::collections::HashMap::new();
+    let mut tob_pool_reverts: std::collections::HashMap<(Address, B256), (u32, u64)> = std::collections::HashMap::new();
     let mut transfer_addrs = collect_transfer_addrs(&graph);
     let mut known_targets = collect_known_mempool_targets(&graph);
     let mut tracked_pool_addrs = mevbot::landing::mev_share::collect_tracked_pool_addrs(&graph);
@@ -2744,6 +2800,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                 tracked_pool_addrs = mevbot::landing::mev_share::collect_tracked_pool_addrs(&graph);
                 code_cache.retain(|_, c| !c.is_empty());
                 phantom_tob = mevbot::landing::live_loop::PhantomTobCache::new();
+                tob_pool_reverts.clear();
                 min_bg_patch_block = hydrated_blk;
                 sync_from_prev = hydrated_blk.min(prev_last);
                 eprintln!(
@@ -2970,6 +3027,10 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                         break;
                     }
                     let top_liq = liq_cands[cand_idx];
+                    let liq_fail_key = (top_liq.protocol as u8, top_liq.primary_pool);
+                    if failed_liq_cache.get(&liq_fail_key).is_some_and(|&exp| exp > head) {
+                        continue;
+                    }
                     let liq_gas_cost = next_gp.saturating_mul(top_liq.estimated_gas as u128);
                     let liq_sched = adversarial_bidder.builder_bid_schedule(
                         &competitor_tracker,
@@ -3011,7 +3072,8 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                         let wallet_upfront = max_fee_liq.saturating_mul(real_gas_limit as u128);
                         let liq_net_wei = top_liq.estimated_gross_weth.saturating_sub(real_gas_cost).saturating_sub(liq_bid_wei);
                         if !call_ok || est_gas_real == 0 {
-                            eprintln!("liq_revert blk {head} [{cand_idx}/{n_liq}]: proto={:?} est_gross={:.6} ETH skipped (eth_call failed)", top_liq.protocol, top_liq.estimated_gross_weth as f64 / 1e18);
+                            failed_liq_cache.insert(liq_fail_key, head.saturating_add(200));
+                            eprintln!("liq_revert blk {head} [{cand_idx}/{n_liq}]: proto={:?} est_gross={:.6} ETH skipped (eth_call failed, suppressed 200 blks)", top_liq.protocol, top_liq.estimated_gross_weth as f64 / 1e18);
                             continue;
                         }
                         if U256::from(wallet_upfront) > live_eth_bal {
@@ -3310,6 +3372,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                             None => "rebid_verify_failed".to_string(),
                         };
                         let _ = auto_disable_reverted_erc4626(&mut graph, &math, &route, &reason, head);
+                        let _ = quarantine_reverting_tob_pool(&mut graph, &math, &route, &reason, head, &mut tob_pool_reverts);
                         let queued = queue_pools_for_refresh(&bg_state_tx, &graph, head, &route);
                         eprintln!(
                             "tob_revert blk {head}: stage=rebid reason={reason} first_pool={first_pool:#x} steps={} est_gross={:.6} ETH queued_refresh={queued}",
@@ -3328,6 +3391,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                         None => "evm2_verify_failed".to_string(),
                     };
                     let _ = auto_disable_reverted_erc4626(&mut graph, &math, &cand_route, &reason, head);
+                    let _ = quarantine_reverting_tob_pool(&mut graph, &math, &cand_route, &reason, head, &mut tob_pool_reverts);
                     let queued = queue_pools_for_refresh(&bg_state_tx, &graph, head, &cand_route);
                     eprintln!(
                         "tob_revert blk {head}: stage=verify reason={reason} first_pool={first_pool:#x} steps={} est_gross={:.6} ETH queued_refresh={queued}",
@@ -3411,15 +3475,13 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                     decoded_sig.kind,
                                     mevbot::landing::mev_share::RedactedHintKind::ChainlinkSvrTransmit { .. }
                                 );
-                                if svr_oracle_upd.is_some() || is_svr_hint {
-                                    let n_svr_liq = if let Some(ref upd) = svr_oracle_upd {
-                                        liq_engine.scan_oracle_backrun(upd, &graph, &hybrid, next_bf, &mut liq_cands)
-                                    } else {
-                                        liq_engine.scan_tob(&graph, &hybrid, next_bf, &mut liq_cands)
-                                    };
-                                    if n_svr_liq > 0 {
+                                if let Some(ref upd) = svr_oracle_upd {
+                                    let n_svr_liq = liq_engine.scan_oracle_backrun(upd, &graph, &hybrid, next_bf, &mut liq_cands);
+                                    let top_valid = (0..n_svr_liq)
+                                        .map(|i| liq_cands[i])
+                                        .find(|c| !failed_liq_cache.get(&(c.protocol as u8, c.primary_pool)).is_some_and(|&exp| exp > head));
+                                    if let Some(top_liq) = top_valid {
                                         if let Some(liq_exec) = liquidator_addr {
-                                            let top_liq = liq_cands[0];
                                             let svr_target = (head + 1)
                                                 .max(hint.state_block.map(|s| s.saturating_add(1)).unwrap_or(0));
                                             if svr_target <= head.saturating_add(2) {
@@ -3547,9 +3609,11 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                                 }
                                             }
                                         }
-                                    } else if let mevbot::landing::mev_share::RedactedHintKind::ChainlinkSvrTransmit { aggregator, selector, .. } = decoded_sig.kind {
+                                    }
+                                } else if is_svr_hint {
+                                    if let mevbot::landing::mev_share::RedactedHintKind::ChainlinkSvrTransmit { aggregator, selector, .. } = decoded_sig.kind {
                                         eprintln!(
-                                            "mev-share svr_hint blk {head} hash={:#x} aggregator={:?} sel={:?} liq_cands=0",
+                                            "mev-share svr_hint blk {head} hash={:#x} aggregator={:?} sel={:?} decoded=false",
                                             hint.hash, aggregator, selector
                                         );
                                     }

@@ -69,9 +69,9 @@ impl OpportunityKind {
     pub const fn prior_rival_bps(self) -> u16 {
         match self {
             Self::TopOfBlock => 8_200,
-            Self::MempoolBackrun => 8_800,
-            Self::MevShare => 8_500,
-            Self::Liquidation => 9_200,
+            Self::MempoolBackrun => 9_400,
+            Self::MevShare => 9_450,
+            Self::Liquidation => 9_550,
         }
     }
 
@@ -80,9 +80,9 @@ impl OpportunityKind {
     pub const fn prior_sigma_bps(self) -> u16 {
         match self {
             Self::TopOfBlock => 500,
-            Self::MempoolBackrun => 420,
-            Self::MevShare => 450,
-            Self::Liquidation => 350,
+            Self::MempoolBackrun => 180,
+            Self::MevShare => 180,
+            Self::Liquidation => 150,
         }
     }
 }
@@ -700,7 +700,11 @@ impl CompetitorTracker {
         }
 
         // Apply builder-specific clearing offset.
-        let b_off = self.builders[builder as usize].offset_bps;
+        let raw_b_off = self.builders[builder as usize].offset_bps;
+        let b_off = match kind {
+            OpportunityKind::TopOfBlock => raw_b_off,
+            OpportunityKind::MempoolBackrun | OpportunityKind::MevShare | OpportunityKind::Liquidation => raw_b_off.max(-30.0),
+        };
         mean = (mean + b_off).clamp(3_500.0, MAX_ADAPTIVE_BID_BPS as f64);
         p90 = (p90 + b_off).max(mean + 0.5 * sigma).clamp(3_500.0, 9_985.0);
 
@@ -1055,6 +1059,9 @@ impl AdversarialBidder {
         let mut chosen_s = best_surplus_bps;
         if ctx.observed_rival_wei > 0 {
             chosen_s = eps_target;
+        } else if matches!(ctx.kind, OpportunityKind::MempoolBackrun | OpportunityKind::MevShare | OpportunityKind::Liquidation) {
+            // Competitive backrun / OEV auctions are near-Bertrand: always bid at least rival_mu + epsilon.
+            chosen_s = eps_target.max(best_surplus_bps);
         } else if pred.known_rival_active && pred.confidence >= 0.50 {
             // High-confidence active rival: snipe at rival_mu + epsilon directly as long as EV stays strong.
             let bid_e = surplus_f * (eps_target as f64 / 10_000.0);
