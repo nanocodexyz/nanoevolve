@@ -3747,7 +3747,8 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                         mev_share_refund_pct,
                                         signer_addr,
                                     );
-                                    let ms_send_res = match rpc.rt.block_on(ms_client.send_bundle(&guard, &permit, &ms_req)) {
+                                    let mut active_permit = permit;
+                                    let ms_send_res = match rpc.rt.block_on(ms_client.send_bundle(&guard, &active_permit, &ms_req)) {
                                         Ok(res)
                                             if !res.accepted
                                                 && res
@@ -3755,18 +3756,40 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                                     .as_deref()
                                                     .is_some_and(|d| d.contains("invalid inclusion")) =>
                                         {
-                                            // Flashbots head ticked +1 ahead of local head: retry once at target+1 with the same signed tx.
+                                            // Flashbots head ticked +1 ahead of local head: finish stale permit, re-authorize for target+1, and retry once with the same signed tx.
+                                            guard.finish_bundle(active_permit);
                                             ms_target_block = ms_target_block.saturating_add(1);
                                             ms_max_block = ms_max_block.saturating_add(1);
-                                            let retry_req = mevbot::landing::mev_share::MevShareBundleRequest::from_signed(
-                                                cand.victim_hash,
-                                                &signed,
-                                                ms_target_block,
-                                                ms_max_block,
-                                                mev_share_refund_pct,
-                                                signer_addr,
-                                            );
-                                            rpc.rt.block_on(ms_client.send_bundle(&guard, &permit, &retry_req))
+                                            let retry_head = ws_ingestor.latest_head().max(ms_target_block.saturating_sub(1));
+                                            let retry_intent = BundleIntent {
+                                                target_block: ms_target_block,
+                                                current_head: retry_head,
+                                                base_fee_wei: next_bf,
+                                                max_fee_per_gas_wei: ms_max_fee,
+                                                gas_limit: ms_gas_limit,
+                                            };
+                                            let retry_sim = SimVerification {
+                                                target_block: ms_target_block,
+                                                ..ms_sim
+                                            };
+                                            match guard.authorize_send(ms_ts, &retry_intent, &retry_sim) {
+                                                Ok(retry_permit) => {
+                                                    active_permit = retry_permit;
+                                                    let retry_req = mevbot::landing::mev_share::MevShareBundleRequest::from_signed(
+                                                        cand.victim_hash,
+                                                        &signed,
+                                                        ms_target_block,
+                                                        ms_max_block,
+                                                        mev_share_refund_pct,
+                                                        signer_addr,
+                                                    );
+                                                    rpc.rt.block_on(ms_client.send_bundle(&guard, &active_permit, &retry_req))
+                                                }
+                                                Err(denial) => {
+                                                    eprintln!("mev-share blk {head} retry denied: {}", denial.code());
+                                                    continue;
+                                                }
+                                            }
                                         }
                                         other => other,
                                     };
@@ -3803,10 +3826,10 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                                     alt_our_hashes: [B256::ZERO; 3],
                                                     alt_our_count: 0,
                                                 };
-                                                tracker.track(permit, pending_bundle);
+                                                tracker.track(active_permit, pending_bundle);
                                                 mev_share_slot_sent += 1;
                                             } else {
-                                                guard.finish_bundle(permit);
+                                                guard.finish_bundle(active_permit);
                                             }
                                             eprintln!(
                                                 "mev-share blk {head}->{ms_target_block}..{ms_max_block} hint={:#x} pools={} logs={} inc_gross={:.6} est_net={:.6} ETH bid={}bps accepted={} ({}ms) detail={:?}",
@@ -3816,7 +3839,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                             );
                                         }
                                         Err(e) => {
-                                            guard.finish_bundle(permit);
+                                            guard.finish_bundle(active_permit);
                                             eprintln!("mev-share blk {head} send failed: {e}");
                                         }
                                     }

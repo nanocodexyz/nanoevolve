@@ -69,7 +69,7 @@ impl OpportunityKind {
     pub const fn prior_rival_bps(self) -> u16 {
         match self {
             Self::TopOfBlock => 8_200,
-            Self::MempoolBackrun => 9_400,
+            Self::MempoolBackrun => 9_700,
             Self::MevShare => 9_850,
             Self::Liquidation => 9_550,
         }
@@ -80,7 +80,7 @@ impl OpportunityKind {
     pub const fn prior_sigma_bps(self) -> u16 {
         match self {
             Self::TopOfBlock => 500,
-            Self::MempoolBackrun => 180,
+            Self::MempoolBackrun => 80,
             Self::MevShare => 80,
             Self::Liquidation => 150,
         }
@@ -402,13 +402,13 @@ impl CompetitorTracker {
         ];
         for k in kinds {
             for b in 0..NUM_SIZE_BUCKETS {
-                let delta = if k == OpportunityKind::MevShare {
-                    // MEV-Share backruns are zero-revert-cost Bertrand auctions even on <0.005 ETH arbs.
+                let delta = if matches!(k, OpportunityKind::MevShare | OpportunityKind::MempoolBackrun) {
+                    // Private backruns (MEV-Share & MempoolBackrun) are zero-revert-cost Bertrand auctions even on <0.005 ETH arbs.
                     [0, 15, 35, 55, 75][b.min(4)]
                 } else {
                     size_bucket_delta_bps(b)
                 };
-                let cap = if k == OpportunityKind::MevShare { 9_925 } else { 9_850 };
+                let cap = if matches!(k, OpportunityKind::MevShare | OpportunityKind::MempoolBackrun) { 9_925 } else { 9_850 };
                 let prior = (k.prior_rival_bps() as i32 + delta).clamp(5_000, cap);
                 bucket_mean_bps[k.idx()][b] = prior as f64;
             }
@@ -996,6 +996,8 @@ impl AdversarialBidder {
             let mut global_adj = (global_rf_bps + b_off).clamp(3_500.0, MAX_ADAPTIVE_BID_BPS as f64);
             if ctx.kind == OpportunityKind::MevShare {
                 global_adj = global_adj.max(9_850.0);
+            } else if ctx.kind == OpportunityKind::MempoolBackrun {
+                global_adj = global_adj.max(9_750.0);
             }
             let w_local = (0.35 + 0.65 * pred.confidence).clamp(0.35, 0.98);
             rival_mu_bps = w_local * rival_mu_bps + (1.0 - w_local) * global_adj;
@@ -1098,7 +1100,7 @@ impl AdversarialBidder {
             self.early_slot_shade_bps,
             self.late_slot_snipe_bps,
         );
-        let timing_delta = if ctx.kind == OpportunityKind::MevShare {
+        let timing_delta = if matches!(ctx.kind, OpportunityKind::MevShare | OpportunityKind::MempoolBackrun) {
             raw_timing.max(0)
         } else {
             raw_timing

@@ -409,13 +409,14 @@ const SECONDARY_HL_RPC: &str = "https://hyperliquid.drpc.org";
 
 /// Hyper-contested colocated-HFT / L1-oracle pools masked out before `cycles.rank_with_filter`
 /// so all 4 shortlist slots focus exclusively on true AMM long-tail 3-4 hop cycles (39-52% WR, 7-151x PF at +2b lag!).
-const MASKED_HFT_POOLS: [Address; 6] = [
-    alloy_primitives::address!("586304481f7be6cb7738bbb913a693dfdd801480"), // HyperSwap WHYPE/USDT0 0.05%
+const MASKED_HFT_POOLS: [Address; 7] = [
+    alloy_primitives::address!("586304481f7be6cb7738bbb913a693dfdd801480"), // L1-oracle V3-ABI WHYPE/USDT0 (no factory, dynamic fee)
     alloy_primitives::address!("6c9a33e3b592c0d65b3ba59355d5be0d38259285"), // PRJX WHYPE/USDC
     alloy_primitives::address!("b9fa3bdfa88da2dc78c20ca03472e043992c6671"), // Ladder PMM USDT
     alloy_primitives::address!("ed2ef1b02f2d82d238d6af17e6404a4977b0fefa"), // Ladder PMM USDC
     alloy_primitives::address!("5520385bfcf07ec87c4c53a7d8d65595dff69fa4"), // WOOFi
-    alloy_primitives::address!("14422323b36c9d4d88bac178a75ed8e5c5aa5e50"), // L1-oracle V3-ABI WHYPE/USDC (low32=0, changes every block)
+    alloy_primitives::address!("14422323b36c9d4d88bac178a75ed8e5c5aa5e50"), // L1-oracle V3-ABI WHYPE/USDC (no factory, low32=0)
+    alloy_primitives::address!("8b58e5419512f2cecbb828b83b7bb04a9cc7a838"), // L1-oracle V3-ABI WHYPE/UBTC (no factory, 5KB custom oracle, mutates slot0+fee every block)
 ];
 
 /// Granular rejection cause from `price_flash_bid_diag` for live telemetry.
@@ -613,7 +614,7 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
         .filter(|&i| MASKED_HFT_POOLS.contains(&g.pool(crate::types::PoolId(i as u16)).address))
         .collect();
     println!(
-        "[flash-live v3.3] started mode={} executor={:#x} sender={:#x} nonce={} bal={:.6} HYPE whype={:.6} pools={} (masked_hft={}, {} tick-hydrated/{} ticks, {} quarantined) paths={} max_util<{}% max_real_bf<={:.2}gwei pool_guards=true pure_amm_longtail=true max_loss={:.4} HYPE",
+        "[flash-live v3.4] started mode={} executor={:#x} sender={:#x} nonce={} bal={:.6} HYPE whype={:.6} pools={} (masked_hft={}, {} tick-hydrated/{} ticks, {} quarantined) paths={} max_util<{}% max_real_bf<={:.2}gwei pool_guards=true pure_amm_longtail=true max_loss={:.4} HYPE",
         if cfg.send { "SEND" } else { "DRY" },
         cfg.executor, from, cached_nonce, cached_hype as f64 / 1e18, cached_whype as f64 / 1e18,
         g.pool_count, masked_pool_ids.len(), stats.hydrated_tick_pools, stats.total_hydrated_ticks,
@@ -651,7 +652,6 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
     let mut path_cooldown: std::collections::HashMap<Vec<Address>, u64> = std::collections::HashMap::new();
     let mut path_streak: std::collections::HashMap<Vec<Address>, (u64, u32)> = std::collections::HashMap::new();
     let mut consec_errs = 0u32;
-    let mut last_new_block_at: Option<tokio::time::Instant> = None;
     while cfg.ticks == 0 || tick_idx < cfg.ticks {
         if dir.join("KILL").exists() || dir.join("KILL_SWITCH").exists() {
             println!("[flash-live] kill switch detected — stopping.");
@@ -707,7 +707,6 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
             tokio::time::sleep_until(loop_start + Duration::from_millis(poll_ms)).await;
             continue;
         }
-        last_new_block_at = Some(tokio::time::Instant::now());
         let prev_block = last_block;
         last_block = stamp.block;
         tick_idx += 1;
@@ -1014,11 +1013,10 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
             );
         }
         if !sent_this_block {
-            // Align to HyperEVM's 1.000s block cadence (~1.03 req/s = 62 req/min << 100 req/min limit)
-            // so we eliminate -32005 rate-limit storms and capture ~95%+ of consecutive blocks!
-            let anchor = last_new_block_at.unwrap_or(loop_start);
-            let pace_ms = if pending.is_empty() { 970 } else { 910 };
-            tokio::time::sleep_until(anchor + Duration::from_millis(pace_ms)).await;
+            // Anchor to loop_start (not post-RPC return) so 1 request fires every ~940ms (~64 req/min << 100 req/min cap),
+            // staying at 0 rate-limit errors while capturing ~95%+ of consecutive 1.0s blocks for sig+1 inclusion!
+            let pace_ms = if pending.is_empty() { 940 } else { 860 };
+            tokio::time::sleep_until(loop_start + Duration::from_millis(pace_ms)).await;
         }
     }
     Ok(())
