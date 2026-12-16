@@ -70,7 +70,7 @@ impl OpportunityKind {
         match self {
             Self::TopOfBlock => 8_200,
             Self::MempoolBackrun => 9_400,
-            Self::MevShare => 9_450,
+            Self::MevShare => 9_850,
             Self::Liquidation => 9_550,
         }
     }
@@ -81,7 +81,7 @@ impl OpportunityKind {
         match self {
             Self::TopOfBlock => 500,
             Self::MempoolBackrun => 180,
-            Self::MevShare => 180,
+            Self::MevShare => 80,
             Self::Liquidation => 150,
         }
     }
@@ -402,7 +402,14 @@ impl CompetitorTracker {
         ];
         for k in kinds {
             for b in 0..NUM_SIZE_BUCKETS {
-                let prior = (k.prior_rival_bps() as i32 + size_bucket_delta_bps(b)).clamp(5_000, 9_850);
+                let delta = if k == OpportunityKind::MevShare {
+                    // MEV-Share backruns are zero-revert-cost Bertrand auctions even on <0.005 ETH arbs.
+                    [0, 15, 35, 55, 75][b.min(4)]
+                } else {
+                    size_bucket_delta_bps(b)
+                };
+                let cap = if k == OpportunityKind::MevShare { 9_925 } else { 9_850 };
+                let prior = (k.prior_rival_bps() as i32 + delta).clamp(5_000, cap);
                 bucket_mean_bps[k.idx()][b] = prior as f64;
             }
         }
@@ -986,7 +993,10 @@ impl AdversarialBidder {
         if ctx.observed_rival_wei == 0 && !pred.known_rival_active {
             let global_rf_bps = (auction.rival_frac() * 10_000.0).clamp(4_000.0, MAX_ADAPTIVE_BID_BPS as f64);
             let b_off = tracker.builder_offset_bps(builder) as f64;
-            let global_adj = (global_rf_bps + b_off).clamp(3_500.0, MAX_ADAPTIVE_BID_BPS as f64);
+            let mut global_adj = (global_rf_bps + b_off).clamp(3_500.0, MAX_ADAPTIVE_BID_BPS as f64);
+            if ctx.kind == OpportunityKind::MevShare {
+                global_adj = global_adj.max(9_850.0);
+            }
             let w_local = (0.35 + 0.65 * pred.confidence).clamp(0.35, 0.98);
             rival_mu_bps = w_local * rival_mu_bps + (1.0 - w_local) * global_adj;
         }
@@ -1082,11 +1092,17 @@ impl AdversarialBidder {
         }
 
         // 3. Apply slot-timing escalation (early shade -> mid equilibrium -> late snipe).
-        let timing_delta = slot_timing_delta_bps(
+        // MEV-Share hints are matched immediately upon arrival: never apply negative early-slot shade.
+        let raw_timing = slot_timing_delta_bps(
             ctx.slot_elapsed_ms,
             self.early_slot_shade_bps,
             self.late_slot_snipe_bps,
         );
+        let timing_delta = if ctx.kind == OpportunityKind::MevShare {
+            raw_timing.max(0)
+        } else {
+            raw_timing
+        };
         chosen_s = (chosen_s + timing_delta).clamp(1_000, max_s);
 
         // 4. Apply deterministic mixed-strategy jitter to thwart rival reverse-engineering.
@@ -1373,5 +1389,31 @@ mod tests {
         let mb_split = bidder.optimize_payment_split(&tracker, pool, our_bid_wei, our_gas, base_fee, BuilderKind::MevBlocker, false);
         assert_eq!(mb_split.priority_fee_total_wei + mb_split.coinbase_transfer_wei, our_bid_wei);
         assert!(mb_split.priority_fee_total_wei > split.priority_fee_total_wei, "MEV-Blocker allocates higher priority share");
+    }
+
+    #[test]
+    fn mev_share_small_backrun_bids_competitively_above_98pct_surplus() {
+        let tracker = CompetitorTracker::new();
+        let auction = AuctionModel::for_builders(&[BuilderKind::Flashbots]).with_rival_frac(0.92);
+        let bidder = AdversarialBidder { min_profit_margin_bps: 8, ..AdversarialBidder::default() };
+        let gross = 6_789_000_000_000_000u128; // 0.006789 ETH
+        let gas_cost = 180_000_000_000_000u128; // 0.00018 ETH
+        let surplus = gross - gas_cost;
+        let ctx = BidContext {
+            block_number: 26_644_284,
+            slot_elapsed_ms: 1_200, // early in slot!
+            pool: Address::repeat_byte(0x42),
+            kind: OpportunityKind::MevShare,
+            gross_profit_wei: gross,
+            gas_cost_wei: gas_cost,
+            observed_rival_wei: 0,
+            min_bid_bps: 100,
+            max_bid_bps: 9_975,
+        };
+        let bid = bidder.bid_for_builder(&tracker, &auction, &ctx, BuilderKind::Flashbots);
+        let bid_wei = AuctionModel::bid_wei_for_bps(gross, bid.bid_bps);
+        let surplus_share_bps = (bid_wei * 10_000) / surplus;
+        assert!(surplus_share_bps >= 9_800, "MEV-Share must bid >=98% of surplus, got {surplus_share_bps}bps (gross_bps={})", bid.bid_bps);
+        assert!(bid_wei + gas_cost < gross, "must remain strictly net-positive");
     }
 }

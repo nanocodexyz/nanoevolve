@@ -3627,12 +3627,13 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                             if full_logs == 0 {
                                 continue;
                             }
-                            let ms_target_block = (head + 1)
+                            let ms_live_head = ws_ingestor.latest_head().max(head);
+                            let mut ms_target_block = (ms_live_head + 1)
                                 .max(hint.state_block.map(|s| s.saturating_add(1)).unwrap_or(0));
-                            if ms_target_block > head.saturating_add(2) {
+                            if ms_target_block > ms_live_head.saturating_add(2) {
                                 continue;
                             }
-                            let ms_max_block = ms_target_block.saturating_add(2);
+                            let mut ms_max_block = ms_target_block.saturating_add(2);
                             let Some(cand) = mevbot::landing::mev_share::plan_mev_share_hint(
                                 hint,
                                 &graph,
@@ -3688,9 +3689,9 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                             if ms_bid_bps == mevbot::landing::auction::NO_PROFITABLE_BID_BPS {
                                 continue;
                             }
-                            let ms_surplus = ms_gross.saturating_sub(ms_gas_cost);
-                            let ms_bid_wei = ms_surplus.saturating_mul(ms_bid_bps as u128) / 10_000;
-                            let ms_net_wei = ms_surplus.saturating_sub(ms_bid_wei);
+                            // FlashArb.sol computes bid = gross * bidBps / 10_000 and checks gross - bid >= minProfit.
+                            let ms_bid_wei = ms_gross.saturating_mul(ms_bid_bps as u128) / 10_000;
+                            let ms_net_wei = ms_gross.saturating_sub(ms_bid_wei).saturating_sub(ms_gas_cost);
                             if ms_net_wei == 0 {
                                 continue;
                             }
@@ -3713,7 +3714,7 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                             };
                             let ms_intent = BundleIntent {
                                 target_block: ms_target_block,
-                                current_head: head,
+                                current_head: ms_live_head,
                                 base_fee_wei: next_bf,
                                 max_fee_per_gas_wei: ms_max_fee,
                                 gas_limit: ms_gas_limit,
@@ -3746,7 +3747,30 @@ fn cmd_live(a: &Args) -> Result<(), String> {
                                         mev_share_refund_pct,
                                         signer_addr,
                                     );
-                                    match rpc.rt.block_on(ms_client.send_bundle(&guard, &permit, &ms_req)) {
+                                    let ms_send_res = match rpc.rt.block_on(ms_client.send_bundle(&guard, &permit, &ms_req)) {
+                                        Ok(res)
+                                            if !res.accepted
+                                                && res
+                                                    .detail
+                                                    .as_deref()
+                                                    .is_some_and(|d| d.contains("invalid inclusion")) =>
+                                        {
+                                            // Flashbots head ticked +1 ahead of local head: retry once at target+1 with the same signed tx.
+                                            ms_target_block = ms_target_block.saturating_add(1);
+                                            ms_max_block = ms_max_block.saturating_add(1);
+                                            let retry_req = mevbot::landing::mev_share::MevShareBundleRequest::from_signed(
+                                                cand.victim_hash,
+                                                &signed,
+                                                ms_target_block,
+                                                ms_max_block,
+                                                mev_share_refund_pct,
+                                                signer_addr,
+                                            );
+                                            rpc.rt.block_on(ms_client.send_bundle(&guard, &permit, &retry_req))
+                                        }
+                                        other => other,
+                                    };
+                                    match ms_send_res {
                                         Ok(res) => {
                                             ms_stream.record_bundle(res.accepted);
                                             let sent_ms = now_ms();
