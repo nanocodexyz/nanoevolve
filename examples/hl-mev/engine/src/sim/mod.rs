@@ -888,4 +888,51 @@ mod tests {
         sim.ok(SEARCHER, liq, rescueCall { token: WHYPE, to: SEARCHER, amount: e18(3) }.abi_encode(), U256::ZERO);
         assert_eq!(sim.balance(WHYPE, SEARCHER) - pre_w, e18(3));
     }
+
+    #[test]
+    fn flash_arb_v3_pool_guard_aborts_stale_state_under_45k_gas() {
+        let mut sim = Sim::new();
+        sim.drain_arb(WHYPE);
+        let (r0a, r1a): (u128, u128) = (1_000_000_000_000_000_000_000, 70_000_000_000);
+        let (r0b, r1b): (u128, u128) = (1_000_000_000_000_000_000_000, 60_000_000_000);
+        let pair_a = sim.deploy_v2_pair(WHYPE, USDC, r0a, r1a);
+        let pair_b = sim.deploy_v2_pair(WHYPE, USDC, r0b, r1b);
+
+        // 1. Stale reserve guard on step 0 must abort IMMEDIATELY (<45k gas) before borrowing/swapping!
+        let stale_guard = ((U256::from(r0a) << 112usize) | U256::from(r1a + 1)).to_be_bytes::<32>().to_vec();
+        let cd_stale = encode::encode_execute_flash(
+            encode::FlashSource::CallbackV2,
+            Address::ZERO,
+            WHYPE,
+            e18(1),
+            U256::from(1u64),
+            encode::FullL1Guard::default(),
+            &[
+                (0u8, pair_a, WHYPE, USDC, true, 3000, U256::ZERO, stale_guard),
+                (0u8, pair_b, USDC, WHYPE, false, 3000, U256::ZERO, vec![]),
+            ],
+        );
+        let r_stale = sim.run(&cd_stale);
+        assert!(!r_stale.status, "stale pool guard must revert");
+        assert!(r_stale.total_gas_spent < 45_000, "early-abort revert must use <45k gas, got {}", r_stale.total_gas_spent);
+
+        // 2. Exact matching reserve guard passes _checkPoolGuards and completes the flash swap profitably!
+        let ok_guard_a = ((U256::from(r0a) << 112usize) | U256::from(r1a)).to_be_bytes::<32>().to_vec();
+        let ok_guard_b = ((U256::from(r0b) << 112usize) | U256::from(r1b)).to_be_bytes::<32>().to_vec();
+        let cd_ok = encode::encode_execute_flash(
+            encode::FlashSource::CallbackV2,
+            Address::ZERO,
+            WHYPE,
+            e18(1),
+            U256::from(1u64),
+            encode::FullL1Guard::default(),
+            &[
+                (0u8, pair_a, WHYPE, USDC, true, 3000, U256::ZERO, ok_guard_a),
+                (0u8, pair_b, USDC, WHYPE, false, 3000, U256::ZERO, ok_guard_b),
+            ],
+        );
+        let r_ok = sim.run(&cd_ok);
+        assert!(r_ok.status, "matching pool guards must succeed: 0x{}", alloy_primitives::hex::encode(&r_ok.output));
+        assert!(sim.balance(WHYPE, sim.arb) > U256::ZERO, "must profit with zero upfront balance");
+    }
 }

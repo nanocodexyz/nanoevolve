@@ -402,14 +402,14 @@ pub struct FlashBidPlan {
 
 /// Skip active full-block shock waves (gasUsed / gasLimit >= 80%) where HFT bots bid 1,500-5,800 gwei.
 const MAX_BLOCK_UTIL_PCT: u64 = 80;
-/// Cap real baseFee at 0.35 gwei so a single revert can never burn ~0.0007 HYPE on a 1.0 gwei post-shock block.
-const MAX_REAL_BASE_FEE_WEI: u128 = 350_000_000;
+/// Cap real baseFee at 0.50 gwei (with ~35k early-abort reverts, worst-case revert at 0.5 gwei is ~0.00002 HYPE).
+const MAX_REAL_BASE_FEE_WEI: u128 = 500_000_000;
 /// Secondary low-latency HyperEVM RPC used for parallel header fee reads and dual-RPC tx broadcast.
 const SECONDARY_HL_RPC: &str = "https://hyperliquid.drpc.org";
 
-/// True-baseFee, zero-extra-RTT persistent-arb positive-EV PGA pricing (V2.8).
-/// Uses REAL `baseFeePerGas` from `eth_getBlockByNumber("latest")` and bids 18% of surplus
-/// (0.06..=0.40 gwei) to beat ~0.10 gwei rivals at idx=0 while capping total cost <= 45% of delta.
+/// Early-abort asymmetric PGA pricing (V3.0):
+/// With FlashArbHL V3's per-pool state guards, stale txs revert at ~30-35k gas (~12x cheaper than full swaps),
+/// unlocking aggressive idx=0 priority fees (45-50% of verified surplus, up to 3.0 gwei) with a >10:1 win/revert payoff!
 pub fn price_flash_bid(
     hop_count: usize,
     verified_delta_wei: u128,
@@ -424,16 +424,16 @@ pub fn price_flash_bid(
     let gas_u128 = u128::from(total_gas);
     let base_cost = gas_u128.saturating_mul(real_base_fee_wei);
     let (floor_wei, mult_num, mult_den, share_bps, min_tip, cap_tip) = if hop_count >= 3 {
-        (min_profit_wei.clamp(140_000_000_000_000, 180_000_000_000_000), 22u128, 10u128, 1800u128, 60_000_000u128, max_priority_wei.min(400_000_000))
+        (min_profit_wei.clamp(140_000_000_000_000, 180_000_000_000_000), 22u128, 10u128, 4500u128, 80_000_000u128, max_priority_wei.min(3_000_000_000))
     } else {
-        (min_profit_wei.max(250_000_000_000_000u128), 30u128, 10u128, 2000u128, 80_000_000u128, max_priority_wei.min(400_000_000))
+        (min_profit_wei.max(250_000_000_000_000u128), 30u128, 10u128, 5000u128, 100_000_000u128, max_priority_wei.min(3_000_000_000))
     };
     if verified_delta_wei < floor_wei || verified_delta_wei.saturating_mul(mult_den) < base_cost.saturating_mul(mult_num) {
         return None;
     }
     let surplus = verified_delta_wei.checked_sub(base_cost)?;
-    // Cap expected gas+tip at <= 45% of verified profit so EV stays strictly positive.
-    let max_total_cost = verified_delta_wei.saturating_mul(45) / 100;
+    // Cap expected total win gas+tip <= 60% of verified profit so every win clears >= 40% net margin.
+    let max_total_cost = verified_delta_wei.saturating_mul(60) / 100;
     if base_cost >= max_total_cost {
         return None;
     }
@@ -447,18 +447,18 @@ pub fn price_flash_bid(
         return None;
     }
     let expected_net_wei = verified_delta_wei - expected_cost;
-    if expected_net_wei < 70_000_000_000_000u128 {
+    if expected_net_wei < 60_000_000_000_000u128 {
         return None;
     }
     let min_fee = (real_base_fee_wei.saturating_mul(135) / 100).saturating_add(tip_wei);
-    let max_fee_by_ev = (verified_delta_wei.saturating_mul(55) / 100) / gas_u128;
+    let max_fee_by_ev = (verified_delta_wei.saturating_mul(65) / 100) / gas_u128;
     let max_fee_wei = real_base_fee_wei
         .saturating_mul(2)
         .saturating_add(tip_wei)
         .min(max_fee_by_ev.max(min_fee))
         .max(min_fee);
     let gas_limit = (total_gas.saturating_mul(125) / 100).clamp(150_000, 1_500_000);
-    let send_min_profit_wei = expected_cost.saturating_mul(115) / 100 + 1;
+    let send_min_profit_wei = expected_cost.saturating_add(1);
     Some(FlashBidPlan {
         gas_limit,
         tip_wei,
@@ -557,7 +557,7 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
         (0, 0, 0)
     };
     println!(
-        "[flash-live v2.8] started mode={} executor={:#x} sender={:#x} nonce={} bal={:.6} HYPE whype={:.6} pools={} ({} tick-hydrated/{} ticks, {} quarantined) paths={} max_util<{}% max_real_bf<={:.2}gwei piggyback_probe=true dual_rpc=true max_loss={:.4} HYPE",
+        "[flash-live v3.0] started mode={} executor={:#x} sender={:#x} nonce={} bal={:.6} HYPE whype={:.6} pools={} ({} tick-hydrated/{} ticks, {} quarantined) paths={} max_util<{}% max_real_bf<={:.2}gwei pool_guards=true piggyback_probe=true dual_rpc=true max_loss={:.4} HYPE",
         if cfg.send { "SEND" } else { "DRY" },
         cfg.executor, from, cached_nonce, cached_hype as f64 / 1e18, cached_whype as f64 / 1e18,
         g.pool_count, stats.hydrated_tick_pools, stats.total_hydrated_ticks,
@@ -681,7 +681,8 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
                 }
                 if let Some((best_idx, verified_delta, total_gas, bid)) = best {
                     let cand = &pending[best_idx];
-                    if let Some(send_enc) = route_to_flash_calldata(&g, &cand.route, &liquidity, U256::from(bid.send_min_profit_wei)) {
+                    // Attach per-pool state guards (sqrtPriceX96 / reserves from fresh blk N+1 graph) so stale txs abort in ~30-35k gas!
+                    if let Some(send_enc) = super::executor::route_to_flash_calldata_guarded(&g, &cand.route, &liquidity, U256::from(bid.send_min_profit_wei), true) {
                         if !cfg.send {
                             println!(
                                 "[flash-live DRY] blk={} hops={} src={} streak={} delta={:.6} exp_net={:.6} HYPE gas={} tip={:.3}gwei max_fee={:.3}gwei real_bf={:.3}gwei",
@@ -953,11 +954,11 @@ mod tests {
         // 0.00025 HYPE 4-hop when real baseFee is 0.862 gwei -> strictly REJECTED (zero bogus cancels!)
         assert!(price_flash_bid(4, 250_000_000_000_000, 540_000, high_bf, min_profit, max_tip).is_none());
 
-        // 0.000313 HYPE 4-hop when real baseFee is calm 0.100 gwei -> ADMITTED with max_fee >= 1.35*bf + tip
+        // 0.000313 HYPE 4-hop when real baseFee is calm 0.100 gwei -> ADMITTED with aggressive idx=0 tip (45% surplus!)
         let b4 = price_flash_bid(4, 313_000_000_000_000, 539_000, calm_bf, min_profit, max_tip).expect("calm 4-hop admitted");
-        assert!(b4.tip_wei >= 30_000_000 && b4.tip_wei <= 250_000_000);
+        assert!(b4.tip_wei >= 200_000_000 && b4.tip_wei <= 3_000_000_000, "tip={}", b4.tip_wei);
         assert!(b4.max_fee_wei >= calm_bf * 135 / 100 + b4.tip_wei);
-        assert!(b4.expected_net_wei >= 200_000_000_000_000);
+        assert!(b4.expected_net_wei >= 120_000_000_000_000, "net={}", b4.expected_net_wei);
 
         // Big 0.00264 HYPE 4-hop even at 0.30 gwei real baseFee -> ADMITTED with max_fee covering real_bf!
         let b_big = price_flash_bid(4, 2_640_000_000_000_000, 550_000, 300_000_000, min_profit, max_tip).expect("big 4-hop admitted");

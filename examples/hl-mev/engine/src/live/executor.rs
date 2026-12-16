@@ -59,6 +59,19 @@ pub struct EncodedFlashRoute {
 }
 
 pub fn route_to_flash_calldata(graph: &PoolGraph, route: &PlannedRoute, flash_liq: &LiveFlashLiquidity, min_profit_wei: U256) -> Option<EncodedFlashRoute> {
+    route_to_flash_calldata_guarded(graph, route, flash_liq, min_profit_wei, false)
+}
+
+/// Encode a planned flash-loan route, optionally attaching 32-byte per-pool state guards in `Step.extra`
+/// (`sqrtPriceX96` for V3/Algebra, `(reserve0 << 112) | reserve1` for V2/Solidly) so FlashArbHL V3
+/// reverts in ~30-35k gas instead of ~400k gas whenever any pool in the path has already been traded.
+pub fn route_to_flash_calldata_guarded(
+    graph: &PoolGraph,
+    route: &PlannedRoute,
+    flash_liq: &LiveFlashLiquidity,
+    min_profit_wei: U256,
+    with_pool_guards: bool,
+) -> Option<EncodedFlashRoute> {
     if route.hop_count == 0 || route.expected_out <= route.amount_in {
         return None;
     }
@@ -81,10 +94,37 @@ pub fn route_to_flash_calldata(graph: &PoolGraph, route: &PlannedRoute, flash_li
                 crate::venues::oracle::WOO => (8u8, 0u32, Vec::new()),
                 _ => return None,
             },
-            PoolData::UniV2(s) => (0u8, s.fee_ppm, Vec::new()),
-            PoolData::UniV3(s) => (1u8, s.fee_ppm, Vec::new()),
-            PoolData::AlgebraV3(s) => (2u8, s.dynamic_fee_ppm, Vec::new()),
-            PoolData::Solidly(s) => (3u8, s.fee_ppm, vec![u8::from(s.stable)]),
+            PoolData::UniV2(s) => {
+                let ex = if with_pool_guards && s.reserve0 > 0 && s.reserve1 > 0 {
+                    ((U256::from(s.reserve0) << 112usize) | U256::from(s.reserve1)).to_be_bytes::<32>().to_vec()
+                } else {
+                    Vec::new()
+                };
+                (0u8, s.fee_ppm, ex)
+            }
+            PoolData::UniV3(s) => {
+                let ex = if with_pool_guards && !s.sqrt_price_x96.is_zero() {
+                    s.sqrt_price_x96.to_be_bytes::<32>().to_vec()
+                } else {
+                    Vec::new()
+                };
+                (1u8, s.fee_ppm, ex)
+            }
+            PoolData::AlgebraV3(s) => {
+                let ex = if with_pool_guards && !s.v3.sqrt_price_x96.is_zero() {
+                    s.v3.sqrt_price_x96.to_be_bytes::<32>().to_vec()
+                } else {
+                    Vec::new()
+                };
+                (2u8, s.dynamic_fee_ppm, ex)
+            }
+            PoolData::Solidly(s) => {
+                let mut ex = vec![u8::from(s.stable)];
+                if with_pool_guards && s.reserve0 > 0 && s.reserve1 > 0 {
+                    ex.extend_from_slice(&((U256::from(s.reserve0) << 112usize) | U256::from(s.reserve1)).to_be_bytes::<32>());
+                }
+                (3u8, s.fee_ppm, ex)
+            }
             PoolData::Erc4626(_) => {
                 is_pure_evm = false;
                 (4u8, 0u32, Vec::new())

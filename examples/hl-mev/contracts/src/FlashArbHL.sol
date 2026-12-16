@@ -188,6 +188,7 @@ contract FlashArbHL {
     error CoreWriterFailed();
     error UnknownKind(uint8 kind);
     error UnknownFlashSource(uint8 source);
+    error StalePool(uint256 index);
 
     constructor() {
         owner = msg.sender;
@@ -245,6 +246,7 @@ contract FlashArbHL {
         }
         uint256 n = steps.length;
         if (n == 0 || n > MAX_STEPS) revert BadRoute();
+        _checkPoolGuards(steps);
 
         uint256 preBalance = IERC20(token).balanceOf(address(this));
 
@@ -475,6 +477,53 @@ contract FlashArbHL {
                 abi.encodeWithSelector(ICoreWriter.sendRawAction.selector, rawActions[i])
             );
             if (!ok) revert CoreWriterFailed();
+        }
+    }
+
+    // ---- Early-abort pool state guards (~30-35k gas on stale state vs ~400k full revert) ----
+
+    function _checkPoolGuards(Step[] calldata steps) internal view {
+        uint256 n = steps.length;
+        for (uint256 i = 0; i < n; ++i) {
+            Step calldata s = steps[i];
+            uint8 k = s.kind;
+            uint256 elen = s.extra.length;
+            uint256 off;
+            uint32 sel;
+            if (k == 1 && elen == 32) {
+                sel = 0x3850c7bd; // slot0()
+            } else if (k == 2 && elen == 32) {
+                sel = 0xe76c01e4; // globalState()
+            } else if ((k == 0 && elen == 32) || (k == 3 && elen == 33)) {
+                sel = 0x0902f1ac; // getReserves()
+                off = k == 3 ? 1 : 0;
+            } else {
+                continue;
+            }
+            bytes calldata ex = s.extra;
+            uint256 expected;
+            assembly {
+                expected := calldataload(add(ex.offset, off))
+            }
+            if (expected == 0) continue;
+            address pool = s.pool;
+            bool ok;
+            uint256 actual;
+            assembly {
+                mstore(0x00, shl(224, sel))
+                ok := staticcall(gas(), pool, 0x00, 0x04, 0x00, 0x40)
+                let rd := returndatasize()
+                switch sel
+                case 0x0902f1ac {
+                    ok := and(ok, gt(rd, 0x3f))
+                    actual := or(shl(112, mload(0x00)), mload(0x20))
+                }
+                default {
+                    ok := and(ok, gt(rd, 0x1f))
+                    actual := mload(0x00)
+                }
+            }
+            if (!ok || actual != expected) revert StalePool(i);
         }
     }
 
