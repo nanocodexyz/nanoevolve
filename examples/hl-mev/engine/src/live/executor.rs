@@ -103,7 +103,9 @@ pub fn route_to_flash_calldata_guarded(
                 (0u8, s.fee_ppm, ex)
             }
             PoolData::UniV3(s) => {
-                let ex = if with_pool_guards && !s.sqrt_price_x96.is_zero() {
+                // Skip exact sqrtPriceX96 guard on L1-oracle V3-ABI pools whose low 32 bits are zero (they tick every block).
+                let is_oracle_v3 = (s.sqrt_price_x96.as_limbs()[0] & 0xffff_ffff) == 0;
+                let ex = if with_pool_guards && !s.sqrt_price_x96.is_zero() && !is_oracle_v3 {
                     s.sqrt_price_x96.to_be_bytes::<32>().to_vec()
                 } else {
                     Vec::new()
@@ -111,7 +113,8 @@ pub fn route_to_flash_calldata_guarded(
                 (1u8, s.fee_ppm, ex)
             }
             PoolData::AlgebraV3(s) => {
-                let ex = if with_pool_guards && !s.v3.sqrt_price_x96.is_zero() {
+                let is_oracle_v3 = (s.v3.sqrt_price_x96.as_limbs()[0] & 0xffff_ffff) == 0;
+                let ex = if with_pool_guards && !s.v3.sqrt_price_x96.is_zero() && !is_oracle_v3 {
                     s.v3.sqrt_price_x96.to_be_bytes::<32>().to_vec()
                 } else {
                     Vec::new()
