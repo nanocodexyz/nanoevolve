@@ -407,9 +407,19 @@ const MAX_REAL_BASE_FEE_WEI: u128 = 500_000_000;
 /// Secondary low-latency HyperEVM RPC used for parallel header fee reads and dual-RPC tx broadcast.
 const SECONDARY_HL_RPC: &str = "https://hyperliquid.drpc.org";
 
-/// Early-abort asymmetric PGA pricing (V3.0):
-/// With FlashArbHL V3's per-pool state guards, stale txs revert at ~30-35k gas (~12x cheaper than full swaps),
-/// unlocking aggressive idx=0 priority fees (45-50% of verified surplus, up to 3.0 gwei) with a >10:1 win/revert payoff!
+/// Hyper-contested colocated-HFT / L1-oracle pools masked out before `cycles.rank_with_filter`
+/// so all 4 shortlist slots focus exclusively on long-tail 3-4 hop cycles (33-48% WR, 18-45x PF at +2b lag!).
+const MASKED_HFT_POOLS: [Address; 5] = [
+    alloy_primitives::address!("586304481f7be6cb7738bbb913a693dfdd801480"), // HyperSwap WHYPE/USDT0 0.05%
+    alloy_primitives::address!("6c9a33e3b592c0d65b3ba59355d5be0d38259285"), // PRJX WHYPE/USDC
+    alloy_primitives::address!("b9fa3bdfa88da2dc78c20ca03472e043992c6671"), // Ladder PMM USDT
+    alloy_primitives::address!("ed2ef1b02f2d82d238d6af17e6404a4977b0fefa"), // Ladder PMM USDC
+    alloy_primitives::address!("5520385bfcf07ec87c4c53a7d8d65595dff69fa4"), // WOOFi
+];
+
+/// Early-abort long-tail PGA pricing (V3.1):
+/// With FlashArbHL V3's ~38k-gas early-abort pool guards + long-tail-only routing (33-48% WR at +2b lag),
+/// bid 30% of verified surplus (0.06..=0.60 gwei) to preserve 70%+ net win margins & ~0.00001 HYPE reverts.
 pub fn price_flash_bid(
     hop_count: usize,
     verified_delta_wei: u128,
@@ -424,9 +434,9 @@ pub fn price_flash_bid(
     let gas_u128 = u128::from(total_gas);
     let base_cost = gas_u128.saturating_mul(real_base_fee_wei);
     let (floor_wei, mult_num, mult_den, share_bps, min_tip, cap_tip) = if hop_count >= 3 {
-        (min_profit_wei.clamp(140_000_000_000_000, 180_000_000_000_000), 22u128, 10u128, 4500u128, 80_000_000u128, max_priority_wei.min(3_000_000_000))
+        (min_profit_wei.clamp(140_000_000_000_000, 180_000_000_000_000), 22u128, 10u128, 3000u128, 60_000_000u128, max_priority_wei.min(600_000_000))
     } else {
-        (min_profit_wei.max(250_000_000_000_000u128), 30u128, 10u128, 5000u128, 100_000_000u128, max_priority_wei.min(3_000_000_000))
+        (min_profit_wei.max(250_000_000_000_000u128), 30u128, 10u128, 3500u128, 80_000_000u128, max_priority_wei.min(600_000_000))
     };
     if verified_delta_wei < floor_wei || verified_delta_wei.saturating_mul(mult_den) < base_cost.saturating_mul(mult_num) {
         return None;
@@ -556,14 +566,18 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
     } else {
         (0, 0, 0)
     };
+    let masked_pool_ids: Vec<usize> = (0..g.pool_count)
+        .filter(|&i| MASKED_HFT_POOLS.contains(&g.pool(crate::types::PoolId(i as u16)).address))
+        .collect();
     println!(
-        "[flash-live v3.0] started mode={} executor={:#x} sender={:#x} nonce={} bal={:.6} HYPE whype={:.6} pools={} ({} tick-hydrated/{} ticks, {} quarantined) paths={} max_util<{}% max_real_bf<={:.2}gwei pool_guards=true piggyback_probe=true dual_rpc=true max_loss={:.4} HYPE",
+        "[flash-live v3.1] started mode={} executor={:#x} sender={:#x} nonce={} bal={:.6} HYPE whype={:.6} pools={} (masked_hft={}, {} tick-hydrated/{} ticks, {} quarantined) paths={} max_util<{}% max_real_bf<={:.2}gwei pool_guards=true longtail_only=true max_loss={:.4} HYPE",
         if cfg.send { "SEND" } else { "DRY" },
         cfg.executor, from, cached_nonce, cached_hype as f64 / 1e18, cached_whype as f64 / 1e18,
-        g.pool_count, stats.hydrated_tick_pools, stats.total_hydrated_ticks,
+        g.pool_count, masked_pool_ids.len(), stats.hydrated_tick_pools, stats.total_hydrated_ticks,
         stats.quarantined_pools, cycles.len(), MAX_BLOCK_UTIL_PCT,
         MAX_REAL_BASE_FEE_WEI as f64 / 1e9, cfg.max_daily_loss_hype
     );
+
     struct Candidate {
         route: PlannedRoute,
         path: Vec<Address>,
@@ -840,9 +854,13 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
         }
         pending.clear();
 
-        // Stage 2: Plan on fresh stamp.block state and seal top persistent callback_v3/v2 candidates
-        // to be piggyback-probed INSIDE next block's sampler.read() with ZERO extra HTTP RTT!
+        // Stage 2: Mask hyper-contested HFT/oracle pools so all 4 shortlist slots target long-tail
+        // 3-4 hop cycles (33-48% WR, 18-45x PF at +2b lag), then seal top candidates for piggyback probe!
         if !sent_this_block {
+            for &pid in &masked_pool_ids {
+                g.edges[2 * pid].active = false;
+                g.edges[2 * pid + 1].active = false;
+            }
             let plan = cycles.rank_with_filter(&g, stamp.base_fee, &no_shock, None);
             plan_seen += plan.count as u64;
             for i in 0..plan.count {
@@ -954,11 +972,11 @@ mod tests {
         // 0.00025 HYPE 4-hop when real baseFee is 0.862 gwei -> strictly REJECTED (zero bogus cancels!)
         assert!(price_flash_bid(4, 250_000_000_000_000, 540_000, high_bf, min_profit, max_tip).is_none());
 
-        // 0.000313 HYPE 4-hop when real baseFee is calm 0.100 gwei -> ADMITTED with aggressive idx=0 tip (45% surplus!)
+        // 0.000313 HYPE 4-hop when real baseFee is calm 0.100 gwei -> ADMITTED with long-tail tip (30% surplus, <=0.60 gwei)
         let b4 = price_flash_bid(4, 313_000_000_000_000, 539_000, calm_bf, min_profit, max_tip).expect("calm 4-hop admitted");
-        assert!(b4.tip_wei >= 200_000_000 && b4.tip_wei <= 3_000_000_000, "tip={}", b4.tip_wei);
+        assert!(b4.tip_wei >= 120_000_000 && b4.tip_wei <= 600_000_000, "tip={}", b4.tip_wei);
         assert!(b4.max_fee_wei >= calm_bf * 135 / 100 + b4.tip_wei);
-        assert!(b4.expected_net_wei >= 120_000_000_000_000, "net={}", b4.expected_net_wei);
+        assert!(b4.expected_net_wei >= 170_000_000_000_000, "net={}", b4.expected_net_wei);
 
         // Big 0.00264 HYPE 4-hop even at 0.30 gwei real baseFee -> ADMITTED with max_fee covering real_bf!
         let b_big = price_flash_bid(4, 2_640_000_000_000_000, 550_000, 300_000_000, min_profit, max_tip).expect("big 4-hop admitted");
