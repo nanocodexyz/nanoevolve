@@ -402,10 +402,17 @@ pub struct FlashBidPlan {
 
 /// Skip active full-block shock waves (gasUsed / gasLimit >= 88%) where HFT bots bid 1,500-5,800 gwei.
 const MAX_BLOCK_UTIL_PCT: u64 = 88;
-/// Cap real baseFee at 0.50 gwei (with ~38k early-abort reverts, worst-case revert at 0.5 gwei is ~0.00002 HYPE).
-const MAX_REAL_BASE_FEE_WEI: u128 = 500_000_000;
-/// Secondary low-latency HyperEVM RPC used for parallel header fee reads and dual-RPC tx broadcast.
+/// Cap real small-block baseFee at 2.00 gwei (with ~42k early-abort guards + >=2x payoff floor, high-delta pure-AMM arbs stay +EV up to 2 gwei).
+const MAX_REAL_BASE_FEE_WEI: u128 = 2_000_000_000;
+/// HyperEVM alternates 3M small blocks (regular tx fee market) with 30M big blocks (independent 0.100 gwei baseFee).
+const SMALL_BLOCK_MAX_GAS_LIMIT: u64 = 5_000_000;
+/// Secondary HyperEVM RPC used for dual-RPC tx broadcast only (never header fee reads, as it can lag onto a 30M big block).
 const SECONDARY_HL_RPC: &str = "https://hyperliquid.drpc.org";
+
+#[inline]
+pub const fn is_hyper_big_block(gas_limit: u64) -> bool {
+    gas_limit > SMALL_BLOCK_MAX_GAS_LIMIT
+}
 
 /// Hyper-contested colocated-HFT / L1-oracle pools masked out before `cycles.rank_with_filter`
 /// so all 4 shortlist slots focus exclusively on true AMM long-tail 3-4 hop cycles (39-52% WR, 7-151x PF at +2b lag!).
@@ -448,20 +455,20 @@ pub fn price_flash_bid_diag(
     let (floor_wei, mult_num, mult_den, max_cost_pct, min_net_wei, share_bps, min_tip, cap_tip) = if hop_count >= 3 {
         (
             min_profit_wei.clamp(85_000_000_000_000, 120_000_000_000_000),
-            135u128,
+            120u128,
             100u128,
-            75u128,
+            82u128,
             25_000_000_000_000u128,
             2500u128,
-            25_000_000u128,
+            35_000_000u128,
             max_priority_wei.min(500_000_000),
         )
     } else {
         (
             min_profit_wei.max(190_000_000_000_000u128),
-            200u128,
+            180u128,
             100u128,
-            65u128,
+            70u128,
             40_000_000_000_000u128,
             3000u128,
             50_000_000u128,
@@ -490,11 +497,14 @@ pub fn price_flash_bid_diag(
         return Err(FlashBidReject::BelowNet);
     }
     let expected_net_wei = verified_delta_wei - expected_cost;
-    if expected_net_wei < min_net_wei {
+    // Enforce >= 2:1 win-to-early-abort payoff (FlashArbHL V3 reverts in ~42-45k gas) so breakeven WR stays <= 33%.
+    let early_abort_cost = 45_000u128.saturating_mul(real_base_fee_wei.saturating_add(tip_wei));
+    if expected_net_wei < min_net_wei.max(early_abort_cost.saturating_mul(2)) {
         return Err(FlashBidReject::BelowNet);
     }
-    let min_fee = (real_base_fee_wei.saturating_mul(135) / 100).saturating_add(tip_wei);
-    let max_fee_by_ev = (verified_delta_wei.saturating_mul(80) / 100) / gas_u128;
+    // 1.45x small-block baseFee headroom covers 3 consecutive full 12.5% baseFee bumps so txs mine in sig+1 instead of canceling.
+    let min_fee = (real_base_fee_wei.saturating_mul(145) / 100).saturating_add(tip_wei);
+    let max_fee_by_ev = (verified_delta_wei.saturating_mul(85) / 100) / gas_u128;
     let max_fee_wei = real_base_fee_wei
         .saturating_mul(2)
         .saturating_add(tip_wei)
@@ -522,23 +532,49 @@ pub fn price_flash_bid(
     price_flash_bid_diag(hop_count, verified_delta_wei, total_gas, real_base_fee_wei, min_profit_wei, max_priority_wei).ok()
 }
 
-/// Fetch real `baseFeePerGas` and block gas utilization (`gasUsed`, `gasLimit`) from the live header.
-/// HyperEVM's `eth_call` hardcodes `block.basefee = 0.100 gwei`, so header inspection is mandatory.
-async fn fetch_live_block_fee(client: &reqwest::Client, rpc: &str) -> Result<(u128, u64, u64), String> {
-    let blk = super::discovery::rpc_call(client, rpc, "eth_getBlockByNumber", json!(["latest", false])).await?;
+fn parse_header_fee(blk: &Value) -> Result<(u64, u128, u64, u64), String> {
     let parse_u128 = |k: &str| {
         blk.get(k)
             .and_then(|v| v.as_str())
             .and_then(|s| u128::from_str_radix(s.trim_start_matches("0x"), 16).ok())
             .unwrap_or(0)
     };
+    let num = parse_u128("number") as u64;
     let bf = parse_u128("baseFeePerGas");
     let gu = parse_u128("gasUsed") as u64;
     let gl = (parse_u128("gasLimit") as u64).max(1);
-    if bf == 0 {
-        return Err("missing baseFeePerGas in latest block".into());
+    if bf == 0 || num == 0 {
+        return Err("missing number/baseFeePerGas in block header".into());
     }
-    Ok((bf, gu, gl))
+    Ok((num, bf, gu, gl))
+}
+
+/// Fetch real SMALL-BLOCK `baseFeePerGas` and utilization from the primary HyperEVM RPC.
+/// HyperEVM's 30M-gas big blocks carry an independent 0.100 gwei baseFee; regular txs mine ONLY
+/// in 3M-gas small blocks, so if `latest` is a big block we step back to `latest - 1` (small block).
+async fn fetch_live_small_block_fee(client: &reqwest::Client, rpc: &str) -> Result<(u64, u128, u64, u64), String> {
+    let blk = super::discovery::rpc_call(client, rpc, "eth_getBlockByNumber", json!(["latest", false])).await?;
+    let (num, bf, gu, gl) = parse_header_fee(&blk)?;
+    if !is_hyper_big_block(gl) {
+        return Ok((num, bf, gu, gl));
+    }
+    // Step back 1 block (or 2 if consecutive big blocks ever occur) to read the true small-block fee market.
+    for delta in 1u64..=2 {
+        if num <= delta {
+            break;
+        }
+        let prev = super::discovery::rpc_call(
+            client,
+            rpc,
+            "eth_getBlockByNumber",
+            json!([format!("0x{:x}", num - delta), false]),
+        ).await?;
+        let (pnum, pbf, pgu, pgl) = parse_header_fee(&prev)?;
+        if !is_hyper_big_block(pgl) {
+            return Ok((pnum, pbf, pgu, pgl));
+        }
+    }
+    Err(format!("no small block header found near big block {num}"))
 }
 
 async fn sync_sender_state(
@@ -614,7 +650,7 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
         .filter(|&i| MASKED_HFT_POOLS.contains(&g.pool(crate::types::PoolId(i as u16)).address))
         .collect();
     println!(
-        "[flash-live v3.4] started mode={} executor={:#x} sender={:#x} nonce={} bal={:.6} HYPE whype={:.6} pools={} (masked_hft={}, {} tick-hydrated/{} ticks, {} quarantined) paths={} max_util<{}% max_real_bf<={:.2}gwei pool_guards=true pure_amm_longtail=true max_loss={:.4} HYPE",
+        "[flash-live v3.5] started mode={} executor={:#x} sender={:#x} nonce={} bal={:.6} HYPE whype={:.6} pools={} (masked_hft={}, {} tick-hydrated/{} ticks, {} quarantined) paths={} max_util<{}% max_real_bf<={:.2}gwei small_block_fee=true pool_guards=true pure_amm_longtail=true max_loss={:.4} HYPE",
         if cfg.send { "SEND" } else { "DRY" },
         cfg.executor, from, cached_nonce, cached_hype as f64 / 1e18, cached_whype as f64 / 1e18,
         g.pool_count, masked_pool_ids.len(), stats.hydrated_tick_pools, stats.total_hydrated_ticks,
@@ -663,17 +699,12 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
         }
         let loop_start = tokio::time::Instant::now();
         let trial_pairs: Vec<(Bytes, u64)> = pending.iter().map(|c| (c.calldata.clone(), c.budget)).collect();
-        // Piggyback FlashProbeHL trials INSIDE sampler.read AND read real header baseFee from
-        // secondary RPC in parallel with a hard 450ms timeout so a slow secondary never stalls the tick!
+        // Piggyback FlashProbeHL trials INSIDE sampler.read AND read the true small-block header baseFee
+        // from primary RPC in parallel (never secondary RPC, which can lag onto a 30M 0.100 gwei big block!).
         let (snap_res, fee_opt) = if !trial_pairs.is_empty() {
             let (sr, fr) = tokio::join!(
                 sampler.read(&client, &cfg.rpc, &mut g, &trial_pairs, last_block),
-                async {
-                    match tokio::time::timeout(Duration::from_millis(450), fetch_live_block_fee(&client, SECONDARY_HL_RPC)).await {
-                        Ok(res) => res,
-                        Err(_) => Err("secondary fee timeout".into()),
-                    }
-                },
+                fetch_live_small_block_fee(&client, &cfg.rpc),
             );
             (sr, Some(fr))
         } else {
@@ -716,14 +747,18 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
         if !pending.is_empty() && snapshot.trials.len() == pending.len() && prev_block > 0 && stamp.block <= prev_block.saturating_add(2) {
             probed_total += pending.len() as u64;
             let fee_res = match fee_opt {
-                Some(Ok(t)) => Ok(t),
-                _ => fetch_live_block_fee(&client, &cfg.rpc).await,
+                Some(Ok(t)) if t.0.saturating_add(2) >= stamp.block => Ok(t),
+                _ => fetch_live_small_block_fee(&client, &cfg.rpc).await,
             };
-            let (real_bf, blk_gu, blk_gl) = match fee_res {
-                Ok(t) => t,
+            let (_fee_blk, real_bf, blk_gu, blk_gl) = match fee_res {
+                Ok(t) if t.0.saturating_add(2) >= stamp.block => t,
+                Ok(t) => {
+                    eprintln!("[flash-live] stale small-block fee header {} vs stamp {}", t.0, stamp.block);
+                    (0, 0, 1, 1)
+                }
                 Err(e) => {
                     eprintln!("[flash-live] header fee err: {e}");
-                    (0, 1, 1)
+                    (0, 0, 1, 1)
                 }
             };
             let util_pct = blk_gu.saturating_mul(100) / blk_gl.max(1);
@@ -1075,6 +1110,13 @@ mod tests {
             price_flash_bid_diag(3, 60_000_000_000_000, 420_000, 170_000_000, 85_000_000_000_000, max_tip),
             Err(FlashBidReject::BelowFloor)
         );
+
+        // V3.5 small-block awareness: 30M big blocks detected cleanly, and profitable 0.80 gwei arbs pass with >=2x early-abort payoff!
+        assert!(is_hyper_big_block(30_000_000));
+        assert!(!is_hyper_big_block(3_000_000));
+        let b_v35 = price_flash_bid_diag(3, 600_000_000_000_000, 450_000, 800_000_000, 85_000_000_000_000, max_tip).expect("v3.5 0.8g profitable arb admitted");
+        assert!(b_v35.max_fee_wei >= 800_000_000 * 145 / 100 + b_v35.tip_wei);
+        assert!(b_v35.expected_net_wei >= 2 * 45_000 * (800_000_000 + b_v35.tip_wei));
     }
 }
 
