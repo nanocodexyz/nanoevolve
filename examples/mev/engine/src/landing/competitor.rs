@@ -1003,6 +1003,13 @@ impl AdversarialBidder {
             rival_mu_bps = w_local * rival_mu_bps + (1.0 - w_local) * global_adj;
         }
 
+        // MEV-Share is a sealed-bid zero-revert-cost Bertrand auction: never let passive TopOfBlock
+        // pool observations (shared in PoolStats) drag MEV-Share rival_mu below 98.8% of surplus.
+        if ctx.kind == OpportunityKind::MevShare && ctx.observed_rival_wei == 0 {
+            rival_mu_bps = rival_mu_bps.max(9_880.0);
+            rival_sigma_bps = rival_sigma_bps.min(60.0);
+        }
+
         // Dynamic inclusion floor (backruns & liquidations ride behind victims/oracles).
         let floor_wei: f64 = match ctx.kind {
             OpportunityKind::TopOfBlock => {
@@ -1416,6 +1423,49 @@ mod tests {
         let bid_wei = AuctionModel::bid_wei_for_bps(gross, bid.bid_bps);
         let surplus_share_bps = (bid_wei * 10_000) / surplus;
         assert!(surplus_share_bps >= 9_800, "MEV-Share must bid >=98% of surplus, got {surplus_share_bps}bps (gross_bps={})", bid.bid_bps);
+        assert!(bid_wei + gas_cost < gross, "must remain strictly net-positive");
+    }
+
+    #[test]
+    fn mev_share_ignores_low_passive_tob_pool_ewma_and_bids_above_9850bps() {
+        let mut tracker = CompetitorTracker::new();
+        let auction = AuctionModel::for_builders(&[BuilderKind::Flashbots]).with_rival_frac(0.96);
+        let bidder = AdversarialBidder { min_profit_margin_bps: 8, ..AdversarialBidder::default() };
+        let pool = Address::repeat_byte(0x77);
+        let rival = Address::repeat_byte(0x88);
+        let surplus = 10_000_000_000_000_000u128; // 0.01 ETH
+        // Feed 20 passive TopOfBlock observations at 92% on this pool (simulating 4,000 live ToB obs).
+        for i in 0..20u64 {
+            tracker.observe(&CompetitorObservation {
+                block_number: 26_655_000 + i,
+                pool,
+                rival_addr: rival,
+                kind: OpportunityKind::TopOfBlock,
+                builder: BuilderKind::Titan,
+                surplus_wei: surplus,
+                our_bid_wei: 0,
+                rival_bid_wei: surplus * 9_200 / 10_000,
+                built_by_our_builders: true,
+                we_landed: false,
+            });
+        }
+        let gross = 3_530_000_000_000_000u128; // 0.00353 ETH
+        let gas_cost = 180_000_000_000_000u128;
+        let ctx = BidContext {
+            block_number: 26_655_517,
+            slot_elapsed_ms: 4_000,
+            pool,
+            kind: OpportunityKind::MevShare,
+            gross_profit_wei: gross,
+            gas_cost_wei: gas_cost,
+            observed_rival_wei: 0,
+            min_bid_bps: 100,
+            max_bid_bps: 9_975,
+        };
+        let bid = bidder.bid_for_builder(&tracker, &auction, &ctx, BuilderKind::Flashbots);
+        let bid_wei = AuctionModel::bid_wei_for_bps(gross, bid.bid_bps);
+        let surplus_share_bps = (bid_wei * 10_000) / (gross - gas_cost);
+        assert!(surplus_share_bps >= 9_850, "MEV-Share must ignore low passive ToB EWMA and bid >=98.5% of surplus, got {surplus_share_bps}bps");
         assert!(bid_wei + gas_cost < gross, "must remain strictly net-positive");
     }
 }

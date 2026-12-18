@@ -416,9 +416,10 @@ pub const fn is_hyper_big_block(gas_limit: u64) -> bool {
 
 /// Hyper-contested colocated-HFT / L1-oracle pools masked out before `cycles.rank_with_filter`
 /// so all 4 shortlist slots focus exclusively on true AMM long-tail 3-4 hop cycles (39-52% WR, 7-151x PF at +2b lag!).
-const MASKED_HFT_POOLS: [Address; 7] = [
+/// Only true L1-oracle V3-ABI impostors (no factory(), mutate every block with 0 swaps) and PMMs are masked;
+/// PRJX WHYPE/USDC (0x6c9a, #1 real AMM with 27% of HyperEVM swap volume) is unmasked in V3.6 under V3 early-abort guards!
+const MASKED_HFT_POOLS: [Address; 6] = [
     alloy_primitives::address!("586304481f7be6cb7738bbb913a693dfdd801480"), // L1-oracle V3-ABI WHYPE/USDT0 (no factory, dynamic fee)
-    alloy_primitives::address!("6c9a33e3b592c0d65b3ba59355d5be0d38259285"), // PRJX WHYPE/USDC
     alloy_primitives::address!("b9fa3bdfa88da2dc78c20ca03472e043992c6671"), // Ladder PMM USDT
     alloy_primitives::address!("ed2ef1b02f2d82d238d6af17e6404a4977b0fefa"), // Ladder PMM USDC
     alloy_primitives::address!("5520385bfcf07ec87c4c53a7d8d65595dff69fa4"), // WOOFi
@@ -650,7 +651,7 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
         .filter(|&i| MASKED_HFT_POOLS.contains(&g.pool(crate::types::PoolId(i as u16)).address))
         .collect();
     println!(
-        "[flash-live v3.5] started mode={} executor={:#x} sender={:#x} nonce={} bal={:.6} HYPE whype={:.6} pools={} (masked_hft={}, {} tick-hydrated/{} ticks, {} quarantined) paths={} max_util<{}% max_real_bf<={:.2}gwei small_block_fee=true pool_guards=true pure_amm_longtail=true max_loss={:.4} HYPE",
+        "[flash-live v3.6] started mode={} executor={:#x} sender={:#x} nonce={} bal={:.6} HYPE whype={:.6} pools={} (masked_hft={}, {} tick-hydrated/{} ticks, {} quarantined) paths={} max_util<{}% max_real_bf<={:.2}gwei small_block_fee=true pool_guards=true prjx_unmasked=true max_loss={:.4} HYPE",
         if cfg.send { "SEND" } else { "DRY" },
         cfg.executor, from, cached_nonce, cached_hype as f64 / 1e18, cached_whype as f64 / 1e18,
         g.pool_count, masked_pool_ids.len(), stats.hydrated_tick_pools, stats.total_hydrated_ticks,
@@ -787,7 +788,16 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
                             match reason {
                                 FlashBidReject::BaseFeeHigh => probe_rej_bf += 1,
                                 FlashBidReject::BelowFloor => probe_rej_floor += 1,
-                                FlashBidReject::BelowMult => probe_rej_mult += 1,
+                                FlashBidReject::BelowMult => {
+                                    probe_rej_mult += 1;
+                                    if probe_rej_mult <= 5 || probe_rej_mult % 100 == 0 {
+                                        println!(
+                                            "[flash-live rej_mu #{probe_rej_mult}] blk={} hops={} delta={:.6} gas={} real_bf={:.3}gwei base_cost={:.6}",
+                                            stamp.block, cand.route.hop_count, verified_delta as f64 / 1e18, total_gas,
+                                            real_bf as f64 / 1e9, (u128::from(total_gas).saturating_mul(real_bf)) as f64 / 1e18
+                                        );
+                                    }
+                                }
                                 FlashBidReject::BelowNet => probe_rej_net += 1,
                             }
                             path_cooldown.insert(cand.path.clone(), stamp.block.saturating_add(2));
