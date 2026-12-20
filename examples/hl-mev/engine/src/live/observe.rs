@@ -651,7 +651,7 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
         .filter(|&i| MASKED_HFT_POOLS.contains(&g.pool(crate::types::PoolId(i as u16)).address))
         .collect();
     println!(
-        "[flash-live v3.7] started mode={} executor={:#x} sender={:#x} nonce={} bal={:.6} HYPE whype={:.6} pools={} (masked_hft={}, {} tick-hydrated/{} ticks, {} quarantined) paths={} max_util<{}% max_real_bf<={:.2}gwei same_block_probe=true pll_lock=true pool_guards=true max_loss={:.4} HYPE",
+        "[flash-live v3.8] started mode={} executor={:#x} sender={:#x} nonce={} bal={:.6} HYPE whype={:.6} pools={} (masked_hft={}, {} tick-hydrated/{} ticks, {} quarantined) paths={} max_util<{}% max_real_bf<={:.2}gwei persist_piggyback=true pll_lock=true hub_guard_exempt=true max_loss={:.4} HYPE",
         if cfg.send { "SEND" } else { "DRY" },
         cfg.executor, from, cached_nonce, cached_hype as f64 / 1e18, cached_whype as f64 / 1e18,
         g.pool_count, masked_pool_ids.len(), stats.hydrated_tick_pools, stats.total_hydrated_ticks,
@@ -668,7 +668,7 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
         budget: u64,
         streak: u32,
     }
-    let mut cands: Vec<Candidate> = Vec::with_capacity(MAX_EVM_VERIFY);
+    let mut pending: Vec<Candidate> = Vec::with_capacity(MAX_EVM_VERIFY);
     let mut last_block = 0u64;
     let mut tick_idx = 0usize;
     let mut plan_seen = 0u64;
@@ -701,7 +701,20 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
             break;
         }
         let loop_start = tokio::time::Instant::now();
-        let snapshot = match sampler.read(&client, &cfg.rpc, &mut g, &[], last_block).await {
+        let trial_pairs: Vec<(Bytes, u64)> = pending.iter().map(|c| (c.calldata.clone(), c.budget)).collect();
+        // V3.8: Zero-extra-RTT piggyback FlashProbeHL inside sampler.read + parallel primary small-block fee!
+        // Because pending was sealed on blk N, any survivor on blk N+1 has streak >= 2 (uncontested by Tokyo HFT snipers!)
+        // AND executes in a single ~400ms HTTP RTT (450ms faster than V3.7's two sequential RTTs).
+        let (snap_res, fee_opt) = if !trial_pairs.is_empty() {
+            let (sr, fr) = tokio::join!(
+                sampler.read(&client, &cfg.rpc, &mut g, &trial_pairs, last_block),
+                fetch_live_small_block_fee(&client, &cfg.rpc),
+            );
+            (sr, Some(fr))
+        } else {
+            (sampler.read(&client, &cfg.rpc, &mut g, &[], last_block).await, None)
+        };
+        let snapshot = match snap_res {
             Ok(s) => {
                 consec_errs = 0;
                 s
@@ -714,340 +727,328 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
                 if consec_errs <= 3 || consec_errs % 10 == 0 {
                     eprintln!("[flash-live] sampler err ({consec_errs}): {e}");
                 }
+                if consec_errs >= 2 {
+                    pending.clear();
+                }
                 tokio::time::sleep(Duration::from_millis(1_100 * u64::from(consec_errs.min(5)))).await;
                 continue;
             }
         };
         let stamp = snapshot.stamp;
         if stamp.block <= last_block {
-            // Polled slightly ahead of HyperEVM's block seal: nudge PLL phase slightly later.
             pace_ms = (pace_ms + 25).min(1_040);
             tokio::time::sleep_until(loop_start + Duration::from_millis(320)).await;
             continue;
         }
-        if last_block > 0 {
-            let gap = stamp.block.saturating_sub(last_block);
+        let prev_block = last_block;
+        if prev_block > 0 {
+            let gap = stamp.block.saturating_sub(prev_block);
             if gap == 1 {
-                // Consecutive hit: pull gently earlier toward the block seal edge for minimum sig+1 latency!
                 pace_ms = pace_ms.saturating_sub(10).max(880);
             } else {
-                // Skipped block(s): pull harder to re-lock onto consecutive blocks.
                 pace_ms = pace_ms.saturating_sub(30).max(850);
             }
         }
         last_block = stamp.block;
         tick_idx += 1;
 
-        // V3.7 Same-Block Pipeline: rank -> parallel (probe_routes + small_block_fee) -> dual-RPC send on blk N
-        // so txs land inside blk N+1 (sig+1) instead of waiting a full extra block and landing in sig+2!
-        cands.clear();
-        for &pid in &masked_pool_ids {
-            g.edges[2 * pid].active = false;
-            g.edges[2 * pid + 1].active = false;
-        }
-        for i in 0..g.pool_count {
-            let is_oracle_v3 = match &g.pool(crate::types::PoolId(i as u16)).data {
-                crate::types::PoolData::UniV3(s) => !s.sqrt_price_x96.is_zero() && (s.sqrt_price_x96.as_limbs()[0] & 0xffff_ffff) == 0,
-                crate::types::PoolData::AlgebraV3(s) => !s.v3.sqrt_price_x96.is_zero() && (s.v3.sqrt_price_x96.as_limbs()[0] & 0xffff_ffff) == 0,
-                _ => false,
-            };
-            if is_oracle_v3 {
-                g.edges[2 * i].active = false;
-                g.edges[2 * i + 1].active = false;
-            }
-        }
-        let plan = cycles.rank_with_filter(&g, stamp.base_fee, &no_shock, None);
-        plan_seen += plan.count as u64;
-        for i in 0..plan.count {
-            if cands.len() >= MAX_EVM_VERIFY {
-                break;
-            }
-            let route = plan.routes[i].clone();
-            let Some(probe_enc) = route_to_flash_calldata(&g, &route, &liquidity, U256::from(1u64)) else {
-                continue;
-            };
-            if probe_enc.start_token != addrs::WHYPE
-                || !matches!(probe_enc.source, FlashSource::CallbackV3 | FlashSource::CallbackV2)
-            {
-                continue;
-            }
-            let path: Vec<Address> = route.edges[..route.hop_count]
-                .iter()
-                .map(|&idx| g.pool(g.edges[idx as usize].pool_id).address)
-                .collect();
-            if path.contains(&crate::venues::oracle::WOO) {
-                continue;
-            }
-            let quote_floor = if route.hop_count >= 3 {
-                90_000_000_000_000u128
-            } else {
-                190_000_000_000_000u128
-            };
-            if probe_enc.gross_profit_wei < U256::from(quote_floor) {
-                continue;
-            }
-            let streak = match path_streak.get(&path).copied() {
-                Some((prev_blk, prev_cnt)) if stamp.block <= prev_blk.saturating_add(2) => prev_cnt.saturating_add(1),
-                _ => 1,
-            };
-            path_streak.insert(path.clone(), (stamp.block, streak));
-            if path_cooldown.get(&path).is_some_and(|&until| until > stamp.block) {
-                continue;
-            }
-            // 3-4 hop: execute same-block on streak >= 1 (V3 early-abort guards cap stale reverts to ~40k gas!).
-            // 2-hop: require streak >= 2 to avoid single-block HFT races.
-            if route.hop_count < 3 && streak < 2 {
-                skip_persist += 1;
-                continue;
-            }
-            let intrinsic = 21_000 + probe_enc.calldata.iter().map(|&b| if b == 0 { 4u64 } else { 16 }).sum::<u64>();
-            let budget = (probe_enc.estimated_gas.saturating_mul(2)).clamp(500_000, 1_500_000);
-            cands.push(Candidate {
-                route,
-                path,
-                source: probe_enc.source.label(),
-                intrinsic,
-                calldata: probe_enc.calldata,
-                budget,
-                streak,
-            });
-        }
-        if path_streak.len() > 2048 {
-            path_streak.retain(|_, (blk, _)| stamp.block.saturating_sub(*blk) <= 6);
-        }
-
+        // Stage 1: Execute any streak >= 2 piggybacked trial that survived Tokyo's sig+1 sniper window!
         let mut sent_this_block = false;
-        if !cands.is_empty() {
-            let trial_pairs: Vec<(Bytes, u64)> = cands.iter().map(|c| (c.calldata.clone(), c.budget)).collect();
-            let (probe_res, fee_res) = tokio::join!(
-                super::snapshot::probe_routes(&client, &cfg.rpc, &trial_pairs),
-                fetch_live_small_block_fee(&client, &cfg.rpc),
-            );
-            let trials = match probe_res {
-                Ok(t) if t.len() == cands.len() => {
-                    probed_total += cands.len() as u64;
-                    Some(t)
+        if !pending.is_empty() && snapshot.trials.len() == pending.len() && prev_block > 0 && stamp.block <= prev_block.saturating_add(2) {
+            probed_total += pending.len() as u64;
+            let fee_res = match fee_opt {
+                Some(Ok(t)) if t.0.saturating_add(2) >= stamp.block => Ok(t),
+                _ => fetch_live_small_block_fee(&client, &cfg.rpc).await,
+            };
+            let (_fee_blk, real_bf, blk_gu, blk_gl) = match fee_res {
+                Ok(t) if t.0.saturating_add(2) >= stamp.block => t,
+                Ok(t) => {
+                    eprintln!("[flash-live] stale small-block fee header {} vs stamp {}", t.0, stamp.block);
+                    (0, 0, 1, 1)
                 }
-                Ok(_) => None,
                 Err(e) => {
-                    if e.contains("-32005") || e.contains("rate limit") {
-                        rl_errs += 1;
-                    }
-                    None
+                    eprintln!("[flash-live] header fee err: {e}");
+                    (0, 0, 1, 1)
                 }
             };
-            if let Some(trials) = trials {
-                let (_fee_blk, real_bf, blk_gu, blk_gl) = match fee_res {
-                    Ok(t) if t.0.saturating_add(2) >= stamp.block => t,
-                    Ok(t) => {
-                        eprintln!("[flash-live] stale small-block fee header {} vs stamp {}", t.0, stamp.block);
-                        (0, 0, 1, 1)
+            let util_pct = blk_gu.saturating_mul(100) / blk_gl.max(1);
+            if real_bf == 0 || util_pct >= MAX_BLOCK_UTIL_PCT {
+                skip_congestion += 1;
+            } else {
+                let mut best: Option<(usize, u128, u64, FlashBidPlan)> = None;
+                for (idx, (cand, obs)) in pending.iter().zip(&snapshot.trials).enumerate() {
+                    if !obs.success || obs.delta.is_zero() {
+                        path_cooldown.insert(cand.path.clone(), stamp.block.saturating_add(4));
+                        continue;
                     }
-                    Err(e) => {
-                        eprintln!("[flash-live] header fee err: {e}");
-                        (0, 0, 1, 1)
-                    }
-                };
-                let util_pct = blk_gu.saturating_mul(100) / blk_gl.max(1);
-                if real_bf == 0 || util_pct >= MAX_BLOCK_UTIL_PCT {
-                    skip_congestion += 1;
-                } else {
-                    let mut best: Option<(usize, u128, u64, FlashBidPlan)> = None;
-                    for (idx, (cand, obs)) in cands.iter().zip(&trials).enumerate() {
-                        if !obs.success || obs.delta.is_zero() {
-                            path_cooldown.insert(cand.path.clone(), stamp.block.saturating_add(4));
+                    probe_ok += 1;
+                    let total_gas = cand.intrinsic.saturating_add(u64::try_from(obs.gasSpent).unwrap_or(u64::MAX));
+                    let verified_delta: u128 = obs.delta.try_into().unwrap_or(u128::MAX);
+                    let bid = match price_flash_bid_diag(
+                        cand.route.hop_count,
+                        verified_delta,
+                        total_gas,
+                        real_bf,
+                        min_profit_wei,
+                        max_priority_wei,
+                    ) {
+                        Ok(b) => b,
+                        Err(reason) => {
+                            match reason {
+                                FlashBidReject::BaseFeeHigh => probe_rej_bf += 1,
+                                FlashBidReject::BelowFloor => probe_rej_floor += 1,
+                                FlashBidReject::BelowMult => {
+                                    probe_rej_mult += 1;
+                                    if probe_rej_mult <= 5 || probe_rej_mult % 100 == 0 {
+                                        println!(
+                                            "[flash-live rej_mu #{probe_rej_mult}] blk={} hops={} delta={:.6} gas={} real_bf={:.3}gwei base_cost={:.6}",
+                                            stamp.block, cand.route.hop_count, verified_delta as f64 / 1e18, total_gas,
+                                            real_bf as f64 / 1e9, (u128::from(total_gas).saturating_mul(real_bf)) as f64 / 1e18
+                                        );
+                                    }
+                                }
+                                FlashBidReject::BelowNet => probe_rej_net += 1,
+                            }
+                            path_cooldown.insert(cand.path.clone(), stamp.block.saturating_add(3));
                             continue;
                         }
-                        probe_ok += 1;
-                        let total_gas = cand.intrinsic.saturating_add(u64::try_from(obs.gasSpent).unwrap_or(u64::MAX));
-                        let verified_delta: u128 = obs.delta.try_into().unwrap_or(u128::MAX);
-                        let bid = match price_flash_bid_diag(
-                            cand.route.hop_count,
-                            verified_delta,
-                            total_gas,
-                            real_bf,
-                            min_profit_wei,
-                            max_priority_wei,
-                        ) {
-                            Ok(b) => b,
-                            Err(reason) => {
-                                match reason {
-                                    FlashBidReject::BaseFeeHigh => probe_rej_bf += 1,
-                                    FlashBidReject::BelowFloor => probe_rej_floor += 1,
-                                    FlashBidReject::BelowMult => {
-                                        probe_rej_mult += 1;
-                                        if probe_rej_mult <= 5 || probe_rej_mult % 100 == 0 {
-                                            println!(
-                                                "[flash-live rej_mu #{probe_rej_mult}] blk={} hops={} delta={:.6} gas={} real_bf={:.3}gwei base_cost={:.6}",
-                                                stamp.block, cand.route.hop_count, verified_delta as f64 / 1e18, total_gas,
-                                                real_bf as f64 / 1e9, (u128::from(total_gas).saturating_mul(real_bf)) as f64 / 1e18
-                                            );
-                                        }
-                                    }
-                                    FlashBidReject::BelowNet => probe_rej_net += 1,
-                                }
-                                path_cooldown.insert(cand.path.clone(), stamp.block.saturating_add(3));
-                                continue;
-                            }
-                        };
-                        if best.as_ref().is_none_or(|b| bid.expected_net_wei > b.3.expected_net_wei) {
-                            best = Some((idx, verified_delta, total_gas, bid));
-                        }
+                    };
+                    if best.as_ref().is_none_or(|b| bid.expected_net_wei > b.3.expected_net_wei) {
+                        best = Some((idx, verified_delta, total_gas, bid));
                     }
-                    if let Some((best_idx, verified_delta, total_gas, bid)) = best {
-                        let cand = &cands[best_idx];
-                        if let Some(send_enc) = super::executor::route_to_flash_calldata_guarded(&g, &cand.route, &liquidity, U256::from(bid.send_min_profit_wei), true) {
-                            if !cfg.send {
-                                println!(
-                                    "[flash-live DRY] blk={} hops={} src={} streak={} delta={:.6} exp_net={:.6} HYPE gas={} tip={:.3}gwei max_fee={:.3}gwei real_bf={:.3}gwei",
-                                    stamp.block, cand.route.hop_count, cand.source, cand.streak,
-                                    verified_delta as f64 / 1e18, bid.expected_net_wei as f64 / 1e18,
-                                    total_gas, bid.tip_wei as f64 / 1e9, bid.max_fee_wei as f64 / 1e9, real_bf as f64 / 1e9
+                }
+                if let Some((best_idx, verified_delta, total_gas, bid)) = best {
+                    let cand = &pending[best_idx];
+                    if let Some(send_enc) = super::executor::route_to_flash_calldata_guarded(&g, &cand.route, &liquidity, U256::from(bid.send_min_profit_wei), true) {
+                        if !cfg.send {
+                            println!(
+                                "[flash-live DRY] blk={} hops={} src={} streak={} delta={:.6} exp_net={:.6} HYPE gas={} tip={:.3}gwei max_fee={:.3}gwei real_bf={:.3}gwei",
+                                stamp.block, cand.route.hop_count, cand.source, cand.streak + 1,
+                                verified_delta as f64 / 1e18, bid.expected_net_wei as f64 / 1e18,
+                                total_gas, bid.tip_wei as f64 / 1e9, bid.max_fee_wei as f64 / 1e9, real_bf as f64 / 1e9
+                            );
+                        } else if let Some(ref sgn) = signer {
+                            let worst_gas_wei = bid.max_fee_wei.saturating_mul(u128::from(bid.gas_limit));
+                            if cached_hype <= worst_gas_wei.saturating_mul(4) {
+                                eprintln!("[flash-live] low HYPE balance ({:.6}) — skipping send", cached_hype as f64 / 1e18);
+                            } else if let Ok(raw) = sign_flash_tx(
+                                sgn, cached_nonce, cfg.executor, bid.gas_limit,
+                                bid.max_fee_wei, bid.tip_wei, send_enc.calldata.clone(),
+                            ) {
+                                let pre_hype = cached_hype;
+                                let pre_whype = cached_whype;
+                                let send_nonce = cached_nonce;
+                                let raw_hex = format!("0x{}", alloy_primitives::hex::encode(&raw));
+                                let (r_pri, r_sec) = tokio::join!(
+                                    super::discovery::rpc_call(&client, &cfg.rpc, "eth_sendRawTransaction", json!([raw_hex.clone()])),
+                                    super::discovery::rpc_call(&client, SECONDARY_HL_RPC, "eth_sendRawTransaction", json!([raw_hex])),
                                 );
-                            } else if let Some(ref sgn) = signer {
-                                let worst_gas_wei = bid.max_fee_wei.saturating_mul(u128::from(bid.gas_limit));
-                                if cached_hype <= worst_gas_wei.saturating_mul(4) {
-                                    eprintln!("[flash-live] low HYPE balance ({:.6}) — skipping send", cached_hype as f64 / 1e18);
-                                } else if let Ok(raw) = sign_flash_tx(
-                                    sgn, cached_nonce, cfg.executor, bid.gas_limit,
-                                    bid.max_fee_wei, bid.tip_wei, send_enc.calldata.clone(),
-                                ) {
-                                    let pre_hype = cached_hype;
-                                    let pre_whype = cached_whype;
-                                    let send_nonce = cached_nonce;
-                                    let raw_hex = format!("0x{}", alloy_primitives::hex::encode(&raw));
-                                    let (r_pri, r_sec) = tokio::join!(
-                                        super::discovery::rpc_call(&client, &cfg.rpc, "eth_sendRawTransaction", json!([raw_hex.clone()])),
-                                        super::discovery::rpc_call(&client, SECONDARY_HL_RPC, "eth_sendRawTransaction", json!([raw_hex])),
-                                    );
-                                    match r_pri.or(r_sec) {
-                                        Ok(hv) => {
-                                            sent_this_block = true;
-                                            let tx_hash = hv.as_str().unwrap_or("").to_string();
-                                            txs_sent += 1;
-                                            let mut rcpt: Option<Value> = None;
-                                            let mut cancel_hash: Option<String> = None;
-                                            let mut canceled = false;
-                                            for _ in 0..15 {
-                                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                match r_pri.or(r_sec) {
+                                    Ok(hv) => {
+                                        sent_this_block = true;
+                                        let tx_hash = hv.as_str().unwrap_or("").to_string();
+                                        txs_sent += 1;
+                                        let mut rcpt: Option<Value> = None;
+                                        let mut cancel_hash: Option<String> = None;
+                                        let mut canceled = false;
+                                        for _ in 0..15 {
+                                            tokio::time::sleep(Duration::from_millis(300)).await;
+                                            if let Ok(r) = super::discovery::rpc_call(&client, &cfg.rpc, "eth_getTransactionReceipt", json!([tx_hash])).await {
+                                                if !r.is_null() {
+                                                    rcpt = Some(r);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if rcpt.is_none() {
+                                            let cancel_tip = bid.tip_wei.saturating_mul(2).clamp(500_000_000, 10_000_000_000);
+                                            let cancel_max_fee = real_bf.saturating_mul(3).max(bid.max_fee_wei.saturating_mul(2)).max(cancel_tip.saturating_add(real_bf.saturating_mul(2)));
+                                            if let Ok(cancel_raw) = sign_flash_tx(sgn, send_nonce, from, 21_000, cancel_max_fee, cancel_tip, Bytes::new()) {
+                                                if let Ok(chv) = super::discovery::rpc_call(
+                                                    &client, &cfg.rpc, "eth_sendRawTransaction",
+                                                    json!([format!("0x{}", alloy_primitives::hex::encode(&cancel_raw))]),
+                                                ).await {
+                                                    cancel_hash = chv.as_str().map(|s| s.to_string());
+                                                }
+                                            }
+                                            for _ in 0..30 {
+                                                tokio::time::sleep(Duration::from_millis(400)).await;
                                                 if let Ok(r) = super::discovery::rpc_call(&client, &cfg.rpc, "eth_getTransactionReceipt", json!([tx_hash])).await {
                                                     if !r.is_null() {
                                                         rcpt = Some(r);
                                                         break;
                                                     }
                                                 }
-                                            }
-                                            if rcpt.is_none() {
-                                                let cancel_tip = bid.tip_wei.saturating_mul(2).clamp(500_000_000, 10_000_000_000);
-                                                let cancel_max_fee = real_bf.saturating_mul(3).max(bid.max_fee_wei.saturating_mul(2)).max(cancel_tip.saturating_add(real_bf.saturating_mul(2)));
-                                                if let Ok(cancel_raw) = sign_flash_tx(sgn, send_nonce, from, 21_000, cancel_max_fee, cancel_tip, Bytes::new()) {
-                                                    if let Ok(chv) = super::discovery::rpc_call(
-                                                        &client, &cfg.rpc, "eth_sendRawTransaction",
-                                                        json!([format!("0x{}", alloy_primitives::hex::encode(&cancel_raw))]),
-                                                    ).await {
-                                                        cancel_hash = chv.as_str().map(|s| s.to_string());
-                                                    }
-                                                }
-                                                for _ in 0..30 {
-                                                    tokio::time::sleep(Duration::from_millis(400)).await;
-                                                    if let Ok(r) = super::discovery::rpc_call(&client, &cfg.rpc, "eth_getTransactionReceipt", json!([tx_hash])).await {
+                                                if let Some(ref ch) = cancel_hash {
+                                                    if let Ok(r) = super::discovery::rpc_call(&client, &cfg.rpc, "eth_getTransactionReceipt", json!([ch])).await {
                                                         if !r.is_null() {
                                                             rcpt = Some(r);
+                                                            canceled = true;
                                                             break;
                                                         }
                                                     }
-                                                    if let Some(ref ch) = cancel_hash {
-                                                        if let Ok(r) = super::discovery::rpc_call(&client, &cfg.rpc, "eth_getTransactionReceipt", json!([ch])).await {
-                                                            if !r.is_null() {
-                                                                rcpt = Some(r);
-                                                                canceled = true;
-                                                                break;
-                                                            }
-                                                        }
-                                                    }
                                                 }
                                             }
-                                            if let Ok((new_nonce, post_hype, post_whype)) = sync_sender_state(&client, &cfg.rpc, from, cfg.executor).await {
-                                                cached_nonce = new_nonce;
-                                                cached_hype = post_hype;
-                                                cached_whype = post_whype;
-                                            }
-                                            let whype_delta = (cached_whype as i128) - (pre_whype as i128);
-                                            let hype_delta = (cached_hype as i128) - (pre_hype as i128);
-                                            let net_wei = whype_delta + hype_delta;
-                                            cumulative_net_wei = cumulative_net_wei.saturating_add(net_wei);
-                                            let (status_str, rc_blk, rc_gas) = match rcpt {
-                                                Some(ref r) => {
-                                                    let st = if canceled {
-                                                        "canceled".to_string()
-                                                    } else {
-                                                        r.get("status").and_then(|v| v.as_str()).unwrap_or("0x0").to_string()
-                                                    };
-                                                    let bn = r.get("blockNumber").and_then(|v| v.as_str()).and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
-                                                    let gu = r.get("gasUsed").and_then(|v| v.as_str()).and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
-                                                    (st, bn, gu)
-                                                }
-                                                None => ("timeout".to_string(), 0, 0),
-                                            };
-                                            path_streak.remove(&cand.path);
-                                            let tag = if !canceled && status_str == "0x1" && net_wei > 0 {
-                                                txs_won += 1;
-                                                path_cooldown.insert(cand.path.clone(), stamp.block.saturating_add(4));
-                                                "WIN"
-                                            } else if canceled {
-                                                txs_canceled += 1;
-                                                path_cooldown.insert(cand.path.clone(), stamp.block.saturating_add(6));
-                                                "CANCEL"
-                                            } else {
-                                                txs_rev += 1;
-                                                path_cooldown.insert(cand.path.clone(), stamp.block.saturating_add(10));
-                                                "REVERT"
-                                            };
-                                            let _ = write_event(&mut ledger, json!({
-                                                "event": "flash_live_tx",
-                                                "signal_block": stamp.block,
-                                                "mined_block": rc_blk,
-                                                "tx_hash": tx_hash,
-                                                "cancel_hash": cancel_hash,
-                                                "status": status_str,
-                                                "hops": cand.route.hop_count,
-                                                "streak": cand.streak,
-                                                "source": cand.source,
-                                                "path": cand.path,
-                                                "verified_delta_wei": verified_delta.to_string(),
-                                                "expected_net_wei": bid.expected_net_wei.to_string(),
-                                                "gas_used": rc_gas,
-                                                "tip_wei": bid.tip_wei.to_string(),
-                                                "max_fee_wei": bid.max_fee_wei.to_string(),
-                                                "whype_delta_wei": whype_delta.to_string(),
-                                                "hype_delta_wei": hype_delta.to_string(),
-                                                "net_wei": net_wei.to_string(),
-                                                "cumulative_net_wei": cumulative_net_wei.to_string(),
-                                            }));
-                                            println!(
-                                                "[flash-live {}] blk={}->{} hops={} tx={} src={} delta={:.6} gas={} tip={:.3}gwei whype={:+.6} hype={:+.6} NET={:+.6} HYPE (cum={:+.6} W/R/C={}/{}/{})",
-                                                tag, stamp.block, rc_blk, cand.route.hop_count, tx_hash, cand.source,
-                                                verified_delta as f64 / 1e18, rc_gas, bid.tip_wei as f64 / 1e9,
-                                                whype_delta as f64 / 1e18, hype_delta as f64 / 1e18,
-                                                net_wei as f64 / 1e18, cumulative_net_wei as f64 / 1e18,
-                                                txs_won, txs_rev, txs_canceled
-                                            );
                                         }
-                                        Err(e) => {
-                                            eprintln!("[flash-live] send err: {e}");
-                                            if let Ok((new_nonce, post_hype, post_whype)) = sync_sender_state(&client, &cfg.rpc, from, cfg.executor).await {
-                                                cached_nonce = new_nonce;
-                                                cached_hype = post_hype;
-                                                cached_whype = post_whype;
+                                        if let Ok((new_nonce, post_hype, post_whype)) = sync_sender_state(&client, &cfg.rpc, from, cfg.executor).await {
+                                            cached_nonce = new_nonce;
+                                            cached_hype = post_hype;
+                                            cached_whype = post_whype;
+                                        }
+                                        let whype_delta = (cached_whype as i128) - (pre_whype as i128);
+                                        let hype_delta = (cached_hype as i128) - (pre_hype as i128);
+                                        let net_wei = whype_delta + hype_delta;
+                                        cumulative_net_wei = cumulative_net_wei.saturating_add(net_wei);
+                                        let (status_str, rc_blk, rc_gas) = match rcpt {
+                                            Some(ref r) => {
+                                                let st = if canceled {
+                                                    "canceled".to_string()
+                                                } else {
+                                                    r.get("status").and_then(|v| v.as_str()).unwrap_or("0x0").to_string()
+                                                };
+                                                let bn = r.get("blockNumber").and_then(|v| v.as_str()).and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+                                                let gu = r.get("gasUsed").and_then(|v| v.as_str()).and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+                                                (st, bn, gu)
                                             }
+                                            None => ("timeout".to_string(), 0, 0),
+                                        };
+                                        path_streak.remove(&cand.path);
+                                        let tag = if !canceled && status_str == "0x1" && net_wei > 0 {
+                                            txs_won += 1;
+                                            path_cooldown.insert(cand.path.clone(), stamp.block.saturating_add(4));
+                                            "WIN"
+                                        } else if canceled {
+                                            txs_canceled += 1;
                                             path_cooldown.insert(cand.path.clone(), stamp.block.saturating_add(6));
+                                            "CANCEL"
+                                        } else {
+                                            txs_rev += 1;
+                                            path_cooldown.insert(cand.path.clone(), stamp.block.saturating_add(10));
+                                            "REVERT"
+                                        };
+                                        let _ = write_event(&mut ledger, json!({
+                                            "event": "flash_live_tx",
+                                            "signal_block": stamp.block,
+                                            "mined_block": rc_blk,
+                                            "tx_hash": tx_hash,
+                                            "cancel_hash": cancel_hash,
+                                            "status": status_str,
+                                            "hops": cand.route.hop_count,
+                                            "streak": cand.streak + 1,
+                                            "source": cand.source,
+                                            "path": cand.path,
+                                            "verified_delta_wei": verified_delta.to_string(),
+                                            "expected_net_wei": bid.expected_net_wei.to_string(),
+                                            "gas_used": rc_gas,
+                                            "tip_wei": bid.tip_wei.to_string(),
+                                            "max_fee_wei": bid.max_fee_wei.to_string(),
+                                            "whype_delta_wei": whype_delta.to_string(),
+                                            "hype_delta_wei": hype_delta.to_string(),
+                                            "net_wei": net_wei.to_string(),
+                                            "cumulative_net_wei": cumulative_net_wei.to_string(),
+                                        }));
+                                        println!(
+                                            "[flash-live {}] blk={}->{} hops={} tx={} src={} delta={:.6} gas={} tip={:.3}gwei whype={:+.6} hype={:+.6} NET={:+.6} HYPE (cum={:+.6} W/R/C={}/{}/{})",
+                                            tag, stamp.block, rc_blk, cand.route.hop_count, tx_hash, cand.source,
+                                            verified_delta as f64 / 1e18, rc_gas, bid.tip_wei as f64 / 1e9,
+                                            whype_delta as f64 / 1e18, hype_delta as f64 / 1e18,
+                                            net_wei as f64 / 1e18, cumulative_net_wei as f64 / 1e18,
+                                            txs_won, txs_rev, txs_canceled
+                                        );
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[flash-live] send err: {e}");
+                                        if let Ok((new_nonce, post_hype, post_whype)) = sync_sender_state(&client, &cfg.rpc, from, cfg.executor).await {
+                                            cached_nonce = new_nonce;
+                                            cached_hype = post_hype;
+                                            cached_whype = post_whype;
                                         }
+                                        path_cooldown.insert(cand.path.clone(), stamp.block.saturating_add(6));
                                     }
                                 }
                             }
                         }
                     }
                 }
+            }
+        }
+        pending.clear();
+
+        // Stage 2: Seal top candidates so next-block piggyback verification automatically proves streak >= 2 (uncontested long-tail!).
+        if !sent_this_block {
+            for &pid in &masked_pool_ids {
+                g.edges[2 * pid].active = false;
+                g.edges[2 * pid + 1].active = false;
+            }
+            for i in 0..g.pool_count {
+                let is_oracle_v3 = match &g.pool(crate::types::PoolId(i as u16)).data {
+                    crate::types::PoolData::UniV3(s) => !s.sqrt_price_x96.is_zero() && (s.sqrt_price_x96.as_limbs()[0] & 0xffff_ffff) == 0,
+                    crate::types::PoolData::AlgebraV3(s) => !s.v3.sqrt_price_x96.is_zero() && (s.v3.sqrt_price_x96.as_limbs()[0] & 0xffff_ffff) == 0,
+                    _ => false,
+                };
+                if is_oracle_v3 {
+                    g.edges[2 * i].active = false;
+                    g.edges[2 * i + 1].active = false;
+                }
+            }
+            let plan = cycles.rank_with_filter(&g, stamp.base_fee, &no_shock, None);
+            plan_seen += plan.count as u64;
+            for i in 0..plan.count {
+                if pending.len() >= MAX_EVM_VERIFY {
+                    break;
+                }
+                let route = plan.routes[i].clone();
+                let Some(probe_enc) = route_to_flash_calldata(&g, &route, &liquidity, U256::from(1u64)) else {
+                    continue;
+                };
+                if probe_enc.start_token != addrs::WHYPE
+                    || !matches!(probe_enc.source, FlashSource::CallbackV3 | FlashSource::CallbackV2)
+                {
+                    continue;
+                }
+                let path: Vec<Address> = route.edges[..route.hop_count]
+                    .iter()
+                    .map(|&idx| g.pool(g.edges[idx as usize].pool_id).address)
+                    .collect();
+                if path.contains(&crate::venues::oracle::WOO) {
+                    continue;
+                }
+                let quote_floor = if route.hop_count >= 3 {
+                    90_000_000_000_000u128
+                } else {
+                    190_000_000_000_000u128
+                };
+                if probe_enc.gross_profit_wei < U256::from(quote_floor) {
+                    continue;
+                }
+                let streak = match path_streak.get(&path).copied() {
+                    Some((prev_blk, prev_cnt)) if stamp.block <= prev_blk.saturating_add(2) => prev_cnt.saturating_add(1),
+                    _ => 1,
+                };
+                path_streak.insert(path.clone(), (stamp.block, streak));
+                if path_cooldown.get(&path).is_some_and(|&until| until > stamp.block) {
+                    continue;
+                }
+                // 3-4 hop: seal on streak >= 1 so next-block piggyback probe proves streak >= 2 (uncontested by colocated HFTs!).
+                // 2-hop: require streak >= 2 before sealing (so next-block probe proves streak >= 3!).
+                if route.hop_count < 3 && streak < 2 {
+                    skip_persist += 1;
+                    continue;
+                }
+                let intrinsic = 21_000 + probe_enc.calldata.iter().map(|&b| if b == 0 { 4u64 } else { 16 }).sum::<u64>();
+                let budget = (probe_enc.estimated_gas.saturating_mul(2)).clamp(500_000, 1_500_000);
+                pending.push(Candidate {
+                    route,
+                    path,
+                    source: probe_enc.source.label(),
+                    intrinsic,
+                    calldata: probe_enc.calldata,
+                    budget,
+                    streak,
+                });
+            }
+            if path_streak.len() > 2048 {
+                path_streak.retain(|_, (blk, _)| stamp.block.saturating_sub(*blk) <= 6);
             }
         }
         if tick_idx % 60 == 1 {

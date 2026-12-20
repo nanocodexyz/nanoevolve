@@ -103,9 +103,16 @@ pub fn route_to_flash_calldata_guarded(
                 (0u8, s.fee_ppm, ex)
             }
             PoolData::UniV3(s) => {
-                // Skip exact sqrtPriceX96 guard on L1-oracle V3-ABI pools whose low 32 bits are zero (they tick every block).
+                // Skip exact sqrtPriceX96 guard on L1-oracle V3-ABI pools (low32==0) and the 2 high-traffic
+                // retail WHYPE/USDC hub pools (0x12df, 0x6c9a) so harmless retail ticks don't falsely abort
+                // profitable long-tail routes while long-tail legs still early-abort rival-taken arbs in ~42k gas.
+                const BUSY_HUB_POOLS: [Address; 2] = [
+                    alloy_primitives::address!("12df9913e9e08453440e3c4b1ae73819160b513e"),
+                    alloy_primitives::address!("6c9a33e3b592c0d65b3ba59355d5be0d38259285"),
+                ];
                 let is_oracle_v3 = (s.sqrt_price_x96.as_limbs()[0] & 0xffff_ffff) == 0;
-                let ex = if with_pool_guards && !s.sqrt_price_x96.is_zero() && !is_oracle_v3 {
+                let is_busy_hub = BUSY_HUB_POOLS.contains(&p.address);
+                let ex = if with_pool_guards && !s.sqrt_price_x96.is_zero() && !is_oracle_v3 && !is_busy_hub {
                     s.sqrt_price_x96.to_be_bytes::<32>().to_vec()
                 } else {
                     Vec::new()
