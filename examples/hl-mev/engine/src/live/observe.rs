@@ -652,7 +652,7 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
         .filter(|&i| MASKED_HFT_POOLS.contains(&g.pool(crate::types::PoolId(i as u16)).address))
         .collect();
     println!(
-        "[flash-live v3.9] started mode={} executor={:#x} sender={:#x} nonce={} bal={:.6} HYPE whype={:.6} pools={} (masked_hft={}, {} tick-hydrated/{} ticks, {} quarantined) paths={} max_util<{}% max_real_bf<={:.2}gwei hop4_priority=true tip_cap_4h=0.045gwei max_loss={:.4} HYPE",
+        "[flash-live v4.0] started mode={} executor={:#x} sender={:#x} nonce={} bal={:.6} HYPE whype={:.6} pools={} (masked_hft={}, {} tick-hydrated/{} ticks, {} quarantined) paths={} max_util<{}% max_real_bf<={:.2}gwei min_hops=4 shortlist=16 tip_cap_4h=0.045gwei max_loss={:.4} HYPE",
         if cfg.send { "SEND" } else { "DRY" },
         cfg.executor, from, cached_nonce, cached_hype as f64 / 1e18, cached_whype as f64 / 1e18,
         g.pool_count, masked_pool_ids.len(), stats.hydrated_tick_pools, stats.total_hydrated_ticks,
@@ -992,68 +992,54 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
                     g.edges[2 * i + 1].active = false;
                 }
             }
-            let plan = cycles.rank_with_filter(&g, stamp.base_fee, &no_shock, None);
+            // V4.0: Filter min_hops=4 INSIDE Cycles::rank_with_min_hops across a 16-slot shortlist so
+            // rival-sniped 2-3 hop cycles (0W/9R live) and cooldown routes NEVER evict 4-hop routes (15W/27R, 3.29x PF)
+            // before filling all 4 FlashProbeHL piggyback slots!
+            let plan = cycles.rank_with_min_hops(&g, stamp.base_fee, &no_shock, None, 4);
             plan_seen += plan.count as u64;
-            // V3.9: Two-pass candidate selection prioritizing 4-hop+ routes (50% live WR, +0.000110 HYPE)
-            // before <=3-hop routes (0% live WR at streak==2; require streak>=2 before sealing -> streak>=3 verified).
-            for hop4_pass in [true, false] {
-                for i in 0..plan.count {
-                    if pending.len() >= MAX_EVM_VERIFY {
-                        break;
-                    }
-                    let route = &plan.routes[i];
-                    if (route.hop_count >= 4) != hop4_pass {
-                        continue;
-                    }
-                    let Some(probe_enc) = route_to_flash_calldata(&g, route, &liquidity, U256::from(1u64)) else {
-                        continue;
-                    };
-                    if probe_enc.start_token != addrs::WHYPE
-                        || !matches!(probe_enc.source, FlashSource::CallbackV3 | FlashSource::CallbackV2)
-                    {
-                        continue;
-                    }
-                    let path: Vec<Address> = route.edges[..route.hop_count]
-                        .iter()
-                        .map(|&idx| g.pool(g.edges[idx as usize].pool_id).address)
-                        .collect();
-                    if path.contains(&crate::venues::oracle::WOO) {
-                        continue;
-                    }
-                    let quote_floor = if route.hop_count >= 4 {
-                        75_000_000_000_000u128
-                    } else {
-                        190_000_000_000_000u128
-                    };
-                    if probe_enc.gross_profit_wei < U256::from(quote_floor) {
-                        continue;
-                    }
-                    let streak = match path_streak.get(&path).copied() {
-                        Some((prev_blk, prev_cnt)) if stamp.block <= prev_blk.saturating_add(2) => prev_cnt.saturating_add(1),
-                        _ => 1,
-                    };
-                    path_streak.insert(path.clone(), (stamp.block, streak));
-                    if path_cooldown.get(&path).is_some_and(|&until| until > stamp.block) {
-                        continue;
-                    }
-                    // 4-hop+: seal on streak >= 1 so next-block piggyback probe proves streak >= 2.
-                    // 2-3 hop: require streak >= 2 before sealing (streak >= 3 verified) to filter rival-sniped cycles.
-                    if route.hop_count < 4 && streak < 2 {
-                        skip_persist += 1;
-                        continue;
-                    }
-                    let intrinsic = 21_000 + probe_enc.calldata.iter().map(|&b| if b == 0 { 4u64 } else { 16 }).sum::<u64>();
-                    let budget = (probe_enc.estimated_gas.saturating_mul(2)).clamp(500_000, 1_500_000);
-                    pending.push(Candidate {
-                        route: route.clone(),
-                        path,
-                        source: probe_enc.source.label(),
-                        intrinsic,
-                        calldata: probe_enc.calldata,
-                        budget,
-                        streak,
-                    });
+            for i in 0..plan.count {
+                if pending.len() >= MAX_EVM_VERIFY {
+                    break;
                 }
+                let route = &plan.routes[i];
+                let Some(probe_enc) = route_to_flash_calldata(&g, route, &liquidity, U256::from(1u64)) else {
+                    continue;
+                };
+                if probe_enc.start_token != addrs::WHYPE
+                    || !matches!(probe_enc.source, FlashSource::CallbackV3 | FlashSource::CallbackV2)
+                {
+                    continue;
+                }
+                let path: Vec<Address> = route.edges[..route.hop_count]
+                    .iter()
+                    .map(|&idx| g.pool(g.edges[idx as usize].pool_id).address)
+                    .collect();
+                if path.contains(&crate::venues::oracle::WOO) {
+                    continue;
+                }
+                if probe_enc.gross_profit_wei < U256::from(75_000_000_000_000u128) {
+                    continue;
+                }
+                let streak = match path_streak.get(&path).copied() {
+                    Some((prev_blk, prev_cnt)) if stamp.block <= prev_blk.saturating_add(2) => prev_cnt.saturating_add(1),
+                    _ => 1,
+                };
+                path_streak.insert(path.clone(), (stamp.block, streak));
+                if path_cooldown.get(&path).is_some_and(|&until| until > stamp.block) {
+                    skip_persist += 1;
+                    continue;
+                }
+                let intrinsic = 21_000 + probe_enc.calldata.iter().map(|&b| if b == 0 { 4u64 } else { 16 }).sum::<u64>();
+                let budget = (probe_enc.estimated_gas.saturating_mul(2)).clamp(500_000, 1_500_000);
+                pending.push(Candidate {
+                    route: route.clone(),
+                    path,
+                    source: probe_enc.source.label(),
+                    intrinsic,
+                    calldata: probe_enc.calldata,
+                    budget,
+                    streak,
+                });
             }
             if path_streak.len() > 2048 {
                 path_streak.retain(|_, (blk, _)| stamp.block.saturating_sub(*blk) <= 6);

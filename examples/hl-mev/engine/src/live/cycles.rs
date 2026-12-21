@@ -2,7 +2,7 @@
 //! and shock-threshold filtering so pure-EVM arb skips $0.01 PGA wars and snipes $20-$1,000+ shock blocks.
 
 use crate::graph::PoolGraph;
-use crate::limits::{MAX_EDGES, MAX_EVM_VERIFY, MAX_HOPS, SMALL_BLOCK_GAS, addrs};
+use crate::limits::{MAX_EDGES, MAX_HOPS, SMALL_BLOCK_GAS, addrs};
 use crate::strategy::sizing::estimate_gas;
 use crate::types::{PlannedRoute, PoolData, TokenId};
 use crate::venues::{
@@ -15,6 +15,8 @@ use alloy_primitives::U256;
 use std::collections::BTreeMap;
 
 const DEPTH: usize = 4;
+/// Return up to 16 ranked candidates so path cooldowns never starve the 4 FlashProbeHL verification slots.
+pub const MAX_SHORTLIST: usize = 16;
 const MAX_PATHS: usize = 8192;
 const MAX_VISITS: usize = 250_000;
 const MAX_INPUT: f64 = 5_000.0 * 1e18;
@@ -325,8 +327,8 @@ pub struct Cycles {
 
 #[derive(Default)]
 pub struct Shortlist {
-    pub routes: [PlannedRoute; MAX_EVM_VERIFY],
-    pub fees: [FeeEnvelope; MAX_EVM_VERIFY],
+    pub routes: [PlannedRoute; MAX_SHORTLIST],
+    pub fees: [FeeEnvelope; MAX_SHORTLIST],
     pub count: usize,
     pub viable: usize,
     pub shock_filtered: usize,
@@ -407,6 +409,19 @@ impl Cycles {
         shock_filter: &ShockFilterConfig,
         caps: Option<&PoolBalanceRegistry>,
     ) -> Shortlist {
+        self.rank_with_min_hops(g, base_fee, shock_filter, caps, 2)
+    }
+
+    /// Rank cycles with an explicit minimum hop count (e.g. min_hops=4 so rival-sniped 2-3 hop cycles
+    /// never evict uncontested 4-hop long-tail routes from the shortlist).
+    pub fn rank_with_min_hops(
+        &self,
+        g: &PoolGraph,
+        base_fee: u64,
+        shock_filter: &ShockFilterConfig,
+        caps: Option<&PoolBalanceRegistry>,
+        min_hops: usize,
+    ) -> Shortlist {
         let mut curves = [Curve::default(); MAX_EDGES];
         for (c, e) in curves.iter_mut().zip(&g.edges[..g.edge_count]) {
             let p = g.pool(e.pool_id);
@@ -432,9 +447,12 @@ impl Cycles {
             shock_filter,
             caps,
             list: &mut list,
-            scores: [0; MAX_EVM_VERIFY],
+            scores: [0; MAX_SHORTLIST],
         };
         for path in &self.paths {
+            if path.n < min_hops {
+                continue;
+            }
             let mut suffix = [1.0; DEPTH + 1];
             for i in (0..path.n).rev() {
                 let group = &self.groups[path.groups[i] as usize];
@@ -482,7 +500,7 @@ struct Scan<'a> {
     shock_filter: &'a ShockFilterConfig,
     caps: Option<&'a PoolBalanceRegistry>,
     list: &'a mut Shortlist,
-    scores: [u128; MAX_EVM_VERIFY],
+    scores: [u128; MAX_SHORTLIST],
 }
 
 impl Scan<'_> {
@@ -585,10 +603,10 @@ impl Scan<'_> {
         while pos > 0 && self.scores[pos - 1] < score {
             pos -= 1;
         }
-        if pos == MAX_EVM_VERIFY {
+        if pos == MAX_SHORTLIST {
             return;
         }
-        for j in (pos + 1..(self.list.count + 1).min(MAX_EVM_VERIFY)).rev() {
+        for j in (pos + 1..(self.list.count + 1).min(MAX_SHORTLIST)).rev() {
             self.scores[j] = self.scores[j - 1];
             self.list.fees[j] = self.list.fees[j - 1];
             self.list.routes[j] = self.list.routes[j - 1].clone();
@@ -603,7 +621,7 @@ impl Scan<'_> {
             gas_estimate: gas_limit,
             is_cross_domain: false,
         };
-        self.list.count = (self.list.count + 1).min(MAX_EVM_VERIFY);
+        self.list.count = (self.list.count + 1).min(MAX_SHORTLIST);
     }
 }
 
