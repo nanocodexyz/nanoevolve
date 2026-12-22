@@ -402,8 +402,8 @@ pub struct FlashBidPlan {
 
 /// Skip active full-block shock waves (gasUsed / gasLimit >= 88%) where HFT bots bid 1,500-5,800 gwei.
 const MAX_BLOCK_UTIL_PCT: u64 = 88;
-/// Cap real small-block baseFee at 2.00 gwei (with ~42k early-abort guards + >=2x payoff floor, high-delta pure-AMM arbs stay +EV up to 2 gwei).
-const MAX_REAL_BASE_FEE_WEI: u128 = 2_000_000_000;
+/// Cap real small-block baseFee at 0.70 gwei (65 live V3.9+V4.0 txs: 17W/44R/0C +0.000667 HYPE below 0.75 gwei vs 0W/0R/4C -0.000085 HYPE >=0.75 gwei).
+const MAX_REAL_BASE_FEE_WEI: u128 = 700_000_000;
 /// HyperEVM alternates 3M small blocks (regular tx fee market) with 30M big blocks (independent 0.100 gwei baseFee).
 const SMALL_BLOCK_MAX_GAS_LIMIT: u64 = 5_000_000;
 /// Secondary HyperEVM RPC used for dual-RPC tx broadcast only (never header fee reads, as it can lag onto a 30M big block).
@@ -504,8 +504,8 @@ pub fn price_flash_bid_diag(
     if expected_net_wei < min_net_wei.max(early_abort_cost.saturating_mul(2)) {
         return Err(FlashBidReject::BelowNet);
     }
-    // 1.45x small-block baseFee headroom covers 3 consecutive full 12.5% baseFee bumps so txs mine in sig+1 instead of canceling.
-    let min_fee = (real_base_fee_wei.saturating_mul(145) / 100).saturating_add(tip_wei);
+    // 1.65x small-block baseFee headroom covers 4 consecutive full 12.5% baseFee bumps (1.125^4 = 1.602x) so txs never stall into cancels.
+    let min_fee = (real_base_fee_wei.saturating_mul(165) / 100).saturating_add(tip_wei);
     let max_fee_by_ev = (verified_delta_wei.saturating_mul(85) / 100) / gas_u128;
     let max_fee_wei = real_base_fee_wei
         .saturating_mul(2)
@@ -652,7 +652,7 @@ pub async fn run_flash_live(cfg: &FlashLiveConfig) -> Result<(), String> {
         .filter(|&i| MASKED_HFT_POOLS.contains(&g.pool(crate::types::PoolId(i as u16)).address))
         .collect();
     println!(
-        "[flash-live v4.0] started mode={} executor={:#x} sender={:#x} nonce={} bal={:.6} HYPE whype={:.6} pools={} (masked_hft={}, {} tick-hydrated/{} ticks, {} quarantined) paths={} max_util<{}% max_real_bf<={:.2}gwei min_hops=4 shortlist=16 tip_cap_4h=0.045gwei max_loss={:.4} HYPE",
+        "[flash-live v4.1] started mode={} executor={:#x} sender={:#x} nonce={} bal={:.6} HYPE whype={:.6} pools={} (masked_hft={}, {} tick-hydrated/{} ticks, {} quarantined) paths={} max_util<{}% max_real_bf<={:.2}gwei min_hops=4 shortlist=16 tip_cap_4h=0.045gwei max_loss={:.4} HYPE",
         if cfg.send { "SEND" } else { "DRY" },
         cfg.executor, from, cached_nonce, cached_hype as f64 / 1e18, cached_whype as f64 / 1e18,
         g.pool_count, masked_pool_ids.len(), stats.hydrated_tick_pools, stats.total_hydrated_ticks,
@@ -1120,12 +1120,16 @@ mod tests {
             Err(FlashBidReject::BelowFloor)
         );
 
-        // V3.5/V3.9 small-block awareness: 30M big blocks detected cleanly, and profitable 0.80 gwei 4-hop arbs pass!
+        // V4.1 baseFee storm filter: 30M big blocks detected cleanly, <=0.65 gwei profitable 4-hop passes with 1.65x headroom, >=0.75 gwei rejected!
         assert!(is_hyper_big_block(30_000_000));
         assert!(!is_hyper_big_block(3_000_000));
-        let b_v39_bf = price_flash_bid_diag(4, 600_000_000_000_000, 500_000, 800_000_000, 80_000_000_000_000, max_tip).expect("v3.9 0.8g 4-hop admitted");
-        assert!(b_v39_bf.max_fee_wei >= 800_000_000 * 145 / 100 + b_v39_bf.tip_wei);
-        assert!(b_v39_bf.expected_net_wei >= 2 * 45_000 * (800_000_000 + b_v39_bf.tip_wei));
+        let b_v41_bf = price_flash_bid_diag(4, 600_000_000_000_000, 500_000, 600_000_000, 80_000_000_000_000, max_tip).expect("v4.1 0.60g 4-hop admitted");
+        assert!(b_v41_bf.max_fee_wei >= 600_000_000 * 165 / 100 + b_v41_bf.tip_wei);
+        assert!(b_v41_bf.expected_net_wei >= 2 * 45_000 * (600_000_000 + b_v41_bf.tip_wei));
+        assert_eq!(
+            price_flash_bid_diag(4, 600_000_000_000_000, 500_000, 750_000_000, 80_000_000_000_000, max_tip),
+            Err(FlashBidReject::BaseFeeHigh)
+        );
     }
 }
 
